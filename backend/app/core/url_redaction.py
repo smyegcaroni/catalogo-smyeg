@@ -12,6 +12,7 @@ import base64
 import re
 import unicodedata
 from urllib.parse import (
+    SplitResult,
     parse_qsl,
     quote,
     quote_plus,
@@ -254,6 +255,91 @@ def redact_url_credentials(url: str) -> str:
     return redacted if redacted != url else url
 
 
+UNPARSABLE_URL = "<unparsable URL>"
+
+# The driver prefixes GeoLens builds GDAL service sources with, recognised
+# only at the very start of the input.
+_GDAL_SOURCE_PREFIXES = ("WFS:", "OAPIF:", "ESRIJSON:", "GEOJSON:")
+
+
+def credential_free_url(url: str) -> str:
+    """The URL's scheme, host and path only, or a fixed placeholder, for a log.
+
+    The redactor matches known credential parameter names, so a signed URL
+    with an unlisted parameter would pass it; dropping the whole query and
+    fragment leaves nothing to leak. The redactor still runs over the rest.
+    A GDAL driver prefix (``WFS:https://...``) is kept in front of the cut URL.
+
+    Anything whose userinfo might land outside the parsed authority gives the
+    placeholder instead of any part of it: a URL that doesn't parse or has a
+    bad port, no host to cut userinfo from (``https:user:pw@host``), a
+    backslash in the authority, or an ``@`` after an authority that holds a
+    ``:`` but no ``@`` (a password with an unencoded ``/``, ``?`` or ``#``,
+    as in ``https://user:p/w@host``).
+    """
+    head = url[:9].upper()
+    for prefix in _GDAL_SOURCE_PREFIXES:
+        if head.startswith(prefix):
+            return url[: len(prefix)] + credential_free_url(url[len(prefix) :])
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # raises ValueError on a malformed port
+    except ValueError:
+        return UNPARSABLE_URL
+    host = parts.netloc.rpartition("@")[2]
+    if not host or "\\" in parts.netloc or _userinfo_past_authority(parts):
+        return UNPARSABLE_URL
+    return redact_url_credentials(urlunsplit((parts.scheme, host, parts.path, "", "")))
+
+
+def _userinfo_past_authority(parts: SplitResult) -> bool:
+    """Whether a ``user:pass@`` may have been cut short inside the password."""
+    if "@" in parts.netloc or ":" not in parts.netloc:
+        return False
+    return "@" in parts.path + parts.query + parts.fragment
+
+
+# An http(s) URL in free text runs to the next whitespace, so a quote in its
+# path can't end the match before the query; trailing quotes, brackets and
+# commas are what a rendered repr or argument list puts after it.
+_FREE_TEXT_URL_RE = re.compile(r"(?i)(?<![a-z0-9+.-])(?:[a-z]{1,16}:)?https?://\S+")
+_URL_TOKEN_TAIL_RE = re.compile(r"""['"()\[\],;]*$""")
+
+
+def credential_free_urls_in(text: str) -> str:
+    """``text`` with every http(s) URL in it cut by ``credential_free_url``."""
+
+    def _cut(match: re.Match[str]) -> str:
+        token = match.group(0)
+        tail = _URL_TOKEN_TAIL_RE.search(token).group(0)  # type: ignore[union-attr]
+        return credential_free_url(token[: len(token) - len(tail)]) + tail
+
+    return _FREE_TEXT_URL_RE.sub(_cut, text)
+
+
+def is_bare_url(value: str) -> bool:
+    """Whether ``value`` is one http(s) URL and nothing else."""
+    return value[:8].lower().startswith(("http://", "https://")) and not any(
+        char.isspace() for char in value
+    )
+
+
+def http_failure_summary(exc: BaseException) -> str:
+    """A failed fetch for a log: the status and cut request URL, or the class.
+
+    Exception text can quote the final URL of a redirect the service chose,
+    with whatever query it carried, so none of it is logged. A registered
+    credential the service reflected into the path is scrubbed by value.
+    """
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int):
+        url = credential_free_url(
+            str(getattr(getattr(exc, "request", None), "url", ""))
+        )
+        return scrub_registered_credentials(f"HTTP {status} for {url}")
+    return type(exc).__name__
+
+
 # Depth counts down across every hop (fragment or query value), capped
 # regardless of input shape.
 _MAX_NESTED_URL_DEPTH = 10
@@ -405,6 +491,22 @@ def redact_libpq_credentials(text: str) -> str:
     single-quoted value with backslash escapes.
     """
     return _LIBPQ_VALUE_RE.sub(rf"\1={REDACTED_QUERY_VALUE}", text)
+
+
+# GDAL's MSSQLSpatial driver echoes its `MSSQL:` connection string into its
+# errors, and its ODBC debug line spells out the full ODBC string, login
+# included. A password may hold spaces, so a login value runs to the next `;`
+# or the end of the line.
+_MSSQL_SOURCE_RE = re.compile(r"(?i)\bMSSQL:[^\s,'\"]*")
+_ODBC_LOGIN_RE = re.compile(r"(?i)\b(PWD|UID)\s*=[^;\r\n]*")
+_ODBC_SERVER_RE = re.compile(r"(?i)\b(SERVER|SERVERNAME|ADDRESS)\s*=[^;\s]*")
+
+
+def redact_odbc_credentials(text: str) -> str:
+    """Mask ``MSSQL:`` connection strings and ODBC login and server values."""
+    text = _ODBC_LOGIN_RE.sub(rf"\1={REDACTED_QUERY_VALUE}", text)
+    text = _ODBC_SERVER_RE.sub(rf"\1={REDACTED_QUERY_VALUE}", text)
+    return _MSSQL_SOURCE_RE.sub(f"MSSQL:{REDACTED_QUERY_VALUE}", text)
 
 
 def redact_filesystem_paths(text: str) -> str:
@@ -628,10 +730,15 @@ _MAX_EXCEPTION_CHAIN_DEPTH = 50
 
 
 def _scrub_one_exception(exc: BaseException, secret: str) -> None:
-    """Scrub the two places an exception carries text of its own."""
+    """Scrub the two places an exception carries text of its own. A
+    ``FixedReason`` is a literal written here, and keeps its code."""
+    from app.core.failure_reason import FixedReason
+
     if exc.args:
         exc.args = tuple(
-            scrub_secret_value(arg, secret) if isinstance(arg, str) else arg
+            scrub_secret_value(arg, secret)
+            if isinstance(arg, str) and not isinstance(arg, FixedReason)
+            else arg
             for arg in exc.args
         )
     # `add_note` text is rendered by the traceback machinery exactly like the

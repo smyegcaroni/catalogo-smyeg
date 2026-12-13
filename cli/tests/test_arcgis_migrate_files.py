@@ -16,7 +16,14 @@ from geolens_cli import arcgis_migrate as migrate
 
 from . import arcgis_fake
 from . import test_arcgis_migrate_layers as layers
-from .arcgis_fake import D3, PORTAL, FakePortal, item_data_path, portal_routes
+from .arcgis_fake import (
+    D3,
+    NO_FILE_PAGE,
+    PORTAL,
+    FakePortal,
+    item_data_path,
+    portal_routes,
+)
 from .test_arcgis_migrate_layers import (
     _migrate,
     _problem,
@@ -60,8 +67,8 @@ class FakeFiles:
         self.fake.routes[f"POST /ingest/commit/{job}"] = lambda s, j=job: self.commit(
             j, s
         )
-        self.fake.routes[f"POST /ingest/commit-fan-out/{job}"] = (
-            lambda s, j=job: self.fan_out(j, s)
+        self.fake.routes[f"POST /ingest/commit-fan-out/{job}"] = lambda s, j=job: (
+            self.fan_out(j, s)
         )
         self.fake.routes[f"GET /jobs/{job}"] = lambda s, j=job: self.job(j)
         return (201, {"job_id": job, "message": "ok", "status": "pending"})
@@ -86,9 +93,10 @@ class FakeFiles:
             return (400, _problem(400, "Job already processed"))
         self.commits[job] = seen.json()
         self.helper._serve_dataset(dataset_id(job))
-        self.helper.fields.setdefault(dataset_id(job), {})["visibility"] = seen.json()[
-            "visibility"
-        ]
+        # The dataset takes the commit's title and visibility, as on the server.
+        self.helper.fields.setdefault(dataset_id(job), {}).update(
+            title=seen.json()["title"], visibility=seen.json()["visibility"]
+        )
         return (202, {"job_id": job, "status": "pending", "message": "queued"})
 
     def fan_out(self, job: str, seen):
@@ -98,10 +106,14 @@ class FakeFiles:
         for layer in seen.json()["layers"]:
             name = layer["layer_name"]
             self.helper._serve_dataset(dataset_id(name))
+            # A fan-out sends no visibility, and a fresh import has no writer.
+            self.helper.fields.setdefault(dataset_id(name), {}).update(
+                title=layer["title"], updated_by=None
+            )
             child = _uuid("0e", name)
             # The dataset appears when the queued job runs, as on the server.
-            self.fake.routes[f"GET /jobs/{child}"] = (
-                lambda s, c=child, n=name: self.helper.job(c, n, None)
+            self.fake.routes[f"GET /jobs/{child}"] = lambda s, c=child, n=name: (
+                self.helper.job(c, n, None)
             )
             results.append(
                 {
@@ -358,6 +370,26 @@ def test_a_quota_refusal_fails_the_item_with_the_quota(
     assert entry["status"] == "failed" and "Storage quota exceeded" in entry["error"]
 
 
+@pytest.mark.parametrize("layer_names", [None, ["Roads", "Parcels"]])
+def test_a_dataset_cap_refusal_at_the_commit_is_reported_as_quota(
+    runner, tmp_path, geolens, portal, layer_names
+):
+    files = FakeFiles(geolens, layer_names=layer_names)
+    refusal = (422, _problem(422, "Dataset quota exceeded: 5 of 5 datasets used"))
+    files.commit = lambda job, seen: refusal
+    files.fan_out = lambda job, seen: refusal
+    plan_file = _plan(tmp_path)
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 1
+    assert len(files.uploads) == 1
+    entry = _state(plan_file)["items"][D3]
+    assert entry["status"] == "failed" and "5 of 5 datasets used" in entry["error"]
+    assert _follow_ups(plan_file, "quota") == [D3]
+    assert _follow_ups(plan_file, "failed") == []
+
+
 def test_a_multi_layer_file_becomes_one_dataset_per_layer(
     runner, tmp_path, geolens, portal
 ):
@@ -399,21 +431,26 @@ def test_a_rerun_after_a_lost_commit_answer_does_not_upload_again(
     assert _state(plan_file)["items"][D3]["status"] == "done"
 
 
-def test_a_feature_collection_is_skipped_with_a_note(runner, tmp_path, geolens, portal):
+def test_a_feature_collection_under_an_older_plan_is_exported_not_uploaded(
+    runner, tmp_path, geolens, portal
+):
     files = FakeFiles(geolens)
+    portal.routes[item_data_path(D3)] = {"layers": [{"featureSet": {"features": []}}]}
     plan_file = _plan(tmp_path, type="Feature Collection")
     plan = json.loads(plan_file.read_text())
     for item in plan["items"]:
         if item["id"] == D3:
             item["type"] = "Feature Collection"
+            item["action"] = "import_file"
     plan_file.write_text(json.dumps(plan))
 
     result, _ = _migrate(runner, plan_file, "--only", D3)
 
     assert result.exit_code == 0, result.output
     entry = _state(plan_file)["items"][D3]
-    assert entry["status"] == "skipped" and "ArcGIS JSON" in entry["notes"][0]
+    assert entry["status"] == "done"
     assert not files.uploads
+    assert (tmp_path / "export" / "feature-collection" / D3 / "item.json").exists()
 
 
 def test_a_portal_error_envelope_in_a_200_body_fails_the_item(
@@ -570,21 +607,23 @@ def test_a_layer_geolens_cannot_queue_is_noted_and_the_rest_import(
     assert "Parcels: bad layer" in entry["notes"][-1]
 
 
-def test_a_private_feature_collection_needs_no_portal_credential(
+def test_a_private_feature_collection_is_exported_with_a_token(
     runner, tmp_path, geolens, portal
 ):
     FakeFiles(geolens)
+    portal.routes[item_data_path(D3)] = {"layers": [{"featureSet": {"features": []}}]}
     plan_file = _plan(tmp_path, public=False)
     plan = json.loads(plan_file.read_text())
     for item in plan["items"]:
         if item["id"] == D3:
             item["type"] = "Feature Collection"
+            item["action"] = "import_file"
     plan_file.write_text(json.dumps(plan))
 
-    result, _ = _migrate(runner, plan_file, "--only", D3)
+    result, _ = _migrate(runner, plan_file, "--only", D3, "--token", "token-value-1234")
 
     assert result.exit_code == 0, result.output
-    assert _state(plan_file)["items"][D3]["status"] == "skipped"
+    assert _state(plan_file)["items"][D3]["status"] == "done"
 
 
 def test_a_geojson_that_starts_like_an_error_envelope_is_saved_whole(
@@ -622,6 +661,35 @@ def test_a_fan_out_interrupted_while_waiting_does_not_upload_again(
     assert result.exit_code == 0, result.output
     assert len(files.uploads) == 1
     assert _state(plan_file)["items"][D3]["dataset_ids"] == [dataset_id("Parcels")]
+
+
+def test_a_fan_out_child_recovered_from_the_state_has_no_title_record(
+    runner, tmp_path, geolens, portal
+):
+    """The fan-out's stored titles may be masked, so a child pinned on a rerun is recorded as unknown and its title kept rather than renamed."""
+    files = FakeFiles(geolens, layer_names=["Roads", "Parcels"])
+    plan_file = _plan(tmp_path)
+    _migrate(runner, plan_file, "--only", D3)
+    state = _state(plan_file)
+    entry = state["items"][D3]
+    entry.update(
+        status="failed",
+        layer_datasets={},
+        layer_jobs={"layer:Parcels": _uuid("0e", "Parcels")},
+        title_baseline={},
+        last_update={},
+    )
+    (plan_file.parent / "arcgis-migration-state.json").write_text(json.dumps(state))
+    plan = json.loads(plan_file.read_text())
+    next(i for i in plan["items"] if i["id"] == D3)["target"]["title"] = "Renamed"
+    plan_file.write_text(json.dumps(plan))
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 0, result.output
+    parcels = dataset_id("Parcels")
+    assert files.helper.fields[parcels]["title"] == "Inspections - Parcels"
+    assert _state(plan_file)["items"][D3]["title_baseline"][parcels] == {}
 
 
 def test_a_public_file_is_downloaded_with_a_supplied_token(
@@ -772,6 +840,126 @@ def test_a_failed_target_update_on_resume_does_not_lose_the_dataset(
 
     assert result.exit_code == 0, result.output
     assert len(files.uploads) == 1
+
+
+def _edit_title(files: FakeFiles, dataset: str) -> None:
+    files.helper.fields[dataset].update(
+        title="Edited in GeoLens",
+        updated_at="2026-10-02T00:00:00Z",
+        updated_by=layers.OPERATOR,
+    )
+
+
+@pytest.mark.parametrize("change", ["edit", "rename"])
+@pytest.mark.parametrize("layer_names", [None, ["Roads", "Rivers"]])
+def test_a_file_resume_keeps_an_edited_title_and_takes_a_rename(
+    runner, tmp_path, geolens, portal, layer_names, change
+):
+    """The title a file's commit or fan-out gave each dataset is recorded, so a resume keeps an edit made after the pass failed and still gives an unedited dataset the plan's new title."""
+    files = FakeFiles(geolens, layer_names=layer_names)
+    serve = files.helper._serve_dataset
+
+    def serve_then_break_keywords(dataset):
+        serve(dataset)
+        broken = (500, _problem(500, "database unavailable"))
+        geolens.routes[f"POST /records/{dataset}/keywords/"] = broken
+
+    files.helper._serve_dataset = serve_then_break_keywords
+    plan_file = _plan(tmp_path, tags=["inspections"])
+    assert _migrate(runner, plan_file, "--only", D3)[0].exit_code == 1
+    datasets = _state(plan_file)["items"][D3]["dataset_ids"]
+    if change == "edit":
+        _edit_title(files, datasets[0])
+    else:
+        plan = json.loads(plan_file.read_text())
+        next(i for i in plan["items"] if i["id"] == D3)["target"]["title"] = "Renamed"
+        plan_file.write_text(json.dumps(plan))
+    files.helper._serve_dataset = serve
+    for dataset in datasets:
+        serve(dataset)
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 0, result.output
+    title = files.helper.fields[datasets[0]]["title"]
+    if change == "edit":
+        assert title == "Edited in GeoLens"
+        note = f"kept the title dataset {datasets[0]} has in GeoLens, not the plan's"
+        assert _state(plan_file)["items"][D3]["notes"].count(note) == 1
+    else:
+        assert title.startswith("Renamed")
+
+
+@pytest.mark.parametrize("change", ["edit", "plan"])
+@pytest.mark.parametrize("layer_names", [None, ["Roads", "Rivers"]])
+def test_a_file_resume_keeps_an_edited_visibility_and_takes_the_plans(
+    runner, tmp_path, geolens, portal, layer_names, change
+):
+    """The visibility a file's commit, or the write after its fan-out, gave each dataset is recorded, so a resume keeps one edited after the pass failed and still gives an unedited dataset the plan's new visibility."""
+    files = FakeFiles(geolens, layer_names=layer_names)
+    serve = files.helper._serve_dataset
+
+    def serve_then_break_keywords(dataset):
+        serve(dataset)
+        broken = (500, _problem(500, "database unavailable"))
+        geolens.routes[f"POST /records/{dataset}/keywords/"] = broken
+
+    files.helper._serve_dataset = serve_then_break_keywords
+    plan_file = _plan(tmp_path, tags=["inspections"])
+    assert _migrate(runner, plan_file, "--only", D3)[0].exit_code == 1
+    entry = _state(plan_file)["items"][D3]
+    datasets = entry["dataset_ids"]
+    assert entry["visibility"] == dict.fromkeys(datasets, "public")
+    if change == "edit":
+        files.helper.fields[datasets[0]].update(
+            visibility="internal",
+            updated_at="2026-10-02T00:00:00Z",
+            updated_by=layers.OPERATOR,
+        )
+    else:
+        plan = json.loads(plan_file.read_text())
+        target = next(i for i in plan["items"] if i["id"] == D3)["target"]
+        target["visibility"] = "private"
+        plan_file.write_text(json.dumps(plan))
+    files.helper._serve_dataset = serve
+    for dataset in datasets:
+        serve(dataset)
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 0, result.output
+    entry = _state(plan_file)["items"][D3]
+    note = layers.session.kept_visibility_note(datasets[0])
+    if change == "edit":
+        assert files.helper.fields[datasets[0]]["visibility"] == "internal"
+        assert entry["notes"].count(note) == 1
+        assert entry["visibility"] == dict.fromkeys(datasets, "public")
+    else:
+        held = {files.helper.fields[d]["visibility"] for d in datasets}
+        assert held == {"private"} and note not in entry["notes"]
+        assert entry["visibility"] == dict.fromkeys(datasets, "private")
+
+
+def test_a_recovered_file_job_keeps_a_title_edited_after_its_lost_commit(
+    runner, tmp_path, geolens, portal
+):
+    """A commit whose answer was lost records no title, so the rerun keeps one that differs from the plan's."""
+    files = FakeFiles(geolens)
+    commit = files.commit
+    files.commit = lambda job, seen: (commit(job, seen), (500, _problem(500, "lost")))[
+        1
+    ]
+    plan_file = _plan(tmp_path)
+    assert _migrate(runner, plan_file, "--only", D3)[0].exit_code == 1
+    files.commit = commit
+    [job] = files.commits
+    _edit_title(files, dataset_id(job))
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 0, result.output
+    assert len(files.uploads) == 1
+    assert files.helper.fields[dataset_id(job)]["title"] == "Edited in GeoLens"
 
 
 def test_an_error_envelope_arriving_in_small_reads_is_still_detected(
@@ -1632,3 +1820,247 @@ def test_a_preview_error_that_is_not_about_the_job_state_still_fails_the_item(
     assert result.exit_code == 1
     assert not files.uploads
     assert _state(plan_file)["items"][D3]["pending_upload"] == broken
+
+
+CSV_URL = "https://data.example.com/inspections.csv"
+BY_URL = {"url": CSV_URL, "size_bytes": 0}
+
+
+def _by_url(portal: FakePortal) -> None:
+    portal.routes[item_data_path(D3)] = NO_FILE_PAGE
+    portal.routes[f"content/items/{D3}/resources"] = {"resources": [], "nextStart": -1}
+
+
+def test_a_csv_added_by_url_is_planned_and_exported_as_a_reference(
+    runner, tmp_path, geolens, portal
+):
+    files = FakeFiles(geolens)
+    _by_url(portal)
+    plan_file = _plan(tmp_path, **BY_URL, reason="added_by_url_no_file")
+    [item] = [i for i in json.loads(plan_file.read_text())["items"] if i["id"] == D3]
+    assert item["action"] == "export_only" and item["reason"] == "added_by_url_no_file"
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 0, result.output
+    assert not files.uploads
+    entry = _state(plan_file)["items"][D3]
+    assert entry["status"] == "done" and entry["export"]["errors"] == []
+    folder = plan_file.parent / "export" / "csv" / D3
+    assert sorted(p.name for p in folder.iterdir()) == ["item.json"]
+    index = (plan_file.parent / "export" / "INDEX.md").read_text()
+    assert f"Points to {CSV_URL}" in index
+
+
+@pytest.mark.parametrize(
+    ("row", "data_reads"),
+    [(BY_URL, 1), ({"size_bytes": None}, 2)],
+    ids=["inventory", "portal_answer"],
+)
+def test_an_older_plan_importing_an_item_without_a_file_skips_it_with_its_record(
+    runner, tmp_path, geolens, portal, row, data_reads
+):
+    files = FakeFiles(geolens)
+    _by_url(portal)
+    plan_file = _plan(tmp_path, **row)
+    [item] = [i for i in json.loads(plan_file.read_text())["items"] if i["id"] == D3]
+    assert item["action"] == "import_file"
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 0, result.output
+    assert not files.uploads and "rerun" not in result.output
+    # An item the inventory shows has no file is exported without a download try.
+    assert len(portal.requests_to(item_data_path(D3))) == data_reads
+    entry = _state(plan_file)["items"][D3]
+    assert entry["status"] == "skipped" and entry["error"] is None
+    assert "added by URL and has no file" in entry["notes"][0]
+    assert "export_only" in entry["notes"][0]
+    folder = plan_file.parent / "export" / "csv" / D3
+    assert (folder / "item.json").exists()
+    assert entry["export"]["path"] == f"export/csv/{D3}"
+
+
+def test_any_other_500_on_the_file_fails_the_import_for_a_rerun(
+    runner, tmp_path, geolens, portal
+):
+    FakeFiles(geolens)
+    portal.routes[item_data_path(D3)] = (
+        500,
+        b"<html><title>Server Error</title></html>",
+    )
+    plan_file = _plan(tmp_path)
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 1
+    entry = _state(plan_file)["items"][D3]
+    assert entry["status"] == "failed"
+    assert "downloading the data file failed" in entry["error"]
+
+
+def _interrupt(kind: str, files: FakeFiles, plan_file: Path, runner) -> None:
+    """Leave *kind* recorded for D3, as a run stopped part way does."""
+    if kind == "pinned_dataset":
+        dataset = dataset_id("Inspections")
+        files.helper._serve_dataset(dataset)
+        _write_state(plan_file, layer_datasets={"file": dataset}, dataset_ids=[dataset])
+        return
+    name = {"pending_upload": "preview", "committed_job": "commit"}.get(kind, "fan_out")
+    real = getattr(files, name)
+
+    def lost(*args):
+        # A commit lands before its answer is lost; the preview and the
+        # fan-out are refused outright.
+        if name == "commit":
+            real(*args)
+        return (502, _problem(502, "gateway lost the answer"))
+
+    setattr(files, name, lost)
+    assert _migrate(runner, plan_file, "--only", D3)[0].exit_code == 1
+    setattr(files, name, real)
+
+
+@pytest.mark.parametrize(
+    ("kind", "recorded", "uploads"),
+    [
+        ("pending_upload", "pending_upload", 1),
+        ("committed_job", "layer_jobs", 1),
+        ("fan_out", "fan_out", 1),
+        ("pinned_dataset", "layer_datasets", 0),
+    ],
+)
+def test_an_import_left_part_way_resumes_after_the_inventory_shows_a_url(
+    runner, tmp_path, geolens, portal, kind, recorded, uploads
+):
+    files = FakeFiles(
+        geolens, layer_names=["Roads", "Parcels"] if kind == "fan_out" else None
+    )
+    plan_file = _plan(tmp_path)
+    _interrupt(kind, files, plan_file, runner)
+    assert _state(plan_file)["items"][D3][recorded]
+    inventory = plan_file.parent / "arcgis-inventory.json"
+    report = json.loads(inventory.read_text())
+    for row in report["items"]:
+        if row["id"] == D3:
+            row.update(BY_URL)
+    inventory.write_text(json.dumps(report))
+    _by_url(portal)
+    reads = len(portal.requests_to(item_data_path(D3)))
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 0, result.output
+    assert len(portal.requests_to(item_data_path(D3))) == reads
+    assert len(files.uploads) == uploads
+    entry = _state(plan_file)["items"][D3]
+    assert entry["status"] == "done" and entry["export"] is None
+    assert entry["dataset_ids"]
+
+
+def _replan_as_added_by_url(runner, plan_file: Path, portal: FakePortal) -> None:
+    """The portal now shows D3 was added by URL: a fresh inventory, merged into
+    the plan with ``geolens arcgis plan`` as an operator would."""
+    from geolens_cli.main import app
+
+    inventory = plan_file.parent / "arcgis-inventory.json"
+    report = json.loads(inventory.read_text())
+    for row in report["items"]:
+        if row["id"] == D3:
+            row.update(BY_URL, reason="added_by_url_no_file")
+    inventory.write_text(json.dumps(report))
+    result = runner.invoke(app, ["arcgis", "plan", str(inventory)])
+    assert result.exit_code == 0, result.output
+    [item] = [i for i in json.loads(plan_file.read_text())["items"] if i["id"] == D3]
+    assert item["action"] == "export_only"
+    _by_url(portal)
+
+
+def _follow_ups(plan_file: Path, kind: str) -> list[str]:
+    report = json.loads((plan_file.parent / "arcgis-migration-report.json").read_text())
+    return [f["item"] for f in report["follow_ups"] if f["kind"] == kind]
+
+
+@pytest.mark.parametrize(
+    ("kind", "uploads"),
+    [
+        ("pending_upload", 1),
+        ("committed_job", 1),
+        ("fan_out", 1),
+        ("pinned_dataset", 0),
+    ],
+)
+def test_a_replanned_export_still_finishes_an_import_an_earlier_run_left(
+    runner, tmp_path, geolens, portal, kind, uploads
+):
+    files = FakeFiles(
+        geolens, layer_names=["Roads", "Parcels"] if kind == "fan_out" else None
+    )
+    plan_file = _plan(tmp_path)
+    _interrupt(kind, files, plan_file, runner)
+    _replan_as_added_by_url(runner, plan_file, portal)
+
+    result, _ = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 0, result.output
+    assert len(files.uploads) == uploads
+    entry = _state(plan_file)["items"][D3]
+    assert entry["status"] == "done" and entry["export"] is None
+    assert entry["dataset_ids"]
+    assert entry["pending_upload"] is None and not entry["layer_jobs"]
+    assert _follow_ups(plan_file, "import_kept") == [D3]
+
+
+def test_a_replanned_export_of_a_finished_import_still_checks_its_file(
+    runner, tmp_path, geolens, portal
+):
+    FakeFiles(geolens)
+    plan_file = _plan(tmp_path)
+    assert _migrate(runner, plan_file, "--only", D3)[0].exit_code == 0
+    datasets = _state(plan_file)["items"][D3]["dataset_ids"]
+    _replan_as_added_by_url(runner, plan_file, portal)
+
+    result, payload = _migrate(runner, plan_file, "--only", D3)
+
+    assert payload["refreshed"] == [D3], result.output
+    [reason] = payload["not_up_to_date"][D3]
+    assert reason.startswith("not replaced: the portal says the item has no file now")
+    assert reason.endswith(
+        "set its action to skip to keep the dataset as it is and stop checking it"
+    )
+    entry = _state(plan_file)["items"][D3]
+    assert entry["dataset_ids"] == datasets and entry["export"] is None
+
+    plan = json.loads(plan_file.read_text())
+    for item in plan["items"]:
+        if item["id"] == D3:
+            item["action"] = "skip"
+    plan_file.write_text(json.dumps(plan))
+    result, payload = _migrate(runner, plan_file, "--only", D3)
+
+    assert result.exit_code == 0, result.output
+    assert payload["refreshed"] == [] and payload["not_up_to_date"] == {}
+    assert _state(plan_file)["items"][D3]["dataset_ids"] == datasets
+
+
+def test_cutover_refuses_while_a_replanned_items_import_is_unfinished(
+    runner, tmp_path, geolens, portal
+):
+    files = FakeFiles(geolens)
+    plan_file = _plan(tmp_path)
+    plan = json.loads(plan_file.read_text())
+    for item in plan["items"]:
+        if item["id"] != D3:
+            item["action"] = "skip"
+    plan_file.write_text(json.dumps(plan))
+    _interrupt("pending_upload", files, plan_file, runner)
+    _replan_as_added_by_url(runner, plan_file, portal)
+    files.preview = lambda job: (502, _problem(502, "gateway lost the answer"))
+
+    result, payload = _migrate(runner, plan_file, "--cutover")
+
+    assert result.exit_code == 1
+    assert payload["cutover"]["refused"] == ["unfinished-items"]
+    [check] = payload["cutover"]["checks"]
+    assert [found["item"] for found in check["items"]] == [D3]
+    assert _state(plan_file)["items"][D3]["pending_upload"]

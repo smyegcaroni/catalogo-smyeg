@@ -3,7 +3,7 @@ import sys
 import re
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import idna
 from pydantic import (
@@ -16,6 +16,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from app.core.auth_settings import AuthSettings
 from app.core.config_ai import ClaudeSettings, OpenAISettings
+from app.core.config_database_sources import DatabaseSourcesSettings
 
 
 def reveal(secret: SecretStr | None) -> str | None:
@@ -324,7 +325,13 @@ def parse_http_credential_hosts(value: str) -> list[tuple[str, int | None]]:
     return hosts
 
 
-class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
+class Settings(
+    AuthSettings,
+    ClaudeSettings,
+    OpenAISettings,
+    DatabaseSourcesSettings,
+    BaseSettings,
+):
     postgres_user: str = "geolens"
     postgres_password: SecretStr
     postgres_host: str = "localhost"
@@ -354,6 +361,9 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
     password_require_classes: int = Field(default=3, ge=1, le=4)
     geolens_admin_username: str
     geolens_admin_password: SecretStr
+    # "true" (older installs) or the SHA-256 hex digest of the password the
+    # installer generated; seeding honours a digest only while it still matches.
+    geolens_admin_password_generated: str = "false"
     # When True the root route redirects anonymous visitors to the login page.
     landing_first: bool = False
     # With ENV_ONLY_CONFIG=true the admin UI cannot store
@@ -368,6 +378,10 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
     # unpacked, so they bound a zip bomb as well as an honest large tileset.
     max_tileset_unpacked_mb: int = Field(default=20480, gt=0)
     max_tileset_entries: int = Field(default=100_000, gt=0)
+    # Width x height x bands x bytes per sample, from the raster's header. A
+    # tiled TIFF with empty tiles can declare a huge grid in a few MB, and the
+    # COG conversion's time follows the grid, not the file.
+    max_raster_uncompressed_mb: int = Field(default=20480, gt=0)
     upload_staging_dir: str = "/app/staging"
     # NOTE: this is a PersistentConfig default — deployments where an admin
     # has stored an override keep their stored list and must add new
@@ -459,7 +473,7 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
     s3_addressing_style: Literal["auto", "path", "virtual"] = "auto"
     s3_presigned_downloads: bool = False
 
-    # Ambient AWS credential markers, injected by the runtime not an operator:
+    # Ambient AWS credential markers, injected by the runtime or declared by an operator:
     # EKS IRSA/Pod Identity set AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE;
     # ECS/EKS container providers set one of the AWS_CONTAINER_CREDENTIALS_*
     # pair. Fields (not os.environ); read only by
@@ -468,6 +482,7 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
     aws_web_identity_token_file: str | None = None
     aws_container_credentials_full_uri: str | None = None
     aws_container_credentials_relative_uri: str | None = None
+    aws_use_instance_profile: bool = False
 
     azure_storage_container: str | None = None
     azure_storage_connection_string: SecretStr | None = (
@@ -491,6 +506,7 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
     redis_url: str | None = None  # unset refuses token-protected service dispatch
     cdn_base_url: str | None = None
     tile_signing_secret: SecretStr | None = None
+    session_secret_key: SecretStr | None = None
     tile_cache_ttl: int = Field(default=3600, ge=0)
 
     database_url_override: str | None = None
@@ -603,6 +619,10 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
     # would trip it has already lost its client.
     db_statement_timeout_seconds: int = Field(default=300, ge=0)
 
+    # Deadline for anonymous OGC, STAC and search reads, embed and share links
+    # included; capped by the one above, and 0 leaves those reads on it.
+    db_anonymous_read_timeout_seconds: int = Field(default=30, ge=0)
+
     # How old a staged upload (a `staging/` object, or a local staging file
     # whose naming rows must also have ended this long ago) must be before a
     # reconciliation sweep deletes it for having no ingest_jobs row that still
@@ -671,6 +691,7 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
         "s3_addressing_style",
         "database_ssl_ca_cert",
         "tile_signing_secret",
+        "session_secret_key",
         # An uncommented-but-empty .env line arrives as "", which
         # would otherwise reach validate_known_bad_credentials' Fernet check
         # and fail boot on a config shape that means "not set".
@@ -1020,16 +1041,18 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
     def has_ambient_aws_credentials(self) -> bool:
         """True when the runtime supplies AWS credentials the SDKs resolve alone.
 
-        Covers EKS IRSA / Pod Identity (web-identity token) and the ECS/EKS
-        container credential providers. EC2 instance profiles are deliberately
-        NOT probed: detecting one needs an IMDS round trip during settings
-        construction, and a node role broad enough to reach the bucket is not a
-        posture to boot silently into — set the keys, or use IRSA.
+        Covers EKS IRSA / Pod Identity (web-identity token), the ECS/EKS
+        container credential providers, and the operator's explicit
+        AWS_USE_INSTANCE_PROFILE opt-in. That setting is a declaration, not a
+        probe: an EC2 instance profile is never detected here, because that
+        needs an IMDS round trip while settings are built and would silently
+        adopt a node role. Default off; static keys or IRSA stay preferred.
         """
         return bool(
             (self.aws_role_arn and self.aws_web_identity_token_file)
             or self.aws_container_credentials_full_uri
             or self.aws_container_credentials_relative_uri
+            or self.aws_use_instance_profile
         )
 
     @model_validator(mode="after")
@@ -1039,11 +1062,12 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
             if not self.s3_bucket:
                 missing.append("S3_BUCKET")
             # A static key pair is one of two supported credential sources; the
-            # other is ambient (IRSA/Pod Identity/container credentials),
-            # which S3StorageProvider and derive_gdal_s3_env already support
-            # by omitting explicit key args and leaving boto3/GDAL to resolve
-            # the role themselves. A HALF-configured pair stays an error under
-            # either source -- it is always a mistake.
+            # other is ambient (IRSA/Pod Identity/container credentials, or the
+            # explicit AWS_USE_INSTANCE_PROFILE opt-in), which S3StorageProvider
+            # and derive_gdal_s3_env already support by omitting explicit key
+            # args and leaving boto3/GDAL to resolve the role themselves. A
+            # HALF-configured pair stays an error under either source -- it is
+            # always a mistake.
             if not self.s3_access_key_id and not self.s3_secret_access_key:
                 if not self.has_ambient_aws_credentials:
                     missing.append("S3_ACCESS_KEY_ID")
@@ -1058,7 +1082,7 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
                     + ", ".join(missing)
                     + " (or ambient AWS credentials: on EKS, annotate the "
                     "ServiceAccount with eks.amazonaws.com/role-arn and leave "
-                    "both keys unset)"
+                    "both keys unset; on EC2, set AWS_USE_INSTANCE_PROFILE=true)"
                 )
         elif self.storage_provider == "azure":
             if not self.azure_storage_container:
@@ -1116,6 +1140,39 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
                 f"encoded as UTF-8; the password hash accepts at most "
                 f"{BCRYPT_MAX_PASSWORD_BYTES}. Generate a shorter value with "
                 "`openssl rand -base64 16` and set it in your .env."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_session_secret_key(self) -> "Settings":
+        """Reject a SESSION_SECRET_KEY that is short or shared with another key.
+
+        TILE_SIGNING_SECRET predates this check, so a weak value there only
+        warns at startup instead of refusing to boot.
+        """
+        if self.session_secret_key is None:
+            return self
+        raw = self.session_secret_key.get_secret_value()
+        if len(raw) < 32:
+            raise ValueError(
+                "SESSION_SECRET_KEY must be at least 32 characters. "
+                "Generate one with: openssl rand -hex 32"
+            )
+        if raw == self.jwt_secret_key.get_secret_value():
+            raise ValueError(
+                "SESSION_SECRET_KEY must not be the same value as JWT_SECRET_KEY. "
+                "A dedicated key exists to separate it from the JWT secret."
+            )
+        if raw in KNOWN_PUBLIC_CREDENTIALS:
+            raise ValueError(
+                "SESSION_SECRET_KEY is set to a known-public literal from the "
+                "project's git history. Generate one with: openssl rand -hex 32"
+            )
+        if self.tile_signing_secret is not None and (
+            raw == self.tile_signing_secret.get_secret_value()
+        ):
+            raise ValueError(
+                "SESSION_SECRET_KEY must not be the same value as TILE_SIGNING_SECRET."
             )
         return self
 
@@ -1248,6 +1305,19 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
             (parts.scheme, parts.netloc, parts.path, new_query, parts.fragment)
         )
 
+    def _postgres_url(self, driver: str, database: str) -> str:
+        """URL for ``database`` from the POSTGRES_* settings.
+
+        The user name and password are percent-encoded, since an ``@``, ``:``,
+        ``/`` or ``%`` in either would otherwise change where the URL points or
+        what password it sends.
+        """
+        return (
+            f"postgresql+{driver}://{quote(self.postgres_user, safe='')}"
+            f":{quote(self.postgres_password.get_secret_value(), safe='')}"
+            f"@{self.postgres_host}:{self.postgres_port}/{database}"
+        )
+
     @property
     def database_url(self) -> str:
         if self.database_url_override:
@@ -1259,10 +1329,7 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
             elif url.startswith("postgres://"):
                 url = url.replace("postgres://", "postgresql+asyncpg://", 1)
             return self._strip_ssl_from_url(url)
-        return (
-            f"postgresql+asyncpg://{self.postgres_user}:{self.postgres_password.get_secret_value()}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
-        )
+        return self._postgres_url("asyncpg", self.postgres_db)
 
     @property
     def tile_database_url(self) -> str:
@@ -1314,24 +1381,15 @@ class Settings(AuthSettings, ClaudeSettings, OpenAISettings, BaseSettings):
             elif url.startswith("postgres://"):
                 url = url.replace("postgres://", "postgresql+psycopg://", 1)
             return url
-        return (
-            f"postgresql+psycopg://{self.postgres_user}:{self.postgres_password.get_secret_value()}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
-        )
+        return self._postgres_url("psycopg", self.postgres_db)
 
     @property
     def test_database_url(self) -> str:
-        return (
-            f"postgresql+asyncpg://{self.postgres_user}:{self.postgres_password.get_secret_value()}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db_test}"
-        )
+        return self._postgres_url("asyncpg", self.postgres_db_test)
 
     @property
     def test_database_url_sync(self) -> str:
-        return (
-            f"postgresql+psycopg://{self.postgres_user}:{self.postgres_password.get_secret_value()}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db_test}"
-        )
+        return self._postgres_url("psycopg", self.postgres_db_test)
 
     @property
     def procrastinate_conninfo(self) -> str:

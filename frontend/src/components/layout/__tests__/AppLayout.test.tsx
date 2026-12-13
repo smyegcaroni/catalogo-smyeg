@@ -87,6 +87,7 @@ describe('AppLayout', () => {
         status: 'active',
         last_login_at: null,
         can_reset_password: true,
+        must_change_password: false,
         created_at: '2026-01-01T00:00:00Z',
         roles: ['settings-operator'],
       },
@@ -121,6 +122,7 @@ describe('AppLayout', () => {
         status: 'active',
         last_login_at: null,
         can_reset_password: true,
+        must_change_password: false,
         created_at: '2026-01-01T00:00:00Z',
         roles: ['fleet-operator'],
       },
@@ -131,37 +133,19 @@ describe('AppLayout', () => {
     expect(document.querySelector('a[href="/admin"]')).not.toBeNull();
   });
 
-  it('renders footer with Powered by GeoLens in community mode', () => {
+  it('shows the installed version and links only to Proyecto Caroní in the footer', () => {
     renderAppLayout();
     const footer = screen.getByRole('contentinfo');
-    expect(footer).toBeInTheDocument();
-    expect(footer).toHaveTextContent('Powered by GeoLens');
-    expect(footer).toHaveTextContent('GitHub');
-  });
+    const link = within(footer).getByRole('link', {
+      name: 'Catálogo de Datos Geoespaciales | Proyecto Caroní',
+    });
 
-  it('gives every footer link a coarse-pointer touch target', () => {
-    renderAppLayout();
-    const links = within(screen.getByRole('contentinfo')).getAllByRole('link');
-    expect(links.length).toBeGreaterThan(1);
-    for (const link of links) {
-      expect(link).toHaveClass('pointer-coarse:min-h-11', 'pointer-coarse:min-w-11');
-    }
-  });
-
-  it('Powered by GeoLens badge links to getgeolens.com', () => {
-    renderAppLayout();
-    const badge = screen.getByRole('link', { name: /powered by geolens/i });
-    expect(badge).toHaveAttribute('href', 'https://getgeolens.com');
-    expect(badge).toHaveAttribute('target', '_blank');
-    expect(badge).toHaveAttribute('rel', 'noopener noreferrer');
-  });
-
-  it('footer links to GitHub repository with correct attributes', () => {
-    renderAppLayout();
-    const link = screen.getByRole('link', { name: /^github$/i });
-    expect(link).toHaveAttribute('href', 'https://github.com/geolens-io/geolens');
+    expect(within(footer).getAllByRole('link')).toEqual([link]);
+    expect(link).toHaveAttribute('href', 'https://caroni.org.ve');
     expect(link).toHaveAttribute('target', '_blank');
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(link).toHaveClass('pointer-coarse:min-h-11', 'pointer-coarse:min-w-11');
+    expect(within(footer).getByText(`v${__APP_VERSION__}`)).toBeInTheDocument();
   });
 
   it('renders footer on dataset detail pages', () => {
@@ -188,6 +172,7 @@ describe('AppLayout', () => {
         status: 'active',
         last_login_at: null,
         can_reset_password: true,
+        must_change_password: false,
         created_at: '2026-01-01T00:00:00Z',
         roles: ['editor'],
       },
@@ -230,6 +215,7 @@ describe('AppLayout', () => {
         status: 'active',
         last_login_at: null,
         can_reset_password: true,
+        must_change_password: false,
         created_at: '2026-01-01T00:00:00Z',
         roles: ['editor'],
       },
@@ -266,49 +252,6 @@ describe('AppLayout', () => {
     // ...and because the navbar is out of flow, the shell must reserve its
     // height as top padding or page content hides behind it.
     expect(shell.className).toMatch(/pt-\[/);
-  });
-
-  it('renders footer links but hides Powered by GeoLens branding in enterprise mode when show_badge is false', () => {
-    mockedUseEdition.mockReturnValue({
-      edition: 'enterprise',
-      features: ['branding'],
-      isEnterprise: true,
-      isMultiTenant: false,
-      isLoading: false,
-      isResolved: true,
-    });
-    mockedUseBranding.mockReturnValue({
-      data: { show_badge: false, privacy_url: null },
-    } as ReturnType<typeof useBranding>);
-    renderAppLayout();
-    const footer = screen.getByRole('contentinfo');
-    expect(footer).toBeInTheDocument();
-    expect(footer).not.toHaveTextContent('Powered by GeoLens');
-    expect(screen.getByRole('link', { name: /^github$/i })).toBeInTheDocument();
-  });
-
-  it('shows Powered by GeoLens branding in enterprise mode when show_badge is true', () => {
-    mockedUseEdition.mockReturnValue({
-      edition: 'enterprise',
-      features: ['branding'],
-      isEnterprise: true,
-      isMultiTenant: false,
-      isLoading: false,
-      isResolved: true,
-    });
-    mockedUseBranding.mockReturnValue({
-      data: { show_badge: true, privacy_url: null },
-    } as ReturnType<typeof useBranding>);
-    renderAppLayout();
-    expect(screen.getByRole('contentinfo')).toHaveTextContent('Powered by GeoLens');
-  });
-
-  it('always shows Powered by GeoLens branding in community mode regardless of branding setting', () => {
-    mockedUseBranding.mockReturnValue({
-      data: { show_badge: false, privacy_url: null },
-    } as ReturnType<typeof useBranding>);
-    renderAppLayout();
-    expect(screen.getByRole('contentinfo')).toHaveTextContent('Powered by GeoLens');
   });
 
   it('moves focus to the main landmark when the skip link is activated', async () => {

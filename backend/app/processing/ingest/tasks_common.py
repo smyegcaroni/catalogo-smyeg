@@ -3,14 +3,12 @@
 Contains the Procrastinate App instance, the ``IngestContext`` dataclass, job
 lifecycle helpers, metadata extraction utilities, and the finalize pipeline
 used across vector, raster, VRT, and reupload workflows. The staging
-acquisition and cleanup half lives in ``tasks_staging``.
+acquisition and cleanup half lives in ``tasks_staging``, the ArcGIS paged
+fetch in ``tasks_arcgis`` and the quicklook draw in ``tasks_quicklook``.
 """
 
 import asyncio
 import functools
-import hashlib
-import json
-import re
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
@@ -22,11 +20,16 @@ import structlog
 
 from procrastinate import App
 
-from app.platform.dataset_origin import classify_origin, set_dataset_origin
+from app.platform.source_geometry_columns import selection_fields
+from app.platform.dataset_origin import (
+    CONTACTED_ORIGIN_KINDS,
+    KEEP,
+    SourceBinding,
+    restamp,
+)
 from app.core.service_tokens import reset_registered_credential_secrets
 from app.core.url_redaction import redact_exception_text
 from app.platform.jobs.queue_connector import make_queue_connector
-from app.platform.storage import get_storage
 
 if TYPE_CHECKING:
     from datetime import date
@@ -66,7 +69,8 @@ async def rename_pkey_to_match_table(session: "AsyncSession", table_name: str) -
     """
     from sqlalchemy import text
 
-    from app.processing.ingest.metadata import _qtable, _sql_quote_ident
+    from app.platform.sql_text import quote_ident_for_text
+    from app.processing.ingest.metadata import _qtable
 
     schema = _current_tenant_schema()
     desired = f"{table_name[:58]}_pkey"
@@ -87,8 +91,8 @@ async def rename_pkey_to_match_table(session: "AsyncSession", table_name: str) -
                 await session.execute(
                     text(
                         f"ALTER TABLE {_qtable(table_name, schema=schema)} "
-                        f"RENAME CONSTRAINT {_sql_quote_ident(current)} "
-                        f"TO {_sql_quote_ident(desired)}"
+                        f"RENAME CONSTRAINT {quote_ident_for_text(current)} "
+                        f"TO {quote_ident_for_text(desired)}"
                     )
                 )
     except Exception:  # broad: cosmetic rename must never fail the publish
@@ -199,6 +203,9 @@ class IngestContext:
     # of all, reaches the column. Callers pass their own payload rather than
     # one being inferred here.
     origin_ref: dict[str, Any] | None = None
+    # The origin pointer when it isn't ``source_url``: a database import has a
+    # pointer but no URL.
+    origin_uri: str | None = None
     # The local copy of the upload the task archives after the commit that
     # completes the job; that commit owes the archive in a follow-up record.
     archive_from: str | None = None
@@ -217,7 +224,7 @@ task_app = App(
         "app.processing.ingest.tasks_reupload",
         "app.processing.embeddings.tasks",
         "app.processing.analysis.tasks",
-        # The embedding backfill, dataset retention and story image sweep.
+        # The embedding backfill, dataset retention and image sweeps.
         # They live under modules/admin/: processing/ may not import the
         # audit or catalog code they run. This list is how the worker finds them.
         "app.modules.admin.backfill_jobs",
@@ -504,6 +511,65 @@ async def apply_manifest_publication(
         )
 
 
+async def apply_manifest_replacement(
+    session: Any,
+    dataset: Any,
+    *,
+    job_id: str,
+    user_id: str,
+    user_metadata: dict,
+) -> None:
+    """Bring a replaced dataset's record to the manifest job that replaced it.
+
+    Its credit line, then its title, summary and publication judged again as
+    a version 2 job's must be, then its collection and attribute text. Last,
+    the dataset's groups are held to the ones its entry named, since the
+    replacement's data would reach any other. Runs in the publish transaction
+    holding the catalog rows; a refusal fails the replacement, and a job no
+    manifest created changes nothing.
+    """
+    from app.processing.ingest.manifest_dataset_fields import (
+        apply_fields_for_job,
+        hold_to_entry_groups,
+        publication_after_share,
+        share_groups_for_job,
+        shares_first,
+    )
+    from app.processing.ingest.manifest_publication import settle_stored_publication
+
+    await apply_manifest_record_metadata(session, dataset.record, user_metadata)
+    publication = await settle_stored_publication(
+        session, uuid.UUID(job_id), dataset.record, user_metadata
+    )
+    # Who read the dataset before this publish, which its groups are judged
+    # against.
+    before = dataset.record.visibility
+    groups_first = shares_first(publication, user_metadata)
+    first = None
+    if groups_first:
+        first = await share_groups_for_job(
+            session, uuid.UUID(job_id), dataset, user_metadata, audience_before=before
+        )
+        publication = publication_after_share(publication, first)
+    await apply_manifest_publication(
+        session, dataset, publication, actor_id=uuid.UUID(user_id)
+    )
+    share = await apply_fields_for_job(
+        session,
+        uuid.UUID(job_id),
+        dataset,
+        user_metadata,
+        audience_before=before,
+        share_groups=not groups_first,
+    )
+    await hold_to_entry_groups(
+        session,
+        dataset.id,
+        user_metadata,
+        because=(first or share).kept_because,
+    )
+
+
 @asynccontextmanager
 async def _job_phase_session(
     job_uuid: uuid.UUID,
@@ -612,33 +678,6 @@ def _bind_task_log_context(*, task_name: str, job_id: str, **extra: object) -> N
     )
 
 
-# File formats whose missing CRS declaration conventionally means EPSG:4326
-# (lon/lat). Anything else with geometry but no detectable CRS must fail (or
-# carry a user srid_override) instead of silently assuming 4326. Shared by
-# ingest_file and reupload_file, so a reupload cannot skip the gate.
-ASSUMES_4326_SUFFIXES = (".csv", ".geojson", ".json", ".xlsx", ".xls")
-
-
-def check_missing_crs(
-    *,
-    file_path: str,
-    has_geometry: bool,
-    detected_srid: int | None,
-    srid_override: int | None,
-) -> str | None:
-    """Missing-CRS gate: the error message when a spatial source declares no
-    CRS and the user gave no override, or None when ingest may proceed."""
-    if not has_geometry or detected_srid is not None or srid_override is not None:
-        return None
-    if file_path.lower().endswith(ASSUMES_4326_SUFFIXES):
-        return None
-    return (
-        "Missing CRS: no coordinate system detected. "
-        "Ensure the file includes CRS information "
-        "(e.g., .prj file for Shapefiles) or provide an SRID override."
-    )
-
-
 def _resolve_effective_srid(
     *,
     detected_srid: int | None,
@@ -675,23 +714,47 @@ async def _detect_and_override_geometry(
 
     ``renamed_columns`` is what ``rename_reserved_columns`` returned: a column
     the user picked may have moved to ``src_<name>`` since the preview, and the
-    override must read it under its new name.
+    override must read it under its new name. A picked name is read as the
+    loader stored it; one the table lacks raises the coded
+    ``geometry_columns_not_found`` refusal.
 
     Callers are responsible for importing the file as non-spatial (see the
     ``ogr_geometry_type = None if user_wants_geom else ...`` branch in
     ``ingest_file``) before invoking this helper.
     """
+    from sqlalchemy import text as _text
+
+    from app.core import geometry_build_errors
+    from app.platform.column_names import laundered_column_name
     from app.processing.ingest.metadata import _qtable
 
     moved = {r["original"]: r["renamed"] for r in renamed_columns or []}
 
     def _chosen(key: str) -> str | None:
-        name = (user_metadata.get(key) or "").lower()
+        name = laundered_column_name(user_metadata.get(key) or "")
         return moved.get(name, name) or None
 
     x_column = _chosen("x_column")
     y_column = _chosen("y_column")
     geom_column = _chosen("geom_column")
+
+    if not (x_column and y_column) and not geom_column:
+        return None
+    used = ("x_column", "y_column") if x_column and y_column else ("geom_column",)
+    stored = set(
+        (
+            await session.execute(
+                _text(
+                    "SELECT attname FROM pg_attribute WHERE attrelid = "
+                    "to_regclass(:table) AND attnum > 0 AND NOT attisdropped"
+                ),
+                {"table": _qtable(table_name, schema=_current_tenant_schema())},
+            )
+        ).scalars()
+    )
+    missing = [user_metadata[key] for key in used if _chosen(key) not in stored]
+    if missing:
+        raise geometry_build_errors.columns_not_found(missing)
 
     if x_column and y_column:
         from app.processing.ingest.metadata import construct_point_geometry
@@ -707,8 +770,6 @@ async def _detect_and_override_geometry(
         return "Point"
 
     if geom_column:
-        from sqlalchemy import text as _text
-
         from app.processing.ingest.metadata import construct_wkt_geometry
 
         await construct_wkt_geometry(
@@ -730,284 +791,6 @@ async def _detect_and_override_geometry(
         return geometry_type
 
     return None
-
-
-async def run_paged_arcgis_service_fetch(
-    *,
-    service_type_raw: str,
-    service_type: str,
-    source_url: str,
-    layer_name: str,
-    layer_id: "int | str | None",
-    token: "str | None",
-    staging_table: str,
-    db_conn_str: str,
-    schema: str,
-    feature_count: int,
-    page_size: int,
-    order_field: str,
-    is_non_spatial: bool = False,
-    on_spawn: Any = None,
-    on_page: Any = None,
-    planned_ids: tuple[int, ...] | None = None,
-    return_z: bool = False,
-) -> None:
-    """Guarded ArcGIS paging shared by initial import and refresh/reupload.
-
-    Both doors distrust driver-side paging: a page that makes no row-count
-    progress aborts rather than looping or silently stopping short.
-
-    ``on_spawn`` is forwarded to every page's subprocess spawn (the refresh
-    door's origin-contact stamp is a monotonic OR, so repeated arming is
-    harmless). ``on_page`` (async, ``(imported_rows, feature_count)``) lets
-    the import path publish per-page progress; pass None to skip.
-    """
-    from sqlalchemy import text as _text
-
-    from app.core.db import async_session
-    from app.platform.extensions import get_processing_port
-    from app.processing.ingest import ogr
-    from app.processing.ingest.metadata import _qtable
-
-    port = get_processing_port()
-    imported_rows, append = 0, False
-    force_arcgis_geojson = bool(planned_ids and max(planned_ids) > (1 << 31) - 1)
-    if planned_ids is not None:
-        planned_chunk_size = min(page_size, _ARCGIS_OBJECT_ID_FETCH_CHUNK_SIZE)
-
-        def _fits_gdal_get_url(object_ids: tuple[int, ...]) -> bool:
-            # Use the same builder as the actual import so this includes the
-            # ArcGIS options and a query-form credential without exposing the
-            # resulting URL in an error or log.
-            page_source, _ = port.build_gdal_source(
-                service_type_raw,
-                source_url,
-                layer_name,
-                layer_id,
-                token=token,
-                order_field=order_field,
-                result_limit=None,
-                result_offset=None,
-                object_ids=object_ids,
-                force_arcgis_geojson=force_arcgis_geojson,
-                return_z=return_z,
-            )
-            return len(page_source.encode("utf-8")) <= _ARCGIS_GDAL_GET_URL_MAX_BYTES
-
-        page_specs: list[tuple[int | None, tuple[int, ...] | None]] = []
-        start = 0
-        while start < len(planned_ids):
-            remaining = min(planned_chunk_size, len(planned_ids) - start)
-            candidate = planned_ids[start : start + remaining]
-            if _fits_gdal_get_url(candidate):
-                page_specs.append((None, candidate))
-                start += remaining
-                continue
-
-            # A count-only chunk can exceed the URL limits of proxies when
-            # object IDs are long signed 64-bit values. Find the largest
-            # prefix that the actual GDAL GET request can transport.
-            lower, upper = 1, remaining - 1
-            largest_fitting = 0
-            while lower <= upper:
-                midpoint = (lower + upper) // 2
-                if _fits_gdal_get_url(planned_ids[start : start + midpoint]):
-                    largest_fitting = midpoint
-                    lower = midpoint + 1
-                else:
-                    upper = midpoint - 1
-            if largest_fitting == 0:
-                raise ogr.IngestionError(
-                    "ArcGIS object-ID request exceeds the safe URL transport budget."
-                )
-            page_specs.append((None, planned_ids[start : start + largest_fitting]))
-            start += largest_fitting
-    else:
-        page_specs = [(offset, None) for offset in range(0, feature_count, page_size)]
-    for offset, object_ids in page_specs:
-        page_source, page_layer = port.build_gdal_source(
-            service_type_raw,
-            source_url,
-            layer_name,
-            layer_id,
-            token=token,
-            order_field=order_field,
-            result_limit=None if object_ids is not None else page_size,
-            result_offset=offset,
-            object_ids=object_ids,
-            force_arcgis_geojson=force_arcgis_geojson,
-            return_z=return_z,
-        )
-        await ogr.run_ogr2ogr_service(
-            page_source,
-            page_layer,
-            staging_table,
-            db_conn_str,
-            service_type,
-            token=token,
-            is_non_spatial=is_non_spatial,
-            append=append,
-            schema=schema,
-            on_spawn=on_spawn,
-            keep_z=return_z,
-        )
-        async with async_session() as session:
-            result = await session.execute(
-                _text(f"SELECT COUNT(*) FROM {_qtable(staging_table, schema=schema)}")
-            )
-            next_imported_rows = int(result.scalar_one())
-        grew = next_imported_rows - imported_rows
-        if grew <= 0:
-            raise ogr.IngestionError(
-                "ArcGIS service import made no row-count progress "
-                f"at offset {offset if offset is not None else 'ID chunk'}; upstream pagination may be "
-                "unsupported or returned an empty page."
-            )
-        expected = (
-            len(object_ids)
-            if object_ids is not None
-            else min(page_size, feature_count - offset)
-        )
-        if grew != expected:
-            # Positive growth alone isn't enough: a server returning fewer
-            # rows than requested while offset advances by page_size would
-            # silently skip records. A mid-fetch source mutation trips this
-            # too; failing is the safe direction.
-            raise ogr.IngestionError(
-                f"ArcGIS page at offset {offset if offset is not None else 'ID chunk'} returned {grew} rows where "
-                f"{expected} were expected; the server may cap responses "
-                "below its advertised page size or the source changed "
-                "mid-fetch. Refusing to continue with a potentially "
-                "incomplete copy."
-            )
-        imported_rows = next_imported_rows
-        if on_page is not None:
-            await on_page(imported_rows, feature_count)
-        append = True
-
-
-_ARCGIS_SAFE_OID_FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
-_ARCGIS_MAX_OID = (1 << 63) - 1
-# ``build_gdal_source`` bounds the query-form objectIds request to this size.
-# The normal service page limit can be larger, so planned-ID fetches must not
-# reuse it unchecked.
-_ARCGIS_OBJECT_ID_FETCH_CHUNK_SIZE = 1_000
-# Keep GET requests below common proxy limits. The source builder includes the
-# driver prefix, endpoint, ArcGIS query parameters, and any query-form token.
-_ARCGIS_GDAL_GET_URL_MAX_BYTES = 8 * 1024
-
-
-def _arcgis_staged_oid_digest(oid_field: str, ids: list[int]) -> str:
-    payload = json.dumps(
-        {"oid_field": oid_field, "ids": sorted(ids)},
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
-    return hashlib.sha256(payload.encode("ascii")).hexdigest()
-
-
-async def verify_arcgis_staged_oid_coverage(
-    session: Any,
-    *,
-    schema: str,
-    table_name: str,
-    oid_field: str,
-    planned_ids: tuple[int, ...],
-) -> dict[str, Any]:
-    """Compare staged source OIDs with one bounded, preplanned ArcGIS set.
-
-    The `gid` primary key is GeoLens-local (`-lco FID=gid`) and must never be
-    treated as upstream identity. This returns compact evidence; raw source
-    IDs remain only in worker memory.
-    """
-    from sqlalchemy import text
-
-    from app.processing.ingest.metadata import _qtable, get_column_info
-
-    if not _ARCGIS_SAFE_OID_FIELD.fullmatch(oid_field):
-        return {
-            "status": "unavailable",
-            "reason": "unsupported_oid_field",
-            "oid_field": oid_field,
-        }
-    columns = await get_column_info(session, table_name, schema=schema)
-    matching_columns = [
-        column["name"]
-        for column in columns
-        if isinstance(column.get("name"), str)
-        and column["name"].casefold() == oid_field.casefold()
-    ]
-    if len(matching_columns) != 1:
-        return {
-            "status": "unavailable",
-            "reason": "source_oid_not_preserved",
-            "oid_field": oid_field,
-        }
-
-    # The identifier is constrained above; table/schema use the existing
-    # catalog table validator. The limit detects an ignored objectIds filter
-    # without materializing an unbounded source response in worker memory.
-    safe_oid_field = matching_columns[0]
-    query = (
-        f'SELECT "{safe_oid_field}", COUNT(*) '
-        f"FROM {_qtable(table_name, schema=schema)} "
-        f'GROUP BY "{safe_oid_field}" '
-        f"LIMIT {len(planned_ids) + 1}"
-    )
-    result = await session.execute(
-        # codeql[py/sql-injection]
-        text(query)
-    )
-    rows = result.all()
-    if len(rows) > len(planned_ids):
-        return {
-            "status": "mismatched",
-            "reason": "unexpected_source_oid_cardinality",
-            "oid_field": oid_field,
-            "planned_count": len(planned_ids),
-            "staged_distinct_count": len(rows),
-        }
-
-    staged_ids: list[int] = []
-    duplicate_count = 0
-    invalid_count = 0
-    for source_id, occurrences in rows:
-        if (
-            isinstance(source_id, bool)
-            or not isinstance(source_id, int)
-            or source_id < 0
-            or source_id > _ARCGIS_MAX_OID
-        ):
-            invalid_count += int(occurrences)
-            continue
-        staged_ids.append(source_id)
-        if occurrences > 1:
-            duplicate_count += int(occurrences) - 1
-
-    planned = set(planned_ids)
-    staged = set(staged_ids)
-    missing_count = len(planned - staged)
-    unexpected_count = len(staged - planned)
-    status = (
-        "matched"
-        if not invalid_count
-        and not duplicate_count
-        and not missing_count
-        and not unexpected_count
-        else "mismatched"
-    )
-    return {
-        "status": status,
-        "oid_field": oid_field,
-        "planned_count": len(planned_ids),
-        "staged_distinct_count": len(staged),
-        "missing_count": missing_count,
-        "unexpected_count": unexpected_count,
-        "duplicate_count": duplicate_count,
-        "invalid_count": invalid_count,
-        "staged_id_set_digest": _arcgis_staged_oid_digest(oid_field, staged_ids),
-    }
 
 
 async def load_job_for_error_write(
@@ -1060,206 +843,6 @@ async def load_job_for_error_write(
         return None
 
 
-# Draws in a row before a quicklook stops chasing a table that keeps changing.
-_QUICKLOOK_DRAWS = 3
-
-
-async def _generate_quicklook(session, dataset_id: uuid.UUID, table_name: str) -> bool:
-    """Draw ``table_name``'s quicklook and point the dataset at it (non-fatal).
-
-    Runs after the commit that published the table, so a connection-killing
-    query (OOM, timeout on complex geometry) cannot roll back the dataset.
-    Separate try/except blocks around generate+upload, the URI write and
-    the commit let operators tell which phase failed from the logs.
-
-    The caller must pass a fresh session, not the one that published the
-    table. The generation timeout can cancel the inner geom query mid-flight
-    and poison the asyncpg cursor; the defensive ``rollback()`` then expires
-    every ORM attribute (``expire_on_rollback=True``). On the publishing
-    session that trips ``MissingGreenlet`` on ``dataset.record``'s next lazy
-    access.
-
-    Every draw writes an object of its own and swings the dataset's pointer to
-    it only while the tile version is still the one the draw read, so an older
-    draw can neither overwrite a newer image nor take the pointer back. Each
-    change to the data rolls the tile version, so a draw that sees the version
-    move while it ran draws again. A new key per draw also gives the image a
-    new identity for caches and for the reconcile sweep's probe.
-    The draw holds only the caller's session, one pooled connection.
-
-    The caller's view of ``quicklook_256_uri`` is stale after this returns.
-    Returns whether the last draw landed, or True when the dataset is gone.
-    """
-    from sqlalchemy import select
-
-    from app.platform.extensions import get_processing_port
-
-    Dataset = get_processing_port().get_dataset_orm_class()
-    content_version = select(Dataset.tile_cache_version).where(Dataset.id == dataset_id)
-    landed = False
-    try:
-        for _ in range(_QUICKLOOK_DRAWS):
-            drawn = await session.scalar(content_version)
-            landed = await _draw_quicklook(session, dataset_id, table_name, drawn)
-            # A draw that failed can leave its transaction aborted.
-            await session.rollback()
-            if await session.scalar(content_version) == drawn:
-                return landed
-    except Exception as exc:  # broad: the dataset is already published
-        structlog.get_logger().warning(
-            "quicklook_failed", phase="version", table=table_name, error=str(exc)
-        )
-        return False
-    return landed
-
-
-async def _draw_quicklook(
-    session, dataset_id: uuid.UUID, table_name: str, drawn_version: int | None
-) -> bool:
-    """Draw, upload and record the quicklook once.
-
-    ``drawn_version`` is the tile version the draw started from; the pointer
-    only moves while the dataset still has it. Returns whether the image
-    landed or the dataset is gone.
-    """
-    import io as _io
-
-    from sqlalchemy import select, update
-
-    from app.core.db.tenant_session import current_tenant_var
-    from app.platform.extensions import get_processing_port
-    from app.platform.storage.titiler_url import resolve_storage_key
-
-    _ql_log = structlog.get_logger()
-    ql_storage = get_storage()
-    ql_key = f"vectors/{dataset_id}/quicklook_256_{uuid.uuid4().hex[:12]}.png"
-    stored_key = resolve_storage_key(ql_key, tenant_id=current_tenant_var.get())
-    try:
-        from app.processing.vector.quicklook import (
-            generate_vector_quicklook_with_timeout as generate_vector_quicklook,
-        )
-
-        ql_bytes = await generate_vector_quicklook(
-            session,
-            table_name,
-            "",
-            256,
-            schema=_current_tenant_schema(),
-        )
-        # Ends the read before the upload, since its transaction holds the
-        # table against a later replacement's rename. Also recovers a cursor
-        # a wait_for cancel poisoned.
-        await session.rollback()
-        await ql_storage.put(stored_key, _io.BytesIO(ql_bytes))
-    except asyncio.CancelledError:
-        # Providers drain the write before re-raising, so the object exists.
-        await asyncio.shield(_reap_quicklook(ql_storage, stored_key, table_name))
-        raise
-    except Exception as _ql_exc:  # broad: quicklook generation is non-fatal; geometry rendering can OOM/timeout
-        _ql_log.warning(
-            "quicklook_failed",
-            phase="generate",
-            table=table_name,
-            error=str(_ql_exc),
-        )
-        # An upload can complete remotely and still raise, so the key is reaped.
-        await _reap_quicklook(ql_storage, stored_key, table_name)
-        return False
-
-    # The write is IO that can raise on a dead connection, and the dataset is
-    # already published, so its failure is only logged.
-    Dataset = get_processing_port().get_dataset_orm_class()
-    previous_uri: str | None = None
-    try:
-        previous_uri = await session.scalar(
-            select(Dataset.quicklook_256_uri)
-            .where(Dataset.id == dataset_id)
-            .with_for_update(key_share=True)
-        )
-        written = await session.execute(
-            update(Dataset)
-            .where(
-                Dataset.id == dataset_id,
-                Dataset.tile_cache_version.is_not_distinct_from(drawn_version),
-            )
-            .values(quicklook_256_uri=ql_key)
-            .execution_options(synchronize_session=False)
-        )
-        swung = bool(written.rowcount)
-        gone = not swung and (
-            await session.scalar(select(Dataset.id).where(Dataset.id == dataset_id))
-            is None
-        )
-    except asyncio.CancelledError:
-        # Nothing was committed, so the unreferenced upload is reaped.
-        await asyncio.shield(session.rollback())
-        await asyncio.shield(_reap_quicklook(ql_storage, stored_key, table_name))
-        raise
-    except Exception as _ql_recovery_exc:  # broad: non-fatal contract — connection drop between upload and recovery must not propagate
-        try:
-            await session.rollback()
-        except Exception:  # broad: best-effort cleanup; connection may be irrecoverable
-            pass
-        await _reap_quicklook(ql_storage, stored_key, table_name)
-        _ql_log.warning(
-            "quicklook_failed",
-            phase="recovery",
-            table=table_name,
-            error=str(_ql_recovery_exc)[:500],
-        )
-        return False
-
-    if gone or not swung:
-        # A delete that reaped vectors/{id}/ before this upload left it unowned,
-        # and a draw the data outran must not leave its image behind.
-        await session.rollback()
-        await _reap_quicklook(ql_storage, stored_key, table_name)
-        return gone
-
-    try:
-        await session.commit()
-    except asyncio.CancelledError:
-        # The commit may or may not have landed; only an unreferenced image goes.
-        await asyncio.shield(session.rollback())
-        landed = await asyncio.shield(
-            session.scalar(
-                select(Dataset.quicklook_256_uri).where(Dataset.id == dataset_id)
-            )
-        )
-        if landed != ql_key:
-            await asyncio.shield(_reap_quicklook(ql_storage, stored_key, table_name))
-        raise
-    except (
-        Exception
-    ) as _ql_commit_exc:  # broad: transient commit failure after successful generation
-        await session.rollback()
-        # The commit may have landed, so the image stays; reaping a live one would 404.
-        _ql_log.warning(
-            "quicklook_failed",
-            phase="commit",
-            table=table_name,
-            error=str(_ql_commit_exc),
-        )
-        return False
-    if previous_uri and previous_uri != ql_key:
-        await _reap_quicklook(
-            ql_storage,
-            resolve_storage_key(previous_uri, tenant_id=current_tenant_var.get()),
-            table_name,
-        )
-    return True
-
-
-async def _reap_quicklook(storage, stored_key: str, table_name: str) -> None:
-    """Delete an image nothing points at; a leftover only costs storage."""
-    try:
-        await storage.delete(stored_key)
-    except Exception as exc:  # broad: an orphaned image only costs storage
-        structlog.get_logger().warning(
-            "quicklook_reap_failed", table=table_name, error=str(exc)
-        )
-
-
 async def _detect_3d_and_promote_elev(
     session, table_name: str, metadata: dict, *, schema: str
 ) -> dict:
@@ -1297,6 +880,11 @@ async def _finalize_ingest(ctx: IngestContext):
     for field descriptions. Returns the created Dataset ORM instance.
     """
     from app.platform.extensions import get_processing_port
+    from app.processing.ingest.manifest_dataset_fields import apply_dataset_fields
+    from app.processing.ingest.manifest_publication import (
+        settle_created_publication,
+        settle_stored_publication,
+    )
     from app.processing.ingest.metadata_attributes import apply_source_field_labels
     from app.processing.ingest.metadata import compute_quality_score
     from app.processing.ingest.tasks_staging import _run_staging_pipeline
@@ -1306,7 +894,6 @@ async def _finalize_ingest(ctx: IngestContext):
     session = ctx.session
     job = ctx.job
     table_name = ctx.table_name
-    user_metadata = ctx.user_metadata
     source_filename = ctx.source_filename
 
     _schema = _current_tenant_schema()
@@ -1323,6 +910,11 @@ async def _finalize_ingest(ctx: IngestContext):
     three_d = staging.three_d
     sample_values = staging.sample_values
 
+    # The visibility the record is created with; judged once more just
+    # before the commit.
+    user_metadata = await settle_stored_publication(
+        session, job, None, ctx.user_metadata
+    )
     dataset_name = user_metadata.get("title") or source_filename or table_name
     ingestion_fields: dict = {
         **metadata,
@@ -1368,19 +960,21 @@ async def _finalize_ingest(ctx: IngestContext):
     # dataset. Service ingest supplies the enriched URL through ctx.source_url;
     # an uploaded file has no remote origin to point at, so its origin_uri
     # stays NULL and only the ref carries the filename.
-    ingest_origin_kind = classify_origin(ctx.source_format)
-    set_dataset_origin(
-        dataset,
-        ingest_origin_kind,
-        uri=ctx.source_url,
-        **(ctx.origin_ref or {}),
+    binding = SourceBinding.from_ref(
+        ctx.source_format, ctx.origin_ref, uri=ctx.origin_uri or ctx.source_url
     )
-    # A first service or STAC ingest fetched its bytes from the origin moments
-    # ago, so the import is a contact, as in the reupload swap. Otherwise a
+    # A first service, STAC or database ingest read its data from the origin
+    # moments ago, so the import is a contact, as in the reupload swap. Otherwise a
     # freshly imported service dataset would report last_checked_at NULL until
-    # someone probed it.
-    if ingest_origin_kind in ("service", "stac"):
-        dataset.last_checked_at = datetime.now(timezone.utc)
+    # someone probed it. create_dataset dated freshness.
+    restamp(
+        dataset,
+        binding,
+        contacted_at=datetime.now(timezone.utc)
+        if binding.kind in CONTACTED_ORIGIN_KINDS
+        else None,
+        refreshed_at=KEEP,
+    )
 
     # Compute quality score (requires Dataset to exist for metadata checks)
     quality_score = await compute_quality_score(
@@ -1391,6 +985,10 @@ async def _finalize_ingest(ctx: IngestContext):
         schema=_schema,
     )
     dataset.quality_detail = quality_score
+    await apply_dataset_fields(session, job, dataset, user_metadata)
+    # Once more after the quota wait and the quality scan, last before the
+    # commit, so a restriction or demotion committed meanwhile is seen.
+    await settle_created_publication(session, job, dataset.record, user_metadata)
 
     # Complete the job and commit dataset + job atomically. The attempt
     # predicate is the worker lease fence: if a stale worker resumes after a
@@ -1515,7 +1113,8 @@ async def _run_service_import_with_wfs_fallback(
     Extracts the retry pattern that appears in both ingest_service and
     reupload_service. If the initial import raises
     ``IngestionError`` and the layer name has a ``ns:name`` prefix,
-    retries with the unqualified name. If ``auth_error_message`` is
+    retries with the unqualified name; a ``WfsCountMismatchError`` is
+    final and never retried. If ``auth_error_message`` is
     provided and the token is None and the error looks like an auth
     failure, re-raises with the custom message so users get a clear
     "you probably need a token" hint instead of the raw GDAL stderr.
@@ -1523,15 +1122,19 @@ async def _run_service_import_with_wfs_fallback(
     ``import_fn`` must be an async callable that accepts a single
     ``layer_name: str`` argument and does the actual ogr2ogr work.
     """
-    from app.processing.ingest.ogr import IngestionError
+    from app.processing.ingest.ogr import IngestionError, WfsCountMismatchError
 
     try:
         await import_fn(source_layer)
+    except WfsCountMismatchError:
+        raise
     except IngestionError as exc:
         if ":" in source_layer:
             unqualified = source_layer.split(":", 1)[1]
             try:
                 await import_fn(unqualified)
+            except WfsCountMismatchError:
+                raise
             except IngestionError as retry_exc:
                 if (
                     auth_error_message is not None
@@ -1608,7 +1211,9 @@ async def install_candidate_table(
 
     from app.platform.jobs.heartbeat import previous_version_table
     from app.processing.ingest.metadata import _qtable
+    from app.platform.dataset_origin import geolens_owns_live_relation
     from app.processing.ingest.previous_version import (
+        forget_kept_versions,
         kept_tables_to_drop,
         refuse_dependent_relations,
         require_free_previous_version_name,
@@ -1648,16 +1253,22 @@ async def install_candidate_table(
     )
     # A partitioned table's partitions would keep their own names under the
     # renamed parent, where discovery lists them and registration accepts
-    # them, so a replacement drops it rather than keeping it.
-    keeps_live = live_exists and not (live_partitioned and restoring is None)
+    # them, so a replacement drops one GeoLens made rather than keeping it.
+    # A registered one and its partitions are the operator's, and are kept.
+    keeps_live = live_exists and not (
+        live_partitioned
+        and restoring is None
+        and await geolens_owns_live_relation(session, dataset, schema=_tenant_schema)
+    )
     if keeps_live:
         await require_free_previous_version_name(
             session, dataset, keep, schema=_tenant_schema
         )
 
-    dropped = await kept_tables_to_drop(
+    dropped, detached, vacant = await kept_tables_to_drop(
         session, dataset, keeping=keeps_live, restoring=restoring
     )
+    await forget_kept_versions(session, dataset, detached, vacant=vacant)
     locked = (table_name, *([candidate] if restoring is not None else []), *dropped)
 
     # The swap DDL runs in SAVEPOINTs with a single retry on lock_timeout.
@@ -1759,6 +1370,7 @@ async def _write_reupload_catalog(
     source_url: str | None = None,
     file_hash: str | None = None,
     origin_ref: dict[str, Any] | None = None,
+    origin_uri: str | None = None,
     field_labels: dict | None,
     job_id: uuid.UUID | None = None,
 ) -> tuple[Any, dict]:
@@ -1769,7 +1381,8 @@ async def _write_reupload_catalog(
 
     ``origin_ref`` carries the typed per-origin payload for the bytes this
     swap installs, minus the ``kind`` discriminator (derived from
-    ``source_format``). Same contract as ``IngestContext.origin_ref``: keys go
+    ``source_format``), and ``origin_uri`` the pointer when it isn't
+    ``source_url``. Same contract as ``IngestContext.origin_ref``: keys go
     through the per-kind allowlist, and callers supply their own rather than
     one being inferred here.
 
@@ -1802,7 +1415,6 @@ async def _write_reupload_catalog(
     )
     await stamp_kept_versions(session, dataset, dataset.current_version)
 
-    dataset.source_format = source_format
     dataset.source_filename = source_filename
     dataset.original_srid = original_srid
     dataset.current_version = new_version
@@ -1817,12 +1429,27 @@ async def _write_reupload_catalog(
     # stale pointer. Kind is derived from the new source_format, as on first
     # ingest, so a service reupload stays a service origin and a file
     # reupload clears `origin_uri`.
-    origin_kind = classify_origin(source_format)
-    link_losses = set_dataset_origin(
+    binding = SourceBinding.from_ref(
+        source_format, origin_ref, uri=origin_uri or source_url
+    )
+    # The swap commit time, which is what migration 0036's backfill reads off
+    # max(dataset_versions.uploaded_at) for a pre-existing dataset. A Python
+    # datetime rather than func.now(): a SQL expression leaves the attribute
+    # expired after flush, and the next read of dataset.last_refreshed_at then
+    # lazy-loads against a session that may already be closed.
+    swap_time = datetime.now(timezone.utc)
+    # For a service, STAC or database origin this swap is a contact: the bytes
+    # were read from that origin moments ago. Leaving last_checked_at NULL
+    # would make the API claim the origin was never contacted, and a NULL
+    # source_health would read as "unknown". A file upload or registered
+    # table stamps nothing.
+    contacted = binding.kind in CONTACTED_ORIGIN_KINDS
+    link_losses = restamp(
         dataset,
-        origin_kind,
-        uri=source_url,
-        **(origin_ref or {}),
+        binding,
+        contacted_at=swap_time if contacted else None,
+        refreshed_at=swap_time,
+        health=("healthy", None) if contacted else None,
     )
     if link_losses and job_id is not None:
         from app.platform.jobs.models import IngestJob
@@ -1833,21 +1460,6 @@ async def _write_reupload_catalog(
                 **(job.user_metadata or {}),
                 "origin_link_loss": link_losses,
             }
-    # The swap commit time, which is what migration 0036's backfill reads off
-    # max(dataset_versions.uploaded_at) for a pre-existing dataset. A Python
-    # datetime rather than func.now(): a SQL expression leaves the attribute
-    # expired after flush, and the next read of dataset.last_refreshed_at then
-    # lazy-loads against a session that may already be closed.
-    swap_time = datetime.now(timezone.utc)
-    # set_dataset_origin just cleared the probe state, and for a service or
-    # STAC origin this swap is a contact: the bytes were fetched from that
-    # origin moments ago. Leaving last_checked_at NULL would make the API claim
-    # the origin was never contacted. source_health stays NULL: the health
-    # vocabulary belongs to the probe's classifier. A file upload or
-    # registered table contacts nothing and stamps nothing.
-    if origin_kind in ("service", "stac"):
-        dataset.last_checked_at = swap_time
-    dataset.last_refreshed_at = swap_time
 
     version = DatasetVersion(
         dataset_id=dataset.id,
@@ -1862,6 +1474,7 @@ async def _write_reupload_catalog(
         file_hash=file_hash,
         original_srid=original_srid,
         column_info=dataset.column_info,
+        geometry_columns=selection_fields(binding.ref),
         is_3d=measurement.three_d.get("is_3d"),
         n_dims=measurement.three_d.get("n_dims"),
         uploaded_by=actor_id,
@@ -1877,7 +1490,9 @@ async def _write_reupload_catalog(
             resource_id=dataset.id,
             details={
                 "version_number": new_version,
-                "source_type": "service_url" if source_url else "file",
+                "source_type": "service_url"
+                if source_url
+                else ("database" if binding.kind == "database" else "file"),
                 "source_format": source_format,
                 "source_filename": source_filename,
             },

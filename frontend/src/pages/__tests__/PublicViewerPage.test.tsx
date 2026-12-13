@@ -18,12 +18,23 @@ const legendMock = vi.hoisted(() => ({
   props: null as React.ComponentProps<typeof LayerLegend> | null,
 }));
 
+const framedMock = vi.hoisted(() => ({ framed: false }));
+
+vi.mock('@/lib/embed-context', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/embed-context')>()),
+  isFramed: () => framedMock.framed,
+}));
+
 vi.mock('@/hooks/use-maps', () => ({
   useSharedMap: vi.fn(),
 }));
 
 vi.mock('@/components/viewer/hooks/use-viewer-layers', () => ({
   useViewerLayers: vi.fn(),
+}));
+
+vi.mock('@/hooks/use-new-version', () => ({
+  useNewServerVersion: () => '9.9.9',
 }));
 
 vi.mock('@/hooks/use-document-title', () => ({
@@ -128,6 +139,7 @@ describe('PublicViewerPage', () => {
   beforeEach(() => {
     viewerMapMock.props = null;
     legendMock.props = null;
+    framedMock.framed = false;
 
     mockedUseSharedMap.mockReturnValue({
       data: SHARED_MAP,
@@ -221,10 +233,31 @@ describe('PublicViewerPage', () => {
     expect(screen.queryByRole('link', { name: /^github$/i })).not.toBeInTheDocument();
   });
 
+  it('shows the new-version banner on a shared map but not in an embed', () => {
+    const { unmount } = renderPage('/m/share-token');
+    expect(screen.getByText(/new version/i)).toBeInTheDocument();
+    unmount();
+    renderPage('/m/share-token?embed=true');
+    expect(screen.queryByText(/new version/i)).not.toBeInTheDocument();
+  });
+
   it('renders no app footer on embedded shared-map pages', () => {
     renderPage('/m/share-token?embed=true');
 
     expect(screen.queryByRole('contentinfo')).not.toBeInTheDocument();
+  });
+
+  describe('cooperative gestures', () => {
+    it.each([
+      ['an embed inside a frame', '/m/share-token?embed=true', true, true],
+      ['an embed opened directly', '/m/share-token?embed=true', false, false],
+      ['a share link inside a frame', '/m/share-token', true, false],
+    ])('%s', async (_name, route, framed, expected) => {
+      framedMock.framed = framed;
+      renderPage(route);
+      await screen.findByTestId('viewer-map');
+      expect(viewerMapMock.props?.cooperativeGestures).toBe(expected);
+    });
   });
 
   describe('embed legend default', () => {
@@ -486,6 +519,49 @@ describe('PublicViewerPage', () => {
       expect(has404Error).toBe(false);
 
       consoleErrorSpy.mockRestore();
+    });
+
+    describe('error card actions', () => {
+      beforeEach(() => {
+        mockedUseSharedMap.mockReturnValue({
+          data: null,
+          isLoading: false,
+          isError: false,
+          error: null,
+        } as unknown as ReturnType<typeof useSharedMap>);
+      });
+      afterEach(() => {
+        framedMock.framed = false;
+      });
+
+      it('opens both actions in a new tab inside an embed frame', () => {
+        framedMock.framed = true;
+        renderPage('/m/bad-token?embed=true');
+        for (const name of [/browse catalog/i, /sign in/i]) {
+          const link = screen.getByRole('link', { name });
+          expect(link).toHaveAttribute('data-slot', 'button');
+          expect(link).toHaveAttribute('target', '_blank');
+          expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+          expect(link).toHaveAccessibleName(/opens in a new tab/i);
+        }
+      });
+
+      it('opens both actions in a new tab for a framed share link without embed=true', () => {
+        framedMock.framed = true;
+        renderPage('/m/bad-token');
+        for (const name of [/browse catalog/i, /sign in/i]) {
+          expect(screen.getByRole('link', { name })).toHaveAttribute('target', '_blank');
+        }
+      });
+
+      it('keeps them in-app outside a frame', () => {
+        renderPage('/m/bad-token?embed=true');
+        for (const name of [/browse catalog/i, /sign in/i]) {
+          const link = screen.getByRole('link', { name });
+          expect(link).toHaveAttribute('data-slot', 'button');
+          expect(link).not.toHaveAttribute('target');
+        }
+      });
     });
 
     // Test 2: valid 200 path: viewer renders normally

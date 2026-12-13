@@ -20,6 +20,12 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.db import Base
 
 
+# The stamp for every write to a collection row: the time of the write, never
+# earlier than the stored value. ``now()`` is the transaction's start, which a
+# writer that waited for the row can leave behind a change committed meanwhile.
+COLLECTION_UPDATED_AT_ON_WRITE = text("greatest(updated_at, clock_timestamp())")
+
+
 class Collection(Base):
     __tablename__ = "collections"
     __table_args__ = (
@@ -60,7 +66,9 @@ class Collection(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=COLLECTION_UPDATED_AT_ON_WRITE,
     )
 
 
@@ -120,6 +128,8 @@ class DatasetVersion(Base):
     geometry_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     file_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     column_info: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # The x/y or WKT columns this version's geometry was built from, and their CRS.
+    geometry_columns: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # What a restore of this version puts back on the dataset.
     original_srid: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_3d: Mapped[bool | None] = mapped_column(Boolean, nullable=True)

@@ -111,9 +111,23 @@ def conversions(monkeypatch):
     # Distinctive and long enough that a range is a genuine slice, and every byte
     # value present so a splice is detectable wherever it lands.
     counter = Conversions(root, bytes(range(256)) * 40)
-    monkeypatch.setattr("app.processing.export.router.export_dataset", counter)
+    monkeypatch.setattr("app.processing.export.selection.export_dataset", counter)
+
+    async def _no_probe(*args, **kwargs):
+        # The datasets here have no table behind them to plan a filter against.
+        return None
+
+    monkeypatch.setattr(
+        "app.processing.export.selection.reject_ill_typed_filter", _no_probe
+    )
     yield counter
     shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.fixture
+def admin_auth_header(admin_auth_header: dict) -> dict:
+    """These tests pin the identity representation; gzip has its own tests."""
+    return {**admin_auth_header, "Accept-Encoding": "identity"}
 
 
 @pytest.fixture(autouse=True)
@@ -1671,7 +1685,7 @@ async def test_a_cached_probe_does_not_recount_the_selection(
     The dataset is over the unfiltered ceiling and the request carries a filter,
     which is the only shape that reaches the COUNT at all.
     """
-    import app.processing.export.router as router_module
+    import app.processing.export.selection as selection_module
 
     counts = {"n": 0}
 
@@ -1681,7 +1695,7 @@ async def test_a_cached_probe_does_not_recount_the_selection(
         counts["n"] += 1
         return 1
 
-    monkeypatch.setattr(router_module, "_count_selected_features", _counted)
+    monkeypatch.setattr(selection_module, "_count_selected_features", _counted)
 
     dataset = await _dataset(
         test_db_session, "Counted Probe", feature_count=_OVER_THE_CEILING
@@ -2149,7 +2163,8 @@ async def test_a_remote_put_drains_its_thread_before_the_caller_cleans_up(
 
             def _upload():
                 upload_started.set()
-                time.sleep(0.3)  # the SDK still working after the cancel
+                # test-wait: SDK upload still running after the cancel
+                time.sleep(0.3)
                 events.append("upload-returned")
 
             await run_in_thread_draining(_upload)
@@ -2228,46 +2243,30 @@ def test_both_remote_puts_drain_their_upload_thread():
 
 
 @pytest.mark.parametrize("accept_encoding", ["gzip", "x-gzip", "br, gzip;q=0.9"])
-async def test_the_export_route_is_never_gzipped_and_others_still_are(
+async def test_the_export_route_gzips_under_its_own_validator_and_others_still_are(
     client: AsyncClient,
     admin_auth_header: dict,
     test_db_session,
     conversions,
     accept_encoding,
 ):
-    """A compressed 200 and a raw 206 must not share one ETag — on THIS route only.
+    """A gzipped text export never shares the ETag of the raw bytes.
 
-    Parametrized over the spellings that trip ``GZipMiddleware``: it
-    engages on a SUBSTRING test, ``"gzip" in Accept-Encoding``,
-    so ``x-gzip`` — which RFC 9110 section 8.4.1.3 makes equivalent to gzip —
-    compresses too. The opt-out applies the same predicate the middleware does,
-    rather than dropping only members that START with gzip.
-
-    `GZipMiddleware` compresses a full response and skips a 206 by design, and
-    this route's validator names the RAW stored bytes, so a client that took it
-    from a compressed 200 and offered it back on an `If-Range` would have it
-    accepted and splice raw bytes at compressed offsets. The COG download route
-    is the same case with `image/tiff`.
-
-    Scoped by PATH, and the second half of this test is why. Excluding the
-    export MEDIA TYPES app-wide would also stop compressing feature GeoJSON and
-    the admin and audit CSV streams — endpoints that serve one representation
-    and never a range, so the safety buys nothing there and the bandwidth loss
-    is a straight regression. Asserting only that exports are uncompressed
-    would pass against that design too.
+    ``GZipMiddleware`` is kept off this route, which compresses its own
+    GeoJSON and CSV under a weak validator distinct from the stored artifact's,
+    so a range of the raw file never meets a tag taken from a gzip 200. Feature
+    GeoJSON elsewhere is still compressed by the middleware.
     """
     dataset = await _dataset(test_db_session, "Gzip Scope")
 
+    raw = await client.get(_url(dataset.id), headers=admin_auth_header)
     export = await client.get(
         _url(dataset.id),
         headers={**admin_auth_header, "Accept-Encoding": accept_encoding},
     )
     assert export.status_code == 200, export.text
-    assert export.headers.get("content-encoding") != "gzip", (
-        f"the export was gzipped for Accept-Encoding: {accept_encoding}; its "
-        f"ETag names the raw bytes every range is a slice of, so one validator "
-        f"would name two byte streams"
-    )
+    assert export.headers.get("content-encoding") == "gzip"
+    assert export.headers["etag"] != raw.headers["etag"]
 
     features = await client.get(
         f"/datasets/{dataset.id}/features?limit=1",
@@ -2402,7 +2401,8 @@ async def test_a_slow_upload_does_not_expire_its_own_artifact(
             return getattr(self._inner, name)
 
         async def put(self, key, data):
-            await asyncio.sleep(1.4)  # longer than the TTL
+            # test-wait: upload slower than the cache TTL
+            await asyncio.sleep(1.4)
             return await self._inner.put(key, data)
 
     monkeypatch.setattr(
@@ -2679,7 +2679,8 @@ def test_two_gpkg_conversions_of_unchanged_data_are_byte_identical(tmp_path):
         return out
 
     first = _convert("a.gpkg")
-    time.sleep(0.05)  # `last_change` has millisecond precision
+    # test-wait: separates the two files' millisecond last_change stamps
+    time.sleep(0.05)
     second = _convert("b.gpkg")
 
     def _last_change(path: Path) -> str:
@@ -3032,24 +3033,17 @@ async def test_a_matching_if_range_resumes_even_on_a_contested_selection(
 
     first = await client.get(url, headers=admin_auth_header)
     etag = first.headers["etag"]
-    selection = [
-        k.split(f"/{dataset.id}/", 1)[1].rsplit("/", 1)[0]
-        for k in await get_storage().list(
-            f"export-cache/{cache._tenant_segment()}/{dataset.id}/"
-        )
-    ][0]
+    [key] = await get_storage().list(
+        f"export-cache/{cache._tenant_segment()}/{dataset.id}/"
+    )
+    selection = key.split(f"/{dataset.id}/", 1)[1].rsplit("/", 1)[0]
+    built_at = cache.parse_artifact_key(key)[0]
     rival = b"a second builder's output, same window"
-    # Stamped a second BEFORE the artifact the client names, deliberately: the
-    # key stamp is whole seconds, and a rival minted in the same second ties
-    # with it, so which one `lookup` calls newest was a tie-break. If the rival
-    # won, the client's If-Range named a representation that was no longer the
-    # current one and the (correct) answer was 200 — a flake that pinned the
-    # wrong thing. Older by a second, the selection is contested and the named
-    # artifact stays current, which is what this test is about.
+    # Older than the artifact the client names, measured from that artifact's own
+    # whole-second stamp: the newest stamp is the current representation, and a
+    # rival dated from the clock overtakes it when the export above is slow.
     await get_storage().put(
-        cache._artifact_key(
-            dataset.id, selection, "c" * 64, len(rival), time.time() - 1
-        ),
+        cache._artifact_key(dataset.id, selection, "c" * 64, len(rival), built_at - 1),
         rival,
     )
 
@@ -3123,7 +3117,7 @@ def _build_export(
 
     Goes through the real writers — the driver named in ``FORMAT_MAP``, then
     that format's production post-step (`normalize_gpkg_timestamps` for GPKG,
-    `_zip_export_files` for shapefile, none for the rest). A test that packaged
+    `_zip_export_files` for shapefile, `normalize_kmz_archive` for KMZ, none for the rest). A test that packaged
     the bytes its own way would be pinning its own mirror of the export path
     rather than the export path.
 
@@ -3134,6 +3128,7 @@ def _build_export(
     """
     from app.processing.export.service import _zip_export_files
     from app.processing.export.service import normalize_gpkg_timestamps
+    from app.processing.export.service import normalize_kmz_archive
 
     stage = work_dir / tag
     stage.mkdir()
@@ -3179,6 +3174,8 @@ def _build_export(
         archive = stage / "export.zip"
         _zip_export_files(str(stage), str(archive))
         return archive
+    if format_key == "kmz":
+        normalize_kmz_archive(str(ogr_output))
     return ogr_output
 
 
@@ -3399,6 +3396,7 @@ def test_every_export_format_is_byte_deterministic(format_key, tmp_path):
 
     evidence: dict = {}
     first = _build_export(format_key, tmp_path, "first", evidence=evidence)
+    # test-wait: gap so the two builds differ in any embedded timestamp
     time.sleep(_DISTINGUISHABLE_BUILD_GAP_SECONDS)
     second = _build_export(format_key, tmp_path, "second", evidence=evidence)
 
@@ -3432,6 +3430,7 @@ def test_the_source_files_a_shapefile_zip_wraps_really_did_move(tmp_path):
 
     (tmp_path / "source.geojson").write_text(_SAMPLE_GEOJSON)
     _build_export("shp", tmp_path, "first")
+    # test-wait: gap so the two builds differ in any embedded timestamp
     time.sleep(_DISTINGUISHABLE_BUILD_GAP_SECONDS)
     _build_export("shp", tmp_path, "second")
 
@@ -3649,6 +3648,7 @@ def test_the_scratch_sweep_interval_follows_the_horizon_it_is_given(tmp_path):
         first_walk_at = staging._last_scratch_sweep_at
         assert first_walk_at > 0, "the first pass did not record a walk"
 
+        # test-wait: lets the monotonic clock advance between the two sweeps
         time.sleep(0.01)
         staging.sweep_orphaned_write_scratch_occasionally(
             tmp_path, age_threshold_seconds=0
@@ -4487,19 +4487,20 @@ async def test_the_artifact_is_stamped_with_the_snapshot_not_the_upload(
 
     from app.api.main import app as api_app
     from app.processing.export import artifact_cache as cache
-    from app.processing.export import router as export_router
+    from app.processing.export import selection as export_selection
 
     dataset = await _dataset(test_db_session, "Snapshot Stamp")
-    real_conversion = export_router.export_dataset
+    real_conversion = export_selection.export_dataset
     conversion_started_at: float | None = None
 
     async def _slow(*args, **kwargs):
         nonlocal conversion_started_at
         conversion_started_at = time.time()
+        # test-wait: slow conversion so the snapshot stamp predates its finish
         await asyncio.sleep(2.0)
         return await real_conversion(*args, **kwargs)
 
-    monkeypatch.setattr(export_router, "export_dataset", _slow)
+    monkeypatch.setattr(export_selection, "export_dataset", _slow)
 
     resp = await client.get(_url(dataset.id), headers=admin_auth_header)
     assert resp.status_code == 200, resp.text
@@ -4663,7 +4664,7 @@ async def test_a_builder_that_loses_the_race_serves_the_incumbent(
     import asyncio
 
     from app.processing.export import artifact_cache as cache
-    from app.processing.export import router as export_router
+    from app.processing.export import selection as export_selection
 
     dataset = await _dataset(test_db_session, "Lost Race")
     url = _url(dataset.id)
@@ -4672,7 +4673,7 @@ async def test_a_builder_that_loses_the_race_serves_the_incumbent(
     second_body = bytes(reversed(first_body))
     assert first_body != second_body
 
-    real_conversion = export_router.export_dataset
+    real_conversion = export_selection.export_dataset
     builds = {"n": 0}
 
     async def _mutating(*args, **kwargs):
@@ -4681,7 +4682,7 @@ async def test_a_builder_that_loses_the_race_serves_the_incumbent(
             conversions.body = second_body  # the data moved between the two reads
         return await real_conversion(*args, **kwargs)
 
-    monkeypatch.setattr(export_router, "export_dataset", _mutating)
+    monkeypatch.setattr(export_selection, "export_dataset", _mutating)
 
     arrived = asyncio.Event()
     waiting = {"n": 0}

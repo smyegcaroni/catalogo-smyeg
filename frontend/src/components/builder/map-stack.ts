@@ -22,11 +22,13 @@ import type {
 } from '@/types/api';
 import { normalizeBasemapConfig } from '@/lib/basemap-utils';
 import i18n from '@/i18n/i18n';
+import { isTableLayer } from '@/lib/layer-capabilities';
 import { getClusterSourceStrategy, isClusterRenderMode, type ClusterSourceStrategyKind, type ClusterSourceStatus } from './cluster-source';
+import type { Translator } from '@/i18n/translator';
 
-type BuilderTranslator = (key: string, options?: Record<string, unknown>) => string;
+type BuilderTranslator = Translator;
 
-const defaultBuilderTranslator: BuilderTranslator = (key, options) =>
+const defaultBuilderTranslator: BuilderTranslator = (key: string, options?: Record<string, unknown>) =>
   i18n.t(key, { ns: 'builder', ...options }) as string;
 
 export const MAP_STACK_GROUP_ORDER = [
@@ -290,6 +292,7 @@ function reliefRole(layer: MapLayerResponse): Extract<MapStackRole, `relief-${st
 }
 
 function typeBadge(layer: MapLayerResponse): MapStackBadge {
+  if (isTableLayer(layer)) return { label: defaultBuilderTranslator('search.table'), tone: 'neutral' };
   const mode = renderMode(layer.style_config);
   if (mode === 'hillshade') return { label: defaultBuilderTranslator('mapStack.badges.hillshade'), tone: 'info' };
   if (mode === 'heatmap') return { label: defaultBuilderTranslator('mapStack.badges.heatmap'), tone: 'info' };

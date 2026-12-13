@@ -2,9 +2,10 @@
 
 The owner is ``created_by`` on the dataset's record or on the map. Everything
 keyed on that column follows it: the owner-or-admin write guards, private and
-draft visibility, provenance detail and quota usage. Visibility, grants,
-collection membership, embed and share tokens, API keys and job history stay
-as they are.
+draft visibility, provenance detail and quota usage. A map transfer revokes
+the map's embed tokens, which serve with their minter's rights. Visibility,
+grants, collection membership, share tokens, API keys and job history stay as
+they are.
 """
 
 import uuid
@@ -22,12 +23,15 @@ from app.modules.catalog.authorization import (
     check_vrt_audiences_after_change,
     get_user_roles,
 )
+from app.modules.embed_tokens.service import revoke_embed_tokens_by_map
 from app.modules.catalog.maps.service import (
     filter_layer_rows_by_dataset_visibility,
     get_map_with_layers,
+    lock_layer_datasets,
     lock_map_layers,
     terrain_dataset_ids_visible_to,
 )
+from app.modules.catalog.write_recheck import recheck_after_locks
 from app.platform.catalog_locks import bump_publication_version_on
 from app.platform.extensions import get_catalog_port, get_permission_extension
 from app.platform.refresh.models import DatasetRefreshRun
@@ -226,22 +230,31 @@ async def transfer_map_owner(
     actor: Identity,
     ip_address: str | None,
 ) -> None:
-    """Make ``owner_id`` the owner of the map and write one audit row.
+    """Make ``owner_id`` the owner of the map, revoke its embed tokens and
+    write one audit row, whose ``embed_tokens_revoked`` counts the tokens.
 
     A transfer to the current owner changes nothing, vets nothing and writes
     no row. Raises 422 for a target that is unknown, inactive, lacks
-    ``edit_metadata`` or cannot read every dataset the map uses. Takes the
-    map row, which re-checks the actor, and raises 403 unless the actor is
-    still an admin as committed. Does not commit.
+    ``edit_metadata`` or cannot read every dataset the map uses, asked once
+    any change to those datasets has committed. Takes the map row, which
+    re-checks the actor, and raises 403 unless the actor is still an admin as
+    committed. Does not commit.
     """
     await lock_map_layers(db, map_obj.id)
     require_transfer_admin(await get_user_roles(db, actor), owner_id)
     previous = await _locked_owner(db, map_obj)
     if previous == owner_id:
         return
+    # The row lock holds terrain edits off, so the check and the dataset lock
+    # both see this value rather than the one loaded before it.
+    await db.refresh(map_obj, ["terrain_config"])
+    await lock_layer_datasets(db, map_obj.id, with_terrain=True)
+    standing = await recheck_after_locks(db)
+    require_transfer_admin(set(standing.roles), owner_id)
     new_owner = await _vet_new_owner(db, owner_id, EDIT_METADATA)
     await _refuse_hidden_datasets(db, map_obj.id, new_owner)
     map_obj.created_by = new_owner.id
+    revoked = await revoke_embed_tokens_by_map(db, map_obj.id)
     await audit_emit(
         db,
         AuditEvent(
@@ -249,7 +262,10 @@ async def transfer_map_owner(
             action="map.transfer_owner",
             resource_type="map",
             resource_id=map_obj.id,
-            details=_transfer_details(previous, new_owner),
+            details={
+                **_transfer_details(previous, new_owner),
+                "embed_tokens_revoked": revoked,
+            },
             ip_address=ip_address,
         ),
     )

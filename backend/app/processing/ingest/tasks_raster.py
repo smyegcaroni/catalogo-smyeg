@@ -7,6 +7,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app.core.failure_reason import FixedReason, redact_failure_reason
 from app.core.db.tenant_session import tenant_task
+from app.core.runtime.staging import RASTER_SCRATCH_PREFIX
 from app.platform.jobs import ledger
 from app.platform.jobs.heartbeat import (
     JOB_ERROR_WRITE_TIMEOUT_MS,
@@ -49,6 +50,11 @@ from app.processing.ingest.tasks_raster_common import (
 from app.processing.ingest.publish_followups import (
     note_publish_followups,
     run_publish_followups,
+)
+from app.processing.ingest.manifest_dataset_fields import apply_dataset_fields
+from app.processing.ingest.manifest_publication import (
+    settle_created_publication,
+    settle_stored_publication,
 )
 from app.processing.ingest.tasks_common import (
     _bind_task_log_context,
@@ -274,7 +280,7 @@ async def ingest_raster(
             # fails with an opaque IOError and may leave concurrent ingests
             # half-converted. On the staging volume, because mkdtemp()'s /tmp
             # is a 512 MB RAM-backed tmpfs in the worker container.
-            tmp_dir = tempfile.mkdtemp(dir=_scratch_dir())
+            tmp_dir = tempfile.mkdtemp(prefix=RASTER_SCRATCH_PREFIX, dir=_scratch_dir())
             source_bytes = os.path.getsize(file_path)
             free_bytes = shutil.disk_usage(tmp_dir).free
             min_free = source_bytes * 3
@@ -386,6 +392,7 @@ async def ingest_raster(
             job.current_step = "finalize"
             job.progress = 0.8
 
+            um = await settle_stored_publication(session, job, None, um)
             # 9. Create DB records
             title = um.get("title") or source_filename or "raster_dataset"
             if is_manifest_vrt:
@@ -568,6 +575,9 @@ async def ingest_raster(
                 source_filename=source_filename,
             )
 
+            await apply_dataset_fields(session, job, dataset, um)
+            await settle_created_publication(session, job, record, um)
+
             # 12. Finalize job. ``rows_processed`` stays NULL: a raster has no
             # rows.
             await note_publish_followups(
@@ -728,3 +738,13 @@ async def ingest_raster(
                     final_status=final_status,
                     failed_source_replayable=True,
                 )
+
+
+# A manifest version 2 raster create, under a name earlier workers lack, for
+# the reason ``ingest_manifest_v2_file`` gives.
+ingest_manifest_v2_raster = task_app.task(
+    ingest_raster.func,
+    queue="raster",
+    retry=0,
+    name="app.ingest.tasks.ingest_manifest_v2_raster",
+)

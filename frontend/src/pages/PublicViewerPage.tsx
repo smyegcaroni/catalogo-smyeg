@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useMemo, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router';
+import { useParams, useSearchParams } from 'react-router';
 import { useSharedMap } from '@/hooks/use-maps';
 import { useViewerLayers } from '@/components/viewer/hooks/use-viewer-layers';
 // Lazy so the map-vendor chunk is deferred until rendering is imminent.
@@ -16,8 +16,11 @@ import { Clock, MapPinOff } from 'lucide-react';
 import { ApiError } from '@/api/client';
 import { useTranslation } from 'react-i18next';
 import { LoadingState } from '@/components/layout/LoadingState';
+import { FrameAwareLink } from '@/components/layout/FrameAwareLink';
 import { SiteBanner } from '@/components/layout/SiteBanner';
+import { NewVersionBanner } from '@/components/layout/NewVersionBanner';
 import { useDocumentTitle } from '@/hooks/use-document-title';
+import { isFramed } from '@/lib/embed-context';
 import { MapErrorBoundary } from '@/components/error';
 import { Button } from '@/components/ui/button';
 
@@ -100,6 +103,7 @@ function PublicViewer() {
     return (
       <div className="flex h-dvh flex-col">
         {!isEmbed && <SiteBanner />}
+        {!isEmbed && <NewVersionBanner />}
         <main className="flex min-h-0 w-full flex-1 items-center justify-center bg-muted">
           <LoadingState message={t('viewer.loading')} />
         </main>
@@ -109,11 +113,15 @@ function PublicViewer() {
 
   if (isError || !data) {
     const isExpired = error instanceof ApiError && error.status === 410;
+    // The server lets only /m/ and story embed pages be framed, but a router link never
+    // reloads, so no frame header applies and the whole app would render in the host page.
+    const outsideFrame = isFramed();
     return (
       // An h-dvh column like the other branches; SiteBanner + min-h-screen
       // would overflow the viewport by the banner's height.
       <div className="flex h-dvh flex-col">
       {!isEmbed && <SiteBanner />}
+      {!isEmbed && <NewVersionBanner />}
       <main className="app-surface-gradient flex min-h-0 flex-1 overflow-y-auto px-6">
         {/* m-auto, not items-center on the parent, so a card taller than the
             viewport scrolls instead of clipping its top */}
@@ -151,14 +159,14 @@ function PublicViewer() {
           )}
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             <Button asChild>
-              <Link to="/">
+              <FrameAwareLink to="/" outsideFrame={outsideFrame}>
                 {t('viewer.browseCatalog', { defaultValue: 'Browse catalog' })}
-              </Link>
+              </FrameAwareLink>
             </Button>
             <Button variant="outline" asChild>
-              <Link to="/login">
+              <FrameAwareLink to="/login" outsideFrame={outsideFrame}>
                 {t('viewer.signIn', { defaultValue: 'Sign in' })}
-              </Link>
+              </FrameAwareLink>
             </Button>
           </div>
         </div>
@@ -186,6 +194,7 @@ function PublicViewer() {
     // pushing it below the fold; embeds never show the host banner.
     <div className="relative flex h-dvh flex-col">
       {!isEmbed && <SiteBanner />}
+      {!isEmbed && <NewVersionBanner />}
       <ViewerWithDashboard
         config={data.dashboard_config}
         readerTheme={data.reader_theme}
@@ -193,10 +202,12 @@ function PublicViewer() {
         hiddenLayers={hiddenByReader}
         embedToken={embedToken}
         startCollapsed={startDashboardCollapsed}
+        mapName={data.name}
+        mapDescription={data.description}
         mainLandmark
       >
         {({ onMapReady, mapLayers }) => (
-          <main id="map-viewport" className="w-full min-w-0 min-h-0 flex-1 relative overflow-hidden">
+          <main id="map-viewport" data-map-frame className="w-full min-w-0 min-h-0 flex-1 relative overflow-hidden">
             {/* Full-viewport map */}
             <MapErrorBoundary>
               <Suspense fallback={<LoadingState message={t('viewer.loading')} />}>
@@ -210,11 +221,13 @@ function PublicViewer() {
                   fitLayers={fitLayers}
                   visibleLayers={visibleLayers}
                   embedToken={embedToken}
+                  cooperativeGestures={isEmbed && isFramed()}
                   onMapReady={onMapReady}
                   onDrawnChange={setDrawnLayers}
                   datasetLinksAllowed={!data.has_non_public_layers}
                   showAttributeTable={data.show_attribute_table}
                   overlays={mapOverlays}
+                  bookmarks={data.bookmarks}
                 />
               </Suspense>
             </MapErrorBoundary>

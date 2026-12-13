@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { useEdition } from '@/hooks/use-edition';
 import { ssoSignInUrl } from '@/lib/sso-sign-in';
 import { cn } from '@/lib/utils';
+import type { Translator } from '@/i18n/translator';
 
 function ProviderIcon({ providerType }: { providerType: string }) {
   if (providerType === 'google') {
@@ -66,7 +67,7 @@ function ProviderIcon({ providerType }: { providerType: string }) {
 const BRANDED_PROVIDER_TYPES = new Set(['google', 'microsoft', 'github']);
 
 function getButtonLabel(
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: Translator,
   provider: { display_name: string; provider_type: string },
 ) {
   const providerLabel =
@@ -81,7 +82,10 @@ function getButtonLabel(
   return t('oauth.signInWith', { provider: providerLabel });
 }
 
-export function OAuthButtons({ showDivider = true }: { showDivider?: boolean } = {}) {
+// belowPasswordForm: the buttons are the secondary option under a password form,
+// so they get the "or continue with" divider and may collapse to an icon row.
+// Without a form they are the only way in and always show their labels.
+export function OAuthButtons({ belowPasswordForm = true }: { belowPasswordForm?: boolean } = {}) {
   const { t } = useTranslation('auth');
   const { isEnterprise, isResolved, isLoading: editionLoading } = useEdition();
   const { data: allProviders, isLoading, isError } = useQuery({
@@ -106,8 +110,8 @@ export function OAuthButtons({ showDivider = true }: { showDivider?: boolean } =
   // Adaptive layout (per design handoff):
   //   0 providers        → render nothing (no block, no divider, no SSO note)
   //   1 provider         → single full-width labeled button
-  //   2-3, all branded   → equal-width row of icon-only buttons (label on aria-label/title)
-  //   2-3, any generic   → stacked labeled buttons so generic providers stay distinguishable
+  //   2-3, all branded, below a password form → equal-width row of icon-only buttons (label on aria-label/title)
+  //   2-3, otherwise     → stacked labeled buttons (the only sign-in path, or generic providers that must stay distinguishable)
   if (isLoading || !providers || providers.length === 0) return null;
 
   const count = providers.length;
@@ -116,6 +120,7 @@ export function OAuthButtons({ showDivider = true }: { showDivider?: boolean } =
   // are visually indistinguishable, so fall back to stacked labeled buttons.
   const providerTypes = providers.map((p) => p.provider_type);
   const compact =
+    belowPasswordForm &&
     count >= 2 &&
     providerTypes.every((type) => BRANDED_PROVIDER_TYPES.has(type)) &&
     new Set(providerTypes).size === count;
@@ -124,8 +129,8 @@ export function OAuthButtons({ showDivider = true }: { showDivider?: boolean } =
     <div className="w-full space-y-4">
       {/* The "or continue with" divider only makes sense as an alternative to a
           password form above it. In SSO-only mode there is no form, so the caller
-          passes showDivider={false} and the buttons are the primary path. */}
-      {showDivider && (
+          passes belowPasswordForm={false} and the buttons are the primary path. */}
+      {belowPasswordForm && (
         <div className="relative">
           <div className="absolute inset-0 flex items-center">
             <span className="w-full border-t opacity-60" />

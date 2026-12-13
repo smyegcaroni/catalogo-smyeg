@@ -21,10 +21,7 @@ from sqlalchemy.orm import joinedload
 
 from app.core.identity import Identity
 from app.modules.catalog.authorization import apply_visibility_filter
-from app.modules.catalog.datasets.domain._sql_safety import (
-    SAFE_COLUMN_NAME_RE,
-    _safe_column_ref,
-)
+from app.modules.catalog.datasets.domain._sql_safety import SAFE_COLUMN_NAME_RE
 from app.modules.catalog.datasets.domain.models import (
     AttributeMetadata,
     Dataset,
@@ -40,6 +37,7 @@ from app.modules.catalog.datasets.domain.relationship_columns import (
 )
 from app.modules.catalog.datasets.domain.service_query import get_dataset
 from app.platform.extensions import get_catalog_port, get_permission_extension
+from app.platform.sql_text import quote_ident_for_text
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -512,7 +510,7 @@ async def _fetch_fk_value(
     table_ref = get_catalog_port().quote_table(source_table)
     result = await session.execute(
         text(
-            f"SELECT {_safe_column_ref(source_column)} FROM {table_ref} WHERE gid = :gid"
+            f"SELECT {quote_ident_for_text(source_column)} FROM {table_ref} WHERE gid = :gid"
         ).bindparams(gid=feature_gid)
     )
     return result.scalar_one_or_none()
@@ -525,7 +523,7 @@ async def _count_target_rows(
     result = await session.execute(
         text(
             f"SELECT COUNT(*) FROM {table_ref} "
-            f"WHERE {_safe_column_ref(target_column)} = :fk_val"
+            f"WHERE {quote_ident_for_text(target_column)} = :fk_val"
         ).bindparams(fk_val=fk_value)
     )
     return int(result.scalar_one())
@@ -555,7 +553,7 @@ async def _fetch_target_rows(
         text(
             f"SELECT gid, to_jsonb(t.*) - 'gid' AS properties "
             f"FROM (SELECT gid{prop_sel} FROM {table_ref} "
-            f"      WHERE {_safe_column_ref(target_column)} = :fk_val "
+            f"      WHERE {quote_ident_for_text(target_column)} = :fk_val "
             f"      ORDER BY gid LIMIT :lim OFFSET :off) t"
         ).bindparams(fk_val=fk_value, lim=limit, off=after)
     )
@@ -574,7 +572,7 @@ async def get_related_records(
     source_record_id: uuid.UUID | None = None,
     limit: int = 50,
     after: int = 0,
-    may_repair: Callable[[uuid.UUID], Awaitable[bool]] | None = None,
+    may_repair: Callable[[AsyncSession, uuid.UUID], Awaitable[bool]] | None = None,
 ) -> dict:
     """Get related records for a feature via FK relationship.
 
@@ -585,8 +583,9 @@ async def get_related_records(
     URL: a relationship id cannot be replayed through an unrelated source
     dataset to read its target. Callers (the API layer) must pass the
     authorized source record id; access to the target dataset is authorized
-    separately at the call site. ``may_repair`` says whether the caller may
-    modify a dataset; only then is a dropped join column stored in the catalog.
+    separately at the call site. ``may_repair`` says, on the session it is
+    given, whether the caller may modify a dataset; only then is a dropped
+    join column stored in the catalog.
     """
     from app.modules.catalog.datasets.domain.models import DatasetRelationship
 

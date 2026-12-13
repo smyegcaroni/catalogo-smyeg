@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -18,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.modules.catalog.authorization import check_vrt_audiences_after_change
 from app.modules.catalog.datasets.domain._sql_safety import SAFE_TABLE_NAME_RE
 from app.modules.catalog.datasets.domain.helpers import (
+    DatasetInSharedMapsError,
     DatasetNotFoundError,
     WorkflowTransitionDenied,
 )
@@ -31,7 +33,10 @@ from app.modules.catalog.datasets.domain.value_label_budget import (
     ValueLabelsOverBudget,
     refuse_value_labels_over_budget,
 )
-from app.modules.catalog.write_recheck import refuse_publish_key_widening
+from app.modules.catalog.write_recheck import (
+    recheck_after_locks,
+    refuse_publish_key_widening,
+)
 from app.platform.catalog_locks import bump_publication_version_on
 from app.platform.extensions import get_catalog_port, get_workflow_extension
 from app.platform.extensions.protocols import WorkflowTransitionContext
@@ -48,6 +53,7 @@ __all__ = [
     "reset_attribute",
     "sample_example_values",
     "update_attribute",
+    "update_manifest_attributes",
     "update_user_metadata",
 ]
 
@@ -199,8 +205,9 @@ def _apply_simple_field_assignments(
             value = getattr(meta, meta_field)
             if value is None and meta_field in _NON_CLEARABLE_FIELDS:
                 continue
-            setattr(target, attr, value)
-            mutated = True
+            if getattr(target, attr) != value:
+                setattr(target, attr, value)
+                mutated = True
     return mutated
 
 
@@ -222,10 +229,14 @@ async def refuse_stranding_shared_maps(
     visibility: str | None = None,
     record_status: str | None = None,
     regrant: Callable[[], Awaitable[object]] | None = None,
+    group_ids: Collection[uuid.UUID] | None = None,
+    group_ids_before: Collection[uuid.UUID] | None = None,
 ) -> None:
     """Raise ValueError when moving the record to ``visibility`` and
     ``record_status`` (None keeps the current one) strands one of the owner's
-    shared maps. ``regrant`` changes the grants between the two audience reads.
+    shared maps. ``regrant`` changes the grants between the two audience reads;
+    ``group_ids`` and ``group_ids_before`` state the group grants after and
+    before instead (None reads the stored ones).
     """
     from app.modules.catalog.maps.service import (
         find_maps_broken_by_dataset_visibility,
@@ -242,13 +253,57 @@ async def refuse_stranding_shared_maps(
         record_id=record.id,
         owner_id=record.created_by,
         regrant=regrant,
+        group_ids=group_ids,
+        group_ids_before=group_ids_before,
     )
     if broken_maps:
         unpublishes = record.record_status == "published" and new_status != "published"
-        action = "unpublish" if unpublishes else "restrict visibility"
-        raise ValueError(
-            f"Cannot {action}: dataset is used in shared maps: {', '.join(broken_maps)}"
+        action = "unpublish" if unpublishes else "restrict_visibility"
+        raise DatasetInSharedMapsError(action=action, shared_maps=broken_maps)
+
+
+async def dataset_publication_refusal(
+    session: AsyncSession,
+    dataset: Dataset,
+    *,
+    visibility: str | None,
+    record_status: str | None,
+    group_ids: Collection[uuid.UUID] | None,
+) -> str | None:
+    """The sentence a metadata edit moving ``dataset`` to ``visibility`` and
+    ``record_status`` (None keeps its own) is refused with for stranding one
+    of its owner's shared maps; None when it isn't. ``group_ids`` are grants
+    a share wrote just before, None when none did: the edit then starts from
+    the record as that share left it, its grants and the level they give a
+    private dataset. Writes nothing."""
+    from app.modules.catalog.datasets.domain.service_sharing import role_granted
+    from app.modules.catalog.group_sharing import level_with_groups
+
+    record = dataset.record
+    if group_ids is not None:
+        record = SimpleNamespace(
+            id=record.id,
+            created_by=record.created_by,
+            visibility=level_with_groups(
+                record.visibility,
+                bool(group_ids),
+                role_granted=await role_granted(session, dataset.id),
+            ),
+            record_status=record.record_status,
         )
+    try:
+        await refuse_stranding_shared_maps(
+            session,
+            record,
+            dataset.id,
+            visibility=visibility,
+            record_status=record_status,
+            group_ids=group_ids,
+            group_ids_before=group_ids,
+        )
+    except DatasetInSharedMapsError as exc:
+        return str(exc)
+    return None
 
 
 async def _apply_visibility_change(
@@ -415,10 +470,28 @@ async def update_user_metadata(
     # Loaded before the lock: judge the row as committed. The flush keeps an
     # ownership transfer this request already applied.
     await session.flush()
-    await session.refresh(record, ["visibility", "record_status", "created_by"])
+    # The fields the body names are refreshed too, so the no-change comparison
+    # in `_apply_simple_field_assignments` sees what another request committed.
+    named = meta.model_fields_set
+    await session.refresh(
+        record,
+        [
+            "visibility",
+            "record_status",
+            "created_by",
+            *(a for f, a in _RECORD_FIELD_MAP.items() if f in named),
+        ],
+    )
+    named_dataset_attrs = [a for f, a in _DATASET_FIELD_MAP.items() if f in named]
+    if named_dataset_attrs:
+        await session.refresh(dataset, named_dataset_attrs)
     await refuse_publish_key_widening(
         session, record.id, visibility=meta.visibility, record_status=meta.record_status
     )
+    if meta.visibility is not None:
+        # Who may read the dataset changes, so the caller is judged again
+        # now that the rows are held.
+        await recheck_after_locks(session)
 
     if "language" in meta.model_fields_set:
         effective_language = meta.language or "en"
@@ -483,6 +556,9 @@ async def update_user_metadata(
 
     if actor_id is not None and any(mutated_flags):
         record.updated_by = actor_id
+        # The last editor's updated_by is unchanged, so no UPDATE would fire the
+        # version trigger; advance the token explicitly.
+        record.updated_at = func.now()
 
     await session.flush()
     return dataset
@@ -525,7 +601,15 @@ async def update_attribute(
     Tracks which fields the user has modified in user_modified_fields.
     Raises ValueError if attribute not found.
     """
-    attr = await get_attribute(session, attribute_id)
+    # The caller may have loaded this row before taking the catalog lock; reload
+    # so the marker list merged below includes edits committed while it waited.
+    attr = (
+        await session.execute(
+            select(AttributeMetadata)
+            .where(AttributeMetadata.id == attribute_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     if attr is None:
         raise ValueError("Attribute not found")
 
@@ -549,6 +633,62 @@ async def update_attribute(
 
     await session.flush()
     return attr
+
+
+_MANIFEST_ATTRIBUTE_FIELDS = ("title", "description", "units")
+
+
+async def update_manifest_attributes(
+    session: AsyncSession,
+    dataset_id: uuid.UUID,
+    attributes: Sequence[Mapping[str, Any]],
+    *,
+    actor_id: uuid.UUID,
+) -> list[str]:
+    """Save a manifest's per-column title, description and units.
+
+    Each entry names its column by ``source_name``, the name in the uploaded
+    file, which is matched against the stored columns' recorded source names
+    and never guessed: a source name two columns share, as duplicate headers
+    in the file leave, names neither. Only the keys an entry carries are
+    written. Returns the ``source_name`` values that matched no one current
+    column. Does NOT commit.
+    """
+    from sqlalchemy.orm import joinedload
+
+    dataset = (
+        await session.execute(
+            select(Dataset)
+            .options(joinedload(Dataset.record))
+            .where(Dataset.id == dataset_id)
+        )
+    ).scalar_one_or_none()
+    if dataset is None:
+        raise DatasetNotFoundError(str(dataset_id))
+
+    stored_by_source: dict[str, list[str]] = {}
+    for column in dataset.column_info or []:
+        if column.get("source_name") and column.get("name"):
+            stored_by_source.setdefault(column["source_name"], []).append(
+                column["name"]
+            )
+    current = {a.field_name: a for a in await list_attributes(session, dataset_id)}
+
+    unmatched: list[str] = []
+    changed = False
+    for entry in attributes:
+        stored = stored_by_source.get(entry["source_name"], [])
+        attr = current.get(stored[0]) if len(stored) == 1 else None
+        if attr is None:
+            unmatched.append(entry["source_name"])
+            continue
+        updates = {k: entry[k] for k in _MANIFEST_ATTRIBUTE_FIELDS if k in entry}
+        if updates:
+            await update_attribute(session, attr.id, **updates)
+            changed = True
+    if changed:
+        dataset.record.updated_by = actor_id
+    return unmatched
 
 
 _UNSAMPLED = object()

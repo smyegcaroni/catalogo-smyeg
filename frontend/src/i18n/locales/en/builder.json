@@ -268,7 +268,8 @@
       "solid": "Solid",
       "dashed": "Dashed",
       "dotted": "Dotted",
-      "dashDot": "Dash-dot"
+      "dashDot": "Dash-dot",
+      "custom": "Custom"
     },
     "advancedJson": "Advanced JSON",
     "paintJson": "Paint",
@@ -407,8 +408,9 @@
     "title": "Filters",
     "layerTitle": "Layer filter",
     "clearAll": "Clear all",
-    "toggle": "Show or hide active filters",
-    "clear": "Clear filter",
+    "summary_one": "Filters, {{count}} active",
+    "summary_other": "Filters, {{count}} active",
+    "clearLayer": "Clear filter on {{layer}}",
     "combinator": "Match condition",
     "thisLayer": "this layer",
     "scopeHelp": "Applies only to {{layer}}. Duplicate layers from the same dataset keep separate filters and public output follows the saved layer filter.",
@@ -497,7 +499,8 @@
     "noNumericColumns": "No numeric columns",
     "noTextColumnsHelp": "Categorical styles need a text or integer column. Switch to graduated mode or add a text attribute.",
     "noNumericColumnsHelp": "Graduated styles need a numeric column. Switch to categorical mode or add a numeric attribute.",
-    "numericColumnsAvailable": "{{count}} numeric columns available in graduated mode.",
+    "numericColumnsAvailable_one": "{{count}} numeric column available in graduated mode.",
+    "numericColumnsAvailable_other": "{{count}} numeric columns available in graduated mode.",
     "switchToGraduated": "Switch to graduated mode",
     "missingColumnHelp": "Column \"{{column}}\" is no longer available. Pick another column or clear the data-driven style.",
     "statsUnavailableHelp": "Statistics are not available for this column yet. Pick another numeric column or try again after the dataset finishes processing.",
@@ -914,9 +917,9 @@
   },
   "toasts": {
     "mapSaved": "Map saved",
-    "mapSavedFullResync": "Map saved, but required a full re-sync. Please double-check layer styling.",
     "mapSavedAfterRemoteChange": "Saved. Some layers had already changed in another session, so those edits were skipped.",
     "saveConflictReload": "This map changed in another session. Reload the map to get the latest version, then save again.",
+    "layerChangeConflictReload": "This map changed in another session. Reload the map to get the latest version, then try again.",
     "saveFailed": "Failed to save map",
     "saveFailedWithDetail": "Failed to save map: {{detail}}",
     "layerRemoved": "Layer removed",
@@ -964,6 +967,8 @@
     "bulkUngrouped": "Ungrouped {{count}} groups",
     "dashboardWidgetInvalid": "Can't save: a dashboard widget reads “{{column}}”, a column that its layer doesn't have or that isn't numeric. Fix it in the Dashboard panel.",
     "dashboardViewWithoutGeometry": "Can't save: a dashboard widget follows the map view on a layer with no geometry. Set it to cover the whole layer in the Dashboard panel.",
+    "dashboardWidgetFilterUnsupported": "Can't save: a dashboard widget has a filter that can't be applied to its numbers. Fix it in the Dashboard panel.",
+    "dashboardWidgetFilterTooLarge": "Can't save: a dashboard widget's filter holds more values or text than a widget can send. Shorten it in the Dashboard panel.",
     "dashboardChangedElsewhere": "This map's dashboard was changed somewhere else. Your unsaved dashboard edits are kept, and saving replaces that change."
   },
   "builderMap": {
@@ -1195,14 +1200,19 @@
     "export": "Export"
   },
   "toolbar": {
+    "table": "Table",
+    "tableUnavailable": "No layer on this map has an attribute table",
     "pan": "Pan",
-    "styleJson": "Style JSON"
+    "styleJson": "Style JSON",
+    "label": "Map tools"
   },
   "export": {
     "legendHeader": "Legend",
     "poweredBy": "Powered by GeoLens",
     "moreCredits_one": "+{{count}} more credit",
     "moreCredits_other": "+{{count}} more credits",
+    "moreClasses_one": "+{{count}} more class",
+    "moreClasses_other": "+{{count}} more classes",
     "imageCredit": "(image credit)",
     "imageCreditFrom": "(image credit: {{host}})"
   },
@@ -1227,7 +1237,8 @@
     "notes": "Notes",
     "notesPlaceholder": "Add notes about this map...",
     "dashboard": "Dashboard",
-    "dashboardDescription": "Widgets readers see beside the map"
+    "dashboardDescription": "Widgets readers see beside the map",
+    "bookmarks": "Bookmarks"
   },
   "leaveWarning": {
     "title": "Unsaved changes",
@@ -1253,6 +1264,7 @@
       "pan": "Pan tool",
       "measure": "Measure tool",
       "legend": "Toggle legend",
+      "mapTools": "Move between map tools (tool column focused)",
       "showSheet": "Show this dialog",
       "reorderToggle": "Toggle reorder mode (focused drag handle)",
       "reorderMove": "Move layer up / down (reorder mode)",
@@ -1375,7 +1387,9 @@
     "aiConfigureSettings": "Configure in Settings",
     "notesButtonWithNotes": "Notes (map has notes)",
     "dashboardButtonWithWidgets_one": "Dashboard ({{count}} widget)",
-    "dashboardButtonWithWidgets_other": "Dashboard ({{count}} widgets)"
+    "dashboardButtonWithWidgets_other": "Dashboard ({{count}} widgets)",
+    "bookmarksButtonWithCount_one": "Bookmarks ({{count}} saved view)",
+    "bookmarksButtonWithCount_other": "Bookmarks ({{count}} saved views)"
   },
   "stackRow": {
     "dragHandle": "Drag to reorder {{name}}",
@@ -1498,6 +1512,8 @@
     "deleteLayerConfirmCancel": "Keep layer",
     "tabsLabel": "Layer editor tabs",
     "openAttributeTable": "Open attribute table",
+    "attributeTableShort": "Table",
+    "tableLayer": "This table has no geometry, so the map draws nothing for it. Its rows are available in the attribute table and in dashboard widgets.",
     "section": {
       "renderAs": "Render as",
       "appearance": "Appearance",
@@ -1593,5 +1609,19 @@
     "sourceBoundedGeojson": "Bounded GeoJSON cluster",
     "sourceFallback": "Cluster fallback"
   },
-  "mobileNotice": "The map builder works best on a larger screen. Some controls are limited here."
+  "mobileNotice": "The map builder works best on a larger screen. Some controls are limited here.",
+  "bookmarks": {
+    "description": "Saved views readers can jump to",
+    "add": "Add current view",
+    "addNoMap": "The map is not ready yet.",
+    "limitReached": "A map can have up to {{count}} bookmarks.",
+    "empty": "Bookmarks save a map view so readers can jump back to it.",
+    "listLabel": "Bookmarks",
+    "defaultName": "Bookmark {{number}}",
+    "nameLabel": "Name of bookmark {{number}}",
+    "goTo": "Go to {{name}}",
+    "moveUp": "Move {{name}} up",
+    "moveDown": "Move {{name}} down",
+    "delete": "Delete {{name}}"
+  }
 }

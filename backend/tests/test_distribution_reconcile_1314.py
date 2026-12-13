@@ -55,6 +55,8 @@ _SPATIAL_PAIRS = {
     ("download", "csv"),
     ("download", "fgb"),
     ("download", "pmtiles"),
+    ("download", "kml"),
+    ("download", "kmz"),
     ("ogc_features", "geojson"),
     ("vector_tiles", "pbf"),
 }
@@ -768,7 +770,7 @@ class TestTwoRowsForOneFormat:
         gpkg = [
             d for d in doc["dcat:distribution"] if d.get("dcterms:format") == "gpkg"
         ]
-        assert {d["dcat:accessURL"] for d in gpkg} == {
+        assert {d["dcat:accessURL"]["@id"] for d in gpkg} == {
             "https://example.org/mine.gpkg",
             f"https://example.test/datasets/{dataset.id}/export?format=gpkg",
         }

@@ -6,14 +6,13 @@
  * landing_first on bounces straight back to /login for a signed-out visitor —
  * a dead click.
  */
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Routes, Route } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useAuthStore } from '@/stores/auth-store';
 import { useBranding } from '@/hooks/use-settings';
-import { useEdition } from '@/hooks/use-edition';
 
 vi.mock('sonner', () => ({
   toast: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() },
@@ -45,11 +44,6 @@ vi.mock('@/hooks/use-settings', () => ({
   useBranding: vi.fn(),
 }));
 const mockedUseBranding = vi.mocked(useBranding);
-
-vi.mock('@/hooks/use-edition', () => ({
-  useEdition: vi.fn(),
-}));
-const mockedUseEdition = vi.mocked(useEdition);
 
 // Import after mocks.
 import { LoginPage } from '../LoginPage';
@@ -87,14 +81,9 @@ describe('LoginPage footer and mobile branding (#1852)', () => {
     mockedUseBranding.mockReturnValue({
       data: { show_badge: true, privacy_url: null },
     } as ReturnType<typeof useBranding>);
-    mockedUseEdition.mockReturnValue({
-      isEnterprise: false,
-      isLoading: false,
-      isResolved: true,
-    } as unknown as ReturnType<typeof useEdition>);
   });
 
-  it('renders the same site footer every other route gets (GitHub / Docs / Community / API / license)', async () => {
+  it('shows the Caroní project link and installed version on the login page', async () => {
     const { Wrapper } = makeWrapper();
     render(<LoginPage />, { wrapper: Wrapper });
 
@@ -102,9 +91,11 @@ describe('LoginPage footer and mobile branding (#1852)', () => {
       expect(screen.getByLabelText(/username/i)).toBeInTheDocument();
     });
 
-    expect(screen.getByRole('link', { name: /github/i })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /docs/i })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /community/i })).toBeInTheDocument();
+    const footer = within(screen.getByRole('contentinfo'));
+    expect(footer.getByRole('link', {
+      name: 'Catálogo de Datos Geoespaciales | Proyecto Caroní',
+    })).toHaveAttribute('href', 'https://caroni.org.ve');
+    expect(footer.getByText(`v${__APP_VERSION__}`)).toBeInTheDocument();
   });
 
   it('adds a compact wordmark + one-line headline for narrow widths (no longer bare below 880px)', async () => {
@@ -120,7 +111,7 @@ describe('LoginPage footer and mobile branding (#1852)', () => {
     // width via CSS — jsdom does not evaluate media queries, so both are
     // present in the DOM; a regression that drops the mobile block back to
     // zero occurrences would fail this).
-    expect(screen.getAllByText('Your spatial data, all in one workspace.')).toHaveLength(2);
+    expect(screen.getAllByText("One catalog for your organization's spatial data.")).toHaveLength(2);
   });
 
   it('routes the wordmark through the guest-browse escape hatch, not a bare Link to "/"', async () => {
@@ -132,7 +123,7 @@ describe('LoginPage footer and mobile branding (#1852)', () => {
     });
 
     const wordmark = screen.getByRole('button', {
-      name: /Organización de las Naciones Unidas.*Cuenca del Río Caroní/i,
+      name: 'Ministry of Popular Power for Ecosocialism',
     });
     await userEvent.click(wordmark);
 
@@ -141,72 +132,5 @@ describe('LoginPage footer and mobile branding (#1852)', () => {
     // production to avoid bouncing the visitor straight back to /login.
     await waitFor(() => expect(screen.getByTestId('home')).toBeInTheDocument());
     expect(sessionStorage.getItem('gl-guest-browse')).toBe('true');
-  });
-
-  // useEdition() reports isEnterprise === false
-  // (its default) until the edition query resolves, so an enterprise
-  // instance with show_badge false briefly rendered the "Powered by
-  // GeoLens" badge, then removed it once isEnterprise flipped true.
-  describe('footer badge does not flash before the edition query resolves (#1863 P2)', () => {
-    it('does not render the badge while the edition query is unresolved, even on an enterprise instance with the badge hidden', async () => {
-      mockedUseBranding.mockReturnValue({
-        data: { show_badge: false, privacy_url: null },
-      } as ReturnType<typeof useBranding>);
-      mockedUseEdition.mockReturnValue({
-        // Matches useEdition's real defaults while its query is in flight —
-        // isEnterprise defaults false, NOT yet known to be true.
-        isEnterprise: false,
-        isLoading: true,
-        isResolved: false,
-      } as unknown as ReturnType<typeof useEdition>);
-
-      const { Wrapper } = makeWrapper();
-      render(<LoginPage />, { wrapper: Wrapper });
-
-      await waitFor(() => {
-        expect(screen.getByLabelText(/username/i)).toBeInTheDocument();
-      });
-
-      // Unresolved: must not show the badge on the strength of a default
-      // that has not been confirmed yet.
-      expect(screen.queryByRole('link', { name: /powered by geolens/i })).not.toBeInTheDocument();
-    });
-
-    it('renders the badge once resolved on a community instance', async () => {
-      mockedUseEdition.mockReturnValue({
-        isEnterprise: false,
-        isLoading: false,
-        isResolved: true,
-      } as unknown as ReturnType<typeof useEdition>);
-
-      const { Wrapper } = makeWrapper();
-      render(<LoginPage />, { wrapper: Wrapper });
-
-      await waitFor(() => {
-        expect(screen.getByLabelText(/username/i)).toBeInTheDocument();
-      });
-
-      expect(screen.getByRole('link', { name: /powered by geolens/i })).toBeInTheDocument();
-    });
-
-    it('hides the badge once resolved on an enterprise instance with the badge disabled', async () => {
-      mockedUseBranding.mockReturnValue({
-        data: { show_badge: false, privacy_url: null },
-      } as ReturnType<typeof useBranding>);
-      mockedUseEdition.mockReturnValue({
-        isEnterprise: true,
-        isLoading: false,
-        isResolved: true,
-      } as unknown as ReturnType<typeof useEdition>);
-
-      const { Wrapper } = makeWrapper();
-      render(<LoginPage />, { wrapper: Wrapper });
-
-      await waitFor(() => {
-        expect(screen.getByLabelText(/username/i)).toBeInTheDocument();
-      });
-
-      expect(screen.queryByRole('link', { name: /powered by geolens/i })).not.toBeInTheDocument();
-    });
   });
 });

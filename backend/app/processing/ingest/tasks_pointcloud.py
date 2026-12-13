@@ -19,7 +19,7 @@ from app.core.pointcloud import (
     pointcloud_attempt_key,
 )
 from app.core.upload_errors import UnsafeUploadError
-from app.platform.dataset_origin import set_dataset_origin
+from app.platform.dataset_origin import KEEP, SourceBinding, restamp
 from app.platform.jobs import ledger
 from app.platform.jobs.heartbeat import (
     JOB_ERROR_WRITE_TIMEOUT_MS,
@@ -30,6 +30,7 @@ from app.platform.jobs.heartbeat import (
 )
 from app.platform.jobs.models import owned_presigned_staging_key
 from app.platform.storage.titiler_url import resolve_current_storage_key
+from app.processing.ingest.manifest_publication import refuse_restricted_public
 from app.processing.ingest.metadata_quality import compute_quality_score
 from app.processing.ingest.pointcloud import (
     PointCloud,
@@ -144,7 +145,6 @@ async def create_pointcloud_dataset(
         id=dataset_id,
         record_id=record.id,
         table_name=f"pointcloud_{record.id.hex[:16]}",
-        source_format="copc",
         source_filename=source_filename,
         last_refreshed_at=datetime.now(timezone.utc),
         srid=cloud.srid,
@@ -155,7 +155,12 @@ async def create_pointcloud_dataset(
         pointcloud_vertical_crs=cloud.vertical_crs,
         pointcloud_attempt_id=attempt_id,
     )
-    set_dataset_origin(dataset, "upload", filename=source_filename)
+    restamp(
+        dataset,
+        SourceBinding.upload("copc", filename=source_filename),
+        contacted_at=None,
+        refreshed_at=KEEP,
+    )
     session.add(dataset)
     await session.flush()
     session.add(
@@ -321,6 +326,7 @@ async def ingest_pointcloud(
             dataset.quality_detail = await compute_quality_score(
                 session, dataset.table_name, [], dataset
             )
+            await refuse_restricted_public(session, job, None, user_metadata)
             await note_publish_followups(
                 session, job_uuid, attempt_uuid, _TASK, reaps_staged_upload=True
             )

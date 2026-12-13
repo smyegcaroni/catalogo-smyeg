@@ -30,6 +30,7 @@ import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { renderHook } from '@/test/test-utils';
 import { ApiError } from '@/api/client';
+import { mapWriteVersion, resetMapWriteVersions } from '@/lib/builder/map-write-version';
 import { queryKeys } from '@/lib/query-keys';
 import { resolveBasemapId } from '@/lib/basemap-utils';
 import { useBuilderLayers } from '@/components/builder/hooks/use-builder-layers';
@@ -40,6 +41,7 @@ import {
 } from '@/components/builder/__tests__/fixtures/map-builder-fixtures';
 import { isFolderGroupLayer } from '@/lib/layer-capabilities';
 import type { MapLayerDiffRequest, MapLayerInput, MapLayerResponse, MapResponse } from '@/types/api';
+import { removeMutationFrom } from '@/components/builder/__tests__/fixtures/map-builder-fixtures';
 
 type MaplibreMap = import('maplibre-gl').Map;
 
@@ -55,6 +57,7 @@ vi.mock('@/hooks/use-maps', async (importOriginal) => ({
   useUpdateMap: () => ({ mutateAsync: mockUpdateMapMutateAsync, isPending: false }),
   usePatchMapLayers: () => ({ mutateAsync: mockPatchMapLayersMutateAsync, isPending: false }),
   useDuplicateMap: () => ({ mutateAsync: mockDuplicateMapMutateAsync, isPending: false }),
+  toastMapWriteFailed: vi.fn(),
 }));
 
 vi.mock('@/hooks/use-settings', () => ({
@@ -139,14 +142,14 @@ function useCombinedBuilder(
     saveFence: layers.saveFence,
   });
 
-  return { ...layers, ...save };
+  return { ...layers, ...save, saveBaselineSyncRef };
 }
 
 function renderCombined(mapData: MapResponse, mapId = 'map-1') {
   const mutate = vi.fn();
   const removeMutate = vi.fn();
   const addLayerMutation = { mutate } as unknown as Parameters<typeof useBuilderLayers>[3];
-  const removeLayerMutation = { mutate: removeMutate } as unknown as Parameters<typeof useBuilderLayers>[4];
+  const removeLayerMutation = removeMutationFrom(removeMutate);
 
   const out = renderHook(() => useCombinedBuilder(mapData, mapId, addLayerMutation, removeLayerMutation));
   return { ...out, mutate, removeMutate };
@@ -312,7 +315,7 @@ describe('delete prunes the Save-diff baseline on an already-dirty map', () => {
     act(() => { result.current.handleRemove('doomed'); });
     expect(removeMutate).toHaveBeenCalledOnce();
     const [, handlers] = removeMutate.mock.calls[0];
-    act(() => { handlers.onSuccess(); });
+    await act(async () => { handlers.onSuccess(); });
 
     await act(async () => { await result.current.handleSave(); });
 
@@ -321,6 +324,143 @@ describe('delete prunes the Save-diff baseline on an already-dirty map', () => {
     expect(diff.removed).toBeUndefined();
     // The real edit still goes out.
     expect(diff.updated).toEqual([{ id: 'keep', opacity: 0.4 }]);
+  });
+
+  it('keeps a layer whose delete is in flight hidden through a refetch, so the next save adds nothing', async () => {
+    const removeMutate = vi.fn();
+    const addLayerMutation = { mutate: vi.fn() } as unknown as Parameters<typeof useBuilderLayers>[3];
+    const removeLayerMutation = removeMutationFrom(removeMutate);
+    const { result, rerender } = renderHook(
+      ({ data }: { data: MapResponse }) => useCombinedBuilder(data, 'map-1', addLayerMutation, removeLayerMutation),
+      { initialProps: { data: makeBuilderMap([keep, doomed]) } },
+    );
+    await act(async () => {});
+
+    act(() => { result.current.handleRemove('doomed'); });
+    // A detail GET that left before the DELETE committed still lists the row.
+    await act(async () => {
+      rerender({ data: { ...makeBuilderMap([{ ...keep }, { ...doomed }]), updated_at: '2026-12-04T10:00:01Z' } });
+    });
+    expect(result.current.localLayers.map((l) => l.id)).toEqual(['keep']);
+
+    const [, handlers] = removeMutate.mock.calls[0];
+    await act(async () => { handlers.onSuccess(); });
+    act(() => { result.current.handleOpacityChange('keep', 0.4); });
+    await act(async () => { await result.current.handleSave(); });
+
+    const [{ diff }] = mockPatchMapLayersMutateAsync.mock.calls[0];
+    expect(diff.added).toBeUndefined();
+  });
+
+  it('does not bring back a refused removal of a layer another session deleted meanwhile', async () => {
+    const removeMutate = vi.fn();
+    const addLayerMutation = { mutate: vi.fn() } as unknown as Parameters<typeof useBuilderLayers>[3];
+    const removeLayerMutation = removeMutationFrom(removeMutate);
+    const { result, rerender } = renderHook(
+      ({ data }: { data: MapResponse }) => useCombinedBuilder(data, 'map-1', addLayerMutation, removeLayerMutation),
+      { initialProps: { data: makeBuilderMap([keep, doomed]) } },
+    );
+    await act(async () => {});
+
+    act(() => { result.current.handleRemove('doomed'); });
+    await act(async () => {
+      rerender({ data: { ...makeBuilderMap([{ ...keep }]), updated_at: '2026-12-04T10:00:01Z' } });
+    });
+    act(() => { result.current.handleOpacityChange('keep', 0.4); });
+    const [, handlers] = removeMutate.mock.calls[0];
+    await act(async () => {
+      handlers.onError(new ApiError('stale', 409, { code: 'stale_write' }));
+    });
+    await act(async () => { await result.current.handleSave(); });
+
+    expect(result.current.localLayers.map((l) => l.id)).toEqual(['keep']);
+    const [{ diff }] = mockPatchMapLayersMutateAsync.mock.calls[0];
+    expect(diff.added).toBeUndefined();
+  });
+
+  it('never saves the name it loaded under a version that renamed the map elsewhere', async () => {
+    resetMapWriteVersions();
+    const addLayerMutation = { mutate: vi.fn() } as unknown as Parameters<typeof useBuilderLayers>[3];
+    const removeLayerMutation = removeMutationFrom(vi.fn());
+    const loaded = { ...makeBuilderMap([keep]), name: 'Loaded name', updated_at: '2026-12-04T10:00:00Z' };
+    const { result, rerender } = renderHook(
+      ({ data }: { data: MapResponse }) => useCombinedBuilder(data, 'map-1', addLayerMutation, removeLayerMutation),
+      { initialProps: { data: loaded } },
+    );
+    await act(async () => {});
+
+    await act(async () => {
+      rerender({ data: { ...loaded, layers: [{ ...keep }], name: 'Renamed elsewhere', updated_at: '2026-12-04T10:00:05Z' } });
+    });
+    act(() => { result.current.handleOpacityChange('keep', 0.4); });
+    let precondition: string | undefined;
+    mockUpdateMapMutateAsync.mockImplementationOnce(async (payload: { id: string }) => {
+      precondition = mapWriteVersion('map-1');
+      return { id: payload.id, layers: [] };
+    });
+    await act(async () => { await result.current.handleSave(); });
+
+    const [{ data }] = mockUpdateMapMutateAsync.mock.calls[0];
+    expect(data.name === 'Renamed elsewhere' || precondition === '2026-12-04T10:00:00Z').toBe(true);
+  });
+
+  describe('a refused removal after another session restyled the layer', () => {
+    const S1 = { 'fill-color': '#111111' };
+    const S2 = { 'fill-color': '#222222' };
+    const styled = { ...doomed, paint: S1 } as MapLayerResponse;
+
+    function renderRestyled() {
+      const removeMutate = vi.fn();
+      const addLayerMutation = { mutate: vi.fn() } as unknown as Parameters<typeof useBuilderLayers>[3];
+      const removeLayerMutation = removeMutationFrom(removeMutate);
+      const out = renderHook(
+        ({ data }: { data: MapResponse }) => useCombinedBuilder(data, 'map-1', addLayerMutation, removeLayerMutation),
+        { initialProps: { data: makeBuilderMap([keep, styled]) } },
+      );
+      const restyleElsewhere = async () => {
+        await act(async () => {
+          out.rerender({
+            data: { ...makeBuilderMap([{ ...keep }, { ...styled, paint: S2 }]), updated_at: '2026-12-04T10:00:03Z' },
+          });
+        });
+      };
+      return { ...out, removeMutate, restyleElsewhere };
+    }
+
+    async function expectServerStyleKept(result: Rendered) {
+      expect(result.current.localLayers.find((l) => l.id === 'doomed')?.paint).toEqual(S2);
+      act(() => { result.current.handleOpacityChange('keep', 0.4); });
+      await act(async () => { await result.current.handleSave(); });
+      const [{ diff }] = mockPatchMapLayersMutateAsync.mock.calls[0];
+      expect((diff.updated ?? []).some((u: { id: string }) => u.id === 'doomed')).toBe(false);
+    }
+
+    it('restores the server row on a single removal', async () => {
+      const { result, removeMutate, restyleElsewhere } = renderRestyled();
+      await act(async () => {});
+      act(() => { result.current.handleRemove('doomed'); });
+      await restyleElsewhere();
+      const [, handlers] = removeMutate.mock.calls[0];
+      await act(async () => { handlers.onError(new ApiError('stale', 409, { code: 'stale_write' })); });
+
+      await expectServerStyleKept(result);
+    });
+
+    it('restores the server row on a bulk removal', async () => {
+      let refuse!: (err: unknown) => void;
+      mockBulkDeleteLayers.mockReturnValueOnce(new Promise((_resolve, reject) => { refuse = reject; }));
+      const { result, restyleElsewhere } = renderRestyled();
+      await act(async () => {});
+      let deleting!: Promise<boolean>;
+      act(() => { deleting = result.current.handleBulkDelete(new Set(['doomed'])); });
+      await restyleElsewhere();
+      await act(async () => {
+        refuse(new ApiError('stale', 409, { code: 'stale_write' }));
+        await deleting;
+      });
+
+      await expectServerStyleKept(result);
+    });
   });
 
   // The baseline prune used to run only when the
@@ -623,10 +763,10 @@ describe('clean checks after a save', () => {
     toggle(result, 'layer-b');
     await act(async () => { await result.current.handleSave(); });
 
-    expect(mockPatchMapLayersMutateAsync).toHaveBeenLastCalledWith({
+    expect(mockPatchMapLayersMutateAsync).toHaveBeenLastCalledWith(expect.objectContaining({
       id: 'map-2',
       diff: { updated: [{ id: 'layer-b', visible: false }] },
-    });
+    }));
   });
 
   it('lets another map save and clean-check while one save is in flight', async () => {
@@ -809,7 +949,7 @@ describe('layer creates and deletes during a save', () => {
 // the layers as they were when it started. The fake server below stores it as
 // the backend does: a listed id the map still has keeps its row, any other
 // listed layer gets a new row and unlisted rows are deleted.
-describe('layer creates and deletes during a full-replacement save', () => {
+describe('layers a PATCH adds', () => {
   const duplicate = makeBuilderLayer({ id: 'dup', dataset_id: 'ds-keep', sort_order: 1 });
   const stale = new ApiError(
     'Layer diff references layer ids outside this map',
@@ -818,8 +958,6 @@ describe('layer creates and deletes during a full-replacement save', () => {
   );
   let server: MapLayerResponse[];
   let storedCount: number;
-  let patchAvailable: boolean;
-  let holdPut: Promise<void> | null;
 
   const storeRow = (input: MapLayerInput, id: string, index: number): MapLayerResponse => ({
     ...makeBuilderLayer({ dataset_id: input.dataset_id }),
@@ -829,9 +967,9 @@ describe('layer creates and deletes during a full-replacement save', () => {
   });
   const newId = () => `stored-${++storedCount}`;
 
-  // mapData is read from the detail cache the save's read-back writes into, as
-  // MapBuilderPage's useMap does. It is read without an observer, so no
-  // refetch after the save replaces the local layers before the assertions.
+  // mapData is read from the detail cache without an observer, as
+  // MapBuilderPage's useMap does, so no refetch after the save replaces the
+  // local layers before the assertions.
   function renderOnServer(layers: MapLayerResponse[]) {
     server = layers;
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -847,27 +985,16 @@ describe('layer creates and deletes during a full-replacement save', () => {
       { mutate } as unknown as Parameters<typeof useBuilderLayers>[3],
       { mutate: removeMutate } as unknown as Parameters<typeof useBuilderLayers>[4],
     ), { wrapper });
-    return { result, mutate, removeMutate };
+    return { result, mutate, queryClient };
   }
 
   beforeEach(() => {
     vi.clearAllMocks();
     __resetThumbnailDebounceForTests();
     storedCount = 0;
-    patchAvailable = false;
-    holdPut = null;
     mockGetMap.mockImplementation(async () => ({ id: 'map-1', layers: server.map((l) => ({ ...l })) }));
-    mockUpdateMapMutateAsync.mockImplementation(async ({ id, data }: { id: string; data: { layers?: MapLayerInput[] } }) => {
-      if (holdPut) await holdPut;
-      const layers = data.layers;
-      if (layers) {
-        const stored = new Set(server.map((l) => l.id));
-        server = layers.map((input, i) => storeRow(input, input.id && stored.has(input.id) ? input.id : newId(), i));
-      }
-      return { id, layers: server };
-    });
+    mockUpdateMapMutateAsync.mockImplementation(async ({ id }: { id: string }) => ({ id, layers: server }));
     mockPatchMapLayersMutateAsync.mockImplementation(async ({ diff }: { diff: MapLayerDiffRequest }) => {
-      if (!patchAvailable) throw new ApiError('Method Not Allowed', 405, 'Method Not Allowed');
       const stored = new Set(server.map((l) => l.id));
       const named = [...(diff.removed ?? []), ...(diff.updated ?? []).map((u) => u.id), ...(diff.order ?? [])];
       if (named.some((id) => !stored.has(id))) throw stale;
@@ -877,31 +1004,14 @@ describe('layer creates and deletes during a full-replacement save', () => {
     });
   });
 
-  // Dirty the map and start a save whose full-replacement PUT is stored only
-  // when the returned call releases it.
-  async function startReplacement(result: Rendered) {
-    act(() => { result.current.handleOpacityChange('keep', 0.4); });
-    let release!: () => void;
-    holdPut = new Promise((resolve) => { release = resolve; });
-    let saving!: Promise<void>;
-    act(() => { saving = result.current.handleSave(); });
-    await act(async () => { await Promise.resolve(); });
-    expect(mockUpdateMapMutateAsync).toHaveBeenCalledOnce();
-    return () => act(async () => { release(); holdPut = null; await saving; });
-  }
-
-  function duplicateDuringSave(result: Rendered, mutate: ReturnType<typeof vi.fn>) {
+  // A layer on the local stack that neither the save baseline nor the server
+  // holds, so the next PATCH sends it as an add.
+  function unsavedDuplicate(result: Rendered, mutate: ReturnType<typeof vi.fn>) {
     act(() => { result.current.handleDuplicateRendering('keep'); });
-    server = [...server, duplicate];
     const [, { onSuccess }] = mutate.mock.calls[0];
     act(() => { onSuccess(duplicate); });
-  }
-
-  function deleteDuringSave(result: Rendered, removeMutate: ReturnType<typeof vi.fn>) {
-    act(() => { result.current.handleRemove('doomed'); });
-    server = server.filter((l) => l.id !== 'doomed');
-    const [, handlers] = removeMutate.mock.calls[0];
-    act(() => { handlers.onSuccess(); });
+    act(() => { result.current.saveBaselineSyncRef.current.remove(['dup']); });
+    act(() => { result.current.handleOpacityChange('keep', 0.4); });
   }
 
   const indicatorOn = (layerId: string) => ({
@@ -913,114 +1023,28 @@ describe('layer creates and deletes during a full-replacement save', () => {
     config: { stat: 'count', column: null },
   });
 
-  // The ids the second save's PUT listed; undefined when it sent no layers.
-  const resentIds = () =>
-    (mockUpdateMapMutateAsync.mock.calls[1][0].data.layers as MapLayerInput[] | undefined)?.map((l) => l.id);
-
   function expectLocalIdsMatchServer(result: Rendered) {
     const local = result.current.localLayers.filter((l) => !isFolderGroupLayer(l)).map((l) => l.id);
     expect(local).toEqual(server.map((l) => l.id));
   }
 
-  it.each([
-    ['the read-back succeeds', false],
-    ['the read-back fails', true],
-  ])('sends again a layer created during the save that the replacement deleted when %s', async (_, readBackFails) => {
+  it('follows the id the server stores for a layer a PATCH adds', async () => {
     const { result, mutate } = renderOnServer([keep]);
-    const finishSave = await startReplacement(result);
-    duplicateDuringSave(result, mutate);
-    if (readBackFails) mockGetMap.mockRejectedValueOnce(new Error('read-back failed'));
-    await finishSave();
-    expect(server.map((l) => l.id)).toEqual(['keep']);
-    expect(result.current.hasUnsavedChanges).toBe(true);
+    unsavedDuplicate(result, mutate);
 
-    await act(async () => { await result.current.handleSave(); });
-
-    expect(resentIds()).toEqual(['keep', 'dup']);
-    expect(server.map((l) => l.dataset_id)).toEqual(['ds-keep', 'ds-keep']);
-    expectLocalIdsMatchServer(result);
-  });
-
-  it('keeps a layer created after the read-back instead of sending it again', async () => {
-    const { result, mutate } = renderOnServer([keep]);
-    act(() => { result.current.handleOpacityChange('keep', 0.4); });
-    let releaseRead!: () => void;
-    const readHeld = new Promise<void>((resolve) => { releaseRead = resolve; });
-    mockGetMap.mockImplementationOnce(async () => {
-      const snapshot = server.map((l) => ({ ...l }));
-      await readHeld;
-      return { id: 'map-1', layers: snapshot };
-    });
-    let saving!: Promise<void>;
-    act(() => { saving = result.current.handleSave(); });
-    await act(async () => { await vi.waitFor(() => expect(mockGetMap).toHaveBeenCalled()); });
-    duplicateDuringSave(result, mutate);
-    await act(async () => { releaseRead(); await saving; });
-
-    patchAvailable = true;
-    act(() => { result.current.handleOpacityChange('keep', 0.6); });
-    await act(async () => { await result.current.handleSave(); });
-
-    expect(server.map((l) => l.id)).toEqual(['keep', 'dup']);
-    expectLocalIdsMatchServer(result);
-  });
-
-  it('leaves a layer another session added before the read-back on the server', async () => {
-    const remote = makeBuilderLayer({ id: 'remote', dataset_id: 'ds-remote', sort_order: 1 });
-    const { result } = renderOnServer([keep]);
-    const finishSave = await startReplacement(result);
-    act(() => { result.current.handleOpacityChange('keep', 0.6); });
-    mockGetMap.mockImplementationOnce(async () => {
-      server = [...server, remote];
-      return { id: 'map-1', layers: server.map((l) => ({ ...l })) };
-    });
-    await finishSave();
-
-    patchAvailable = true;
-    await act(async () => { await result.current.handleSave(); });
-
-    expect(server.map((l) => l.id)).toEqual(['keep', 'remote']);
-  });
-
-  it('does not create again a layer another session deleted before the read-back', async () => {
-    const { result } = renderOnServer([keep, doomed]);
-    const finishSave = await startReplacement(result);
-    act(() => { result.current.handleOpacityChange('keep', 0.6); });
-    mockGetMap.mockImplementationOnce(async () => {
-      server = server.filter((l) => l.id !== 'doomed');
-      return { id: 'map-1', layers: server.map((l) => ({ ...l })) };
-    });
-    await finishSave();
-
-    patchAvailable = true;
-    await act(async () => { await result.current.handleSave(); });
-
-    expect(server.map((l) => l.id)).toEqual(['keep']);
-  });
-
-  it('follows the id the server stores for a layer a PATCH sends again', async () => {
-    const { result, mutate } = renderOnServer([keep]);
-    const finishSave = await startReplacement(result);
-    duplicateDuringSave(result, mutate);
-    await finishSave();
-
-    patchAvailable = true;
     await act(async () => { await result.current.handleSave(); });
 
     expect(server.map((l) => l.id)).toEqual(['keep', 'stored-1']);
     expectLocalIdsMatchServer(result);
   });
 
-  it('follows the id a retried PATCH stores for a layer it sends again', async () => {
+  it('follows the id a retried PATCH stores for a layer it adds', async () => {
     const { result, mutate } = renderOnServer([keep, doomed]);
-    const finishSave = await startReplacement(result);
-    duplicateDuringSave(result, mutate);
-    await finishSave();
+    unsavedDuplicate(result, mutate);
     // Another session deletes a layer this one still edits, so the PATCH is stale.
     server = server.filter((l) => l.id !== 'doomed');
     act(() => { result.current.handleOpacityChange('doomed', 0.2); });
 
-    patchAvailable = true;
     await act(async () => { await result.current.handleSave(); });
 
     expect(server.map((l) => l.id)).toEqual(['keep', 'stored-1']);
@@ -1029,12 +1053,10 @@ describe('layer creates and deletes during a full-replacement save', () => {
   });
 
   it('pairs only the layers a PATCH added with the ids it stored', async () => {
-    // Ahead of the restored layer, so it would be paired first.
+    // Ahead of the added layer, so it would be paired first.
     const sibling = makeBuilderLayer({ id: 'sibling', dataset_id: 'ds-keep', sort_order: 0 });
     const { result, mutate } = renderOnServer([sibling, keep]);
-    const finishSave = await startReplacement(result);
-    duplicateDuringSave(result, mutate);
-    await finishSave();
+    unsavedDuplicate(result, mutate);
     // Another session deletes a layer on the same dataset that this one edits.
     server = server.filter((l) => l.id !== 'sibling');
     act(() => { result.current.handleOpacityChange('sibling', 0.2); });
@@ -1042,7 +1064,6 @@ describe('layer creates and deletes during a full-replacement save', () => {
       result.current.handleDashboardChange({ ...result.current.dashboard, widgets: [indicatorOn('dup')] });
     });
 
-    patchAvailable = true;
     await act(async () => { await result.current.handleSave(); });
 
     expect(server.map((l) => l.id)).toEqual(['keep', 'stored-1']);
@@ -1052,17 +1073,12 @@ describe('layer creates and deletes during a full-replacement save', () => {
 
   it('never pairs a PATCH-added layer with a row the map already held', async () => {
     const remote = makeBuilderLayer({ id: 'remote', dataset_id: 'ds-keep', sort_order: 1 });
-    const { result, mutate } = renderOnServer([keep]);
-    const finishSave = await startReplacement(result);
-    duplicateDuringSave(result, mutate);
-    // Another session adds a layer on the same dataset before the read-back.
-    mockGetMap.mockImplementationOnce(async () => {
-      server = [...server, remote];
-      return { id: 'map-1', layers: server.map((l) => ({ ...l })) };
-    });
-    await finishSave();
+    const { result, mutate, queryClient } = renderOnServer([keep]);
+    unsavedDuplicate(result, mutate);
+    // Another session adds a layer on the same dataset, which this one has read.
+    server = [...server, remote];
+    queryClient.setQueryData(queryKeys.maps.detail('map-1'), makeBuilderMap(server));
 
-    patchAvailable = true;
     await act(async () => { await result.current.handleSave(); });
 
     expect(server.map((l) => l.id)).toEqual(['keep', 'remote', 'stored-1']);
@@ -1070,13 +1086,10 @@ describe('layer creates and deletes during a full-replacement save', () => {
     expect([...local].sort()).toEqual(['keep', 'stored-1']);
   });
 
-  it('keeps a create made while a PATCH that sends a layer again is in flight', async () => {
+  it('keeps a create made while a PATCH that adds a layer is in flight', async () => {
     const { result, mutate } = renderOnServer([keep]);
-    const finishSave = await startReplacement(result);
-    duplicateDuringSave(result, mutate);
-    await finishSave();
+    unsavedDuplicate(result, mutate);
 
-    patchAvailable = true;
     const patch = mockPatchMapLayersMutateAsync.getMockImplementation()!;
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
@@ -1088,7 +1101,7 @@ describe('layer creates and deletes during a full-replacement save', () => {
     let saving!: Promise<void>;
     act(() => { saving = result.current.handleSave(); });
     await act(async () => {
-      await vi.waitFor(() => expect(mockPatchMapLayersMutateAsync).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(mockPatchMapLayersMutateAsync).toHaveBeenCalledOnce());
     });
     // A create that commits after the PATCH answered, before its response arrives.
     const late = makeBuilderLayer({ id: 'late', dataset_id: 'ds-keep', sort_order: 2 });
@@ -1105,64 +1118,14 @@ describe('layer creates and deletes during a full-replacement save', () => {
 
   it('names the id a PATCH stores in the dashboard the same save sends', async () => {
     const { result, mutate } = renderOnServer([keep]);
-    const finishSave = await startReplacement(result);
-    duplicateDuringSave(result, mutate);
-    await finishSave();
+    unsavedDuplicate(result, mutate);
     act(() => {
       result.current.handleDashboardChange({ ...result.current.dashboard, widgets: [indicatorOn('dup')] });
     });
 
-    patchAvailable = true;
     await act(async () => { await result.current.handleSave(); });
 
     const sent = mockUpdateMapMutateAsync.mock.calls.at(-1)?.[0].data.dashboard_config;
     expect(sent.widgets.map((w: { layer_id: string }) => w.layer_id)).toEqual(['stored-1']);
-  });
-
-  it('points dashboard widgets at the id a replacement re-creates their layer under', async () => {
-    const { result } = renderOnServer([keep, doomed]);
-    act(() => {
-      result.current.handleDashboardChange({
-        ...result.current.dashboard,
-        widgets: [indicatorOn('doomed')],
-      });
-    });
-    const finishSave = await startReplacement(result);
-    // Another session deletes the layer while the PUT is in flight.
-    server = server.filter((l) => l.id !== 'doomed');
-    await finishSave();
-
-    expect(server.map((l) => l.id)).toEqual(['keep', 'stored-1']);
-    expect(result.current.dashboard.widgets[0].layer_id).toBe('stored-1');
-  });
-
-  it('removes a layer deleted during the save that the replacement recreated', async () => {
-    const { result, removeMutate } = renderOnServer([keep, doomed]);
-    const finishSave = await startReplacement(result);
-    deleteDuringSave(result, removeMutate);
-    await finishSave();
-    expect(server.map((l) => l.id)).toEqual(['keep', 'stored-1']);
-
-    patchAvailable = true;
-    await act(async () => { await result.current.handleSave(); });
-
-    expect(mockPatchMapLayersMutateAsync.mock.calls[1][0].diff.removed).toEqual(['stored-1']);
-    expect(server.map((l) => l.id)).toEqual(['keep']);
-    expectLocalIdsMatchServer(result);
-  });
-
-  it('keeps a create and a delete made during the save and follows the ids the server stores', async () => {
-    const { result, mutate, removeMutate } = renderOnServer([keep, doomed]);
-    const finishSave = await startReplacement(result);
-    duplicateDuringSave(result, mutate);
-    deleteDuringSave(result, removeMutate);
-    await finishSave();
-
-    await act(async () => { await result.current.handleSave(); });
-
-    expect(resentIds()).toEqual(['keep', 'dup']);
-    expect(server.map((l) => l.dataset_id)).toEqual(['ds-keep', 'ds-keep']);
-    expect(server.map((l) => l.id)).not.toContain('dup');
-    expectLocalIdsMatchServer(result);
   });
 });

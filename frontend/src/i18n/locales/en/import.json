@@ -6,7 +6,8 @@
     "url": "File URL",
     "register": "Register Table",
     "service": "Service URL",
-    "stac": "STAC Catalog"
+    "stac": "STAC Catalog",
+    "database": "Database"
   },
   "vrt": {
     "pageTitle": "Create Virtual Raster",
@@ -108,6 +109,13 @@
       "dropped_other": "{{count}} features lost their geometry entirely",
       "clipped_one": "{{count}} feature was trimmed at the boundary",
       "clipped_other": "{{count}} features were trimmed at the boundary"
+    },
+    "zmDropped": {
+      "title": "Z or M values not kept",
+      "description": "GeoLens didn't keep these features' Z or M values. X and Y are unchanged. This happens when the source mixes geometries with and without Z or M, when it holds curves whose Z or M can't survive conversion to lines (M on circular and compound curves, Z and M on curve polygons), or when measured features cross the Web Mercator latitude limit of ±85.06°, which drops their M. To keep them, give every geometry the same dimensions, store those curves as lines, and trim measured data to that limit in the source. The count is taken on the source just before and after the copy, so it can include a row written while the import ran.",
+      "features_one": "{{count}} feature lost its Z or M values",
+      "features_many": "{{count}} features lost their Z or M values",
+      "features_other": "{{count}} features lost their Z or M values"
     },
     "archiveFailed": {
       "title": "Original file archive failed",
@@ -388,7 +396,10 @@
     "completePointCloudDesc": "Open the dataset Access tab for the COPC file URL.",
     "completeDesc": "The finished datasets are available in the catalog.",
     "pointcloudLabel": "COPC point cloud",
-    "pointcloudDesc": "served to external COPC clients; no built-in map preview."
+    "pointcloudDesc": "served to external COPC clients; no built-in map preview.",
+    "databaseHint": "Importing from a database",
+    "databaseDesc": "Pick a spatial table or view from a database your administrator connected. GeoLens copies it into the catalog for tiling and querying.",
+    "databaseNote": "Read-only access · a refresh copies the table again"
   },
   "register": {
     "discovering": "Discovering tables...",
@@ -418,6 +429,31 @@
     "successToast_other": "{{count}} tables registered successfully",
     "registerFailed": "Failed to register tables",
     "internalFailure": "Registration failed for a reason the server could not report safely. Ask an operator to check the server log.",
+    "failure": {
+      "source_table_name_invalid": "'{{table}}' is not a valid table name. Use only lowercase letters, digits and underscores.",
+      "source_table_staging": "'{{table}}' is an import staging table. It belongs to a single import attempt and is dropped when that attempt ends, so a dataset registered against it would lose its rows. Rename the table if you mean to keep it.",
+      "source_table_previous_version": "'{{table}}' is named like a dataset's kept previous version. Rename the table to a new name, then register it again.",
+      "source_table_analysis_output": "'{{table}}' is reserved for an analysis job and can't be registered by hand.",
+      "source_table_missing": "'{{table}}' does not exist in the data schema, or the database user cannot see it.",
+      "source_matview_unpopulated": "'{{table}}' cannot be registered. It is a materialized view that has not been populated, so it has no rows to read. Run REFRESH MATERIALIZED VIEW on it, then register it.",
+      "source_table_registered": "'{{table}}' is already registered as a dataset.",
+      "source_table_name_retired": "'{{table}}' carries the name of a deleted dataset and cannot be registered. Rename the table and register it again.",
+      "source_geometry_misnamed": "'{{table}}' stores its geometry in a column that is not named geom, and GeoLens reads geometry from geom. Rename the column, or re-export the table with -lco GEOMETRY_NAME=geom.",
+      "source_srid_undeclared": "'{{table}}' cannot be registered. Its geom column declares no SRID, so GeoLens cannot tell where its coordinates are. Set the SRID, for example with UpdateGeometrySRID, then register it.",
+      "source_view_geom_4326_missing": "'{{table}}' cannot be registered. A view, materialized view or foreign table has to select a geom_4326 column of its own, because GeoLens can add one only to a table.",
+      "source_view_gid_missing": "'{{table}}' cannot be registered. GeoLens identifies features by a column named gid and can add one only to a table. Have it select an integer gid that names one row each and does not change, such as the key of its base table, then register it.",
+      "source_view_gid_unusable": "'{{table}}' cannot be registered. GeoLens identifies features by a column named gid, which in a view, materialized view or foreign table must be an integer. Have it select an integer gid that names one row each and does not change, then register it.",
+      "source_gid_unusable": "'{{table}}' cannot be registered. GeoLens identifies features by a column named gid: an integer that is NOT NULL and unique, such as a primary key, in a table no other table inherits from. Add or fix the gid column, or rename one GeoLens can't use so it can add its own, then register the table.",
+      "source_gid_repeated": "'{{table}}' cannot be registered. Some of its rows share a gid or have none, so GeoLens would show one feature in place of another. Give every row a gid of its own that does not change, such as the key of its base table, then register it.",
+      "source_prepare_failed": "GeoLens could not prepare '{{table}}' for registration. The server reported:",
+      "source_geom_4326_curved": "'{{table}}' cannot be registered. Its geom_4326 column holds curved geometries, which break tiles, feature reads and analysis. Make the column linear, for example with ST_CurveToLine, then register it.",
+      "source_view_srid_undeclared": "'{{table}}' cannot be registered. Its geom column declares no SRID, so GeoLens cannot tell where its coordinates are. Cast the column in the SELECT, for example geom::geometry(Point, 4326), then register it."
+    },
+    "kind": {
+      "view": "View",
+      "materializedView": "Materialized view",
+      "foreignTable": "Foreign table"
+    },
     "refusal": {
       "source_srid_undeclared": "Its geom column declares no SRID, so GeoLens cannot tell where its coordinates are. Set the SRID, for example with UpdateGeometrySRID, then register the table.",
       "source_gid_unusable": "GeoLens identifies features by a column named gid: an integer that is NOT NULL and unique, such as a primary key, in a table no other table inherits from. This table does not meet that. Add or fix the gid column, or rename one GeoLens can't use so it can add its own, then register the table."
@@ -479,6 +515,7 @@
     "crsPlaceholderDetected": "Leave blank to use detected CRS ({{crs}})",
     "crsPlaceholderEmpty": "EPSG code",
     "crsHelpText": "Override the detected CRS (EPSG code). Leave empty to use detected value.",
+    "crsUnresolved": "This file declares a CRS GeoLens couldn't resolve to an EPSG code. Enter the EPSG code its coordinates use; the import fails without one.",
     "temporalStartLabel": "Start Date",
     "temporalEndLabel": "End Date",
     "temporalHelpText": "Date range for this dataset. Used for temporal search.",
@@ -562,6 +599,7 @@
     "rasterSummary": "{{bands}} · {{width}}×{{height}} · {{crs}}",
     "vectorSummary": "{{geometryType}} · {{features}} · {{crs}}",
     "noCrs": "no CRS",
+    "pointFromColumns": "Point (from columns)",
     "actionSummary": "{{files}} · {{vectors}} · {{rasters}} · {{tables}}",
     "actionHint": "Default import: each file → new dataset in the Catalog.",
     "actionHintMultiLayer": "Default import: each file → new dataset in the Catalog. Multi-layer files import only the selected layer unless you ingest all layers.",
@@ -673,5 +711,31 @@
     "crs": "CRS",
     "pointFormat": "Point format",
     "size": "Size"
-  }
+  },
+  "database": {
+    "loadingConnections": "Loading database connections…",
+    "connection": "Connection",
+    "loadingTables": "Listing spatial tables…",
+    "listFailed": "Couldn't list the tables for this connection.",
+    "retry": "Try again",
+    "noTables": "No spatial tables or views were found in {{database}}.",
+    "filterLabel": "Filter tables",
+    "filterPlaceholder": "schema.table",
+    "tablesLegend": "Spatial tables in {{database}}",
+    "view": "View",
+    "table": "Table",
+    "noSrid": "No SRID",
+    "noMatches": "No table matches the filter.",
+    "truncated": "Only the first {{limit}} spatial columns are listed, so a table may be missing.",
+    "srsNeeded": "This table has no SRID of its own. Enter the EPSG code its coordinates use on the next step.",
+    "continue": "Continue",
+    "back": "Back to tables",
+    "reviewing": "Importing {{table}} from {{connection}}",
+    "importFailed": "Couldn't start the import.",
+    "crsHint": "This table has no SRID. Enter the EPSG code its coordinates use.",
+    "alreadyImported": "Already imported: \"{{title}}\"",
+    "notImportable": "This name has characters GeoLens can't import."
+  },
+  "capabilitiesFailed": "Couldn't check which database connections are available, so the Database source may be missing.",
+  "capabilitiesRetry": "Try again"
 }

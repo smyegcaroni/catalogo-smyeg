@@ -22,7 +22,9 @@ function parseCategorySelectorConfig(config: unknown): CategorySelectorConfig | 
 
 export const categorySelectorWidget = defineWidget<CategorySelectorConfig>({
   type: 'category_selector',
-  v: 1,
+  v: 2,
+  storedVersion: () => 1,
+  filterVersion: 2,
   surfaces: ['dashboard'],
   labelKey: 'types.category_selector.label',
   i18nKeys: [
@@ -35,6 +37,10 @@ export const categorySelectorWidget = defineWidget<CategorySelectorConfig>({
     'types.category_selector.summary',
     'types.category_selector.all',
     'types.category_selector.other',
+    'types.category_selector.showMore_one',
+    'types.category_selector.showMore_many',
+    'types.category_selector.showMore_other',
+    'types.category_selector.showFewer',
   ],
   // `name` is a placeholder: a selector added in the Builder takes its column
   // from initialConfig, and the Builder holds a save naming a column the layer lacks.
@@ -43,7 +49,7 @@ export const categorySelectorWidget = defineWidget<CategorySelectorConfig>({
   parseConfig: parseCategorySelectorConfig,
   heading: (config, t, columnLabel) =>
     t('types.category_selector.summary', { column: columnLabel(config.column) }),
-  dataRequest: (config) => ({ op: 'value_counts', column: config.column, limit: SELECTOR_OPTIONS }),
+  dataRequest: (config) => ({ op: 'value_counts', column: config.column, limit: SELECTOR_OPTIONS, blank_text_as_null: true }),
   picksColumn: (config) => config.column,
   readsColumns: (config) => [{ name: config.column, numeric: false }],
   loadRenderer: () => import('./CategorySelectorRenderer'),

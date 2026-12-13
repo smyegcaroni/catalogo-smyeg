@@ -1,5 +1,5 @@
 """The admin token revocations re-check the admin under the maps' row locks,
-before any token or cache-denial write.
+before any token write.
 
 Each test lets the request's manage_users check pass, commits a change to
 the admin's standing from a second session, and lets the request run on.
@@ -31,10 +31,14 @@ from tests.write_recheck_races import (  # noqa: F401 - people is a fixture
     _deactivate,
     _map_with_layer,
     _move_to_role,
+    delete_users,
     people,
 )
 
-pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("_init_tile_pool_for_tests")]
+pytestmark = [
+    pytest.mark.anyio,
+    pytest.mark.usefixtures("_init_tile_pool_for_tests", "clean_tables"),
+]
 
 
 @pytest.fixture
@@ -58,9 +62,12 @@ async def shared_map(
 
 
 @pytest.fixture
-async def revoking_admin(client: AsyncClient, admin_auth_header: dict) -> tuple:
+async def revoking_admin(client: AsyncClient, admin_auth_header: dict):
     headers, user_id = await create_user(client, admin_auth_header, "admin")
-    return headers, uuid.UUID(user_id)
+    try:
+        yield headers, uuid.UUID(user_id)
+    finally:
+        await delete_users(uuid.UUID(user_id))
 
 
 def _standing_change(change: str | None, user_id: uuid.UUID):
@@ -119,7 +126,8 @@ async def test_the_admin_share_revocation_rechecks_the_admin(
         assert await _active_shares(map_id) == 0
         assert not await _embed_still_live(map_id, token_hash)
     else:
-        assert resp.status_code == 403, resp.text
+        # A new request from an account that ended answers 401.
+        assert resp.status_code == (401 if change == "deactivated" else 403), resp.text
         assert await _active_shares(map_id) == 1
         assert await _embed_still_live(map_id, token_hash)
 
@@ -155,7 +163,8 @@ async def test_the_admin_bulk_embed_revocation_rechecks_the_admin(
         assert resp.json()["revoked_count"] == 1
         assert not await _embed_still_live(map_id, token_hash)
     else:
-        assert resp.status_code == 403, resp.text
+        # A new request from an account that ended answers 401.
+        assert resp.status_code == (401 if change == "deactivated" else 403), resp.text
         assert await _embed_still_live(map_id, token_hash)
     async with db_module.async_session() as session:
         active = await session.scalar(

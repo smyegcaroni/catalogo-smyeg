@@ -71,7 +71,8 @@ const mapInstances = vi.hoisted(() => ({ count: 0 }));
 vi.mock('@/components/dataset/DatasetMap', async () => {
   const { useState } = await import('react');
   return {
-    DatasetMap: ({ canEdit, bbox, shortcutsEnabled, viewer3d }: {
+    DatasetMap: ({ canEdit, bbox, shortcutsEnabled, viewer3d, rasterTileUrl }: {
+      rasterTileUrl?: string | null;
       canEdit?: boolean;
       viewer3d?: { kind: string; url: string } | null;
       bbox?: [number, number, number, number] | null;
@@ -82,6 +83,7 @@ vi.mock('@/components/dataset/DatasetMap', async () => {
         <div
           data-testid="dataset-map"
           data-can-edit={String(Boolean(canEdit))}
+          data-raster-tile-url={rasterTileUrl ?? ''}
           data-instance={instance}
           data-bbox={bbox ? JSON.stringify(bbox) : ''}
           data-shortcuts-enabled={String(shortcutsEnabled !== false)}
@@ -92,9 +94,19 @@ vi.mock('@/components/dataset/DatasetMap', async () => {
   };
 });
 
-vi.mock('@/components/dataset/ReuploadDialog', () => ({
-  ReuploadDialog: () => <div data-testid="reupload-dialog" />,
-}));
+const reuploadMounts = vi.hoisted(() => ({ count: 0 }));
+
+vi.mock('@/components/dataset/ReuploadDialog', async () => {
+  const { useEffect } = await import('react');
+  return {
+    ReuploadDialog: () => {
+      useEffect(() => {
+        reuploadMounts.count += 1;
+      }, []);
+      return <div data-testid="reupload-dialog" />;
+    },
+  };
+});
 
 vi.mock('@/components/dataset/AddToMapButton', () => ({
   AddToMapButton: () => <button type="button">Add to map</button>,
@@ -195,6 +207,7 @@ const OWNER: UserResponse = {
   status: 'active',
   last_login_at: null,
   can_reset_password: true,
+  must_change_password: false,
   created_at: '2026-03-01T00:00:00Z',
   roles: ['editor'],
 };
@@ -250,13 +263,15 @@ function makeDataset(recordType: string): DatasetResponse {
   };
 }
 
+let lastView: ReturnType<typeof render>;
+
 async function renderAs(recordType: string) {
   vi.mocked(useDataset).mockReturnValue({
     data: makeDataset(recordType),
     isLoading: false,
     error: null,
   } as ReturnType<typeof useDataset>);
-  render(<DatasetPage />, { route: '/datasets/dataset-1' });
+  lastView = render(<DatasetPage />, { route: '/datasets/dataset-1' });
   return screen.findByTestId('dataset-map');
 }
 
@@ -306,6 +321,22 @@ describe('DatasetPage actions by record type', () => {
     expect(screen.getByTestId('reupload-dialog')).toBeInTheDocument();
   });
 
+  it('mounts a fresh re-upload dialog when the dataset changes', async () => {
+    reuploadMounts.count = 0;
+    await renderAs('vector_dataset');
+    expect(reuploadMounts.count).toBe(1);
+
+    vi.mocked(useDataset).mockReturnValue({
+      data: { ...makeDataset('vector_dataset'), id: 'dataset-2' },
+      isLoading: false,
+      error: null,
+    } as ReturnType<typeof useDataset>);
+    vi.mocked(useParams).mockReturnValue({ id: 'dataset-2' });
+    lastView.rerender(<DatasetPage />);
+
+    await waitFor(() => expect(reuploadMounts.count).toBe(2));
+  });
+
   it('offers a format Download menu for a vector dataset and no COG download', async () => {
     await renderAs('vector_dataset');
 
@@ -349,6 +380,18 @@ describe('DatasetPage actions by record type', () => {
     expect(name).toHaveAttribute('title', expect.stringMatching(/\S/));
     expect(name).toHaveClass('min-w-0', 'truncate');
     expect(within(readout).getByRole('button')).toHaveClass('shrink-0');
+  });
+
+  it('keeps the table readout from a signed-in viewer', async () => {
+    act(() => { useAuthStore.setState({ user: { ...OWNER, id: 'reader-id', roles: ['viewer'] } }); });
+    await renderAs('vector_dataset');
+    expect(screen.queryByTestId('dataset-table-readout')).not.toBeInTheDocument();
+  });
+
+  it('keeps the table readout from an anonymous reader', async () => {
+    act(() => { useAuthStore.setState({ user: null, token: null, refreshToken: null, expiresAt: null }); });
+    await renderAs('vector_dataset');
+    expect(screen.queryByTestId('dataset-table-readout')).not.toBeInTheDocument();
   });
 
   it('offers Add to map to a capable viewer who does not own the dataset', async () => {
@@ -544,6 +587,35 @@ describe('DatasetPage actions by record type', () => {
     expect(screen.getByRole('region', { name: 'Map Preview' })).not.toHaveClass('hidden');
     expect(screen.getByTestId('dataset-map')).toHaveAttribute('data-instance', instanceBefore);
     expect(screen.getByTestId('dataset-map')).toHaveAttribute('data-shortcuts-enabled', 'true');
+  });
+
+  it('remounts the raster preview on the new tiles when a rebuild changes the tile URL', async () => {
+    const withTiles = (url: string) => {
+      const base = makeDataset('raster_dataset');
+      return { ...base, raster: { ...base.raster!, tile_url: url } };
+    };
+    vi.mocked(useDataset).mockReturnValue({
+      data: withTiles('/tiles/ds.vrt?v=1'),
+      isLoading: false,
+      error: null,
+    } as unknown as ReturnType<typeof useDataset>);
+    const { rerender } = render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    const map = await screen.findByTestId('dataset-map');
+    const before = map.getAttribute('data-instance');
+    expect(map).toHaveAttribute('data-raster-tile-url', '/tiles/ds.vrt?v=1');
+
+    vi.mocked(useDataset).mockReturnValue({
+      data: withTiles('/tiles/ds.vrt?v=2'),
+      isLoading: false,
+      error: null,
+    } as unknown as ReturnType<typeof useDataset>);
+    rerender(<DatasetPage />);
+
+    await waitFor(() => {
+      const next = screen.getByTestId('dataset-map');
+      expect(next).toHaveAttribute('data-raster-tile-url', '/tiles/ds.vrt?v=2');
+      expect(next).not.toHaveAttribute('data-instance', before);
+    });
   });
 
   it('gives an unknown record type its own map after a vector dataset', async () => {

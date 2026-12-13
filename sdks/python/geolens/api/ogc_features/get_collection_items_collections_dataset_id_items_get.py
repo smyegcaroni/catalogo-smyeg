@@ -24,7 +24,9 @@ def _get_kwargs(
     *,
     limit: int | Unset = 10,
     offset: int | Unset = 0,
+    startindex: int | None | Unset = UNSET,
     after_gid: int | None | Unset = UNSET,
+    sortby: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     datetime_: None | str | Unset = UNSET,
     f: None | str | Unset = UNSET,
@@ -42,12 +44,26 @@ def _get_kwargs(
 
     params["offset"] = offset
 
+    json_startindex: int | None | Unset
+    if isinstance(startindex, Unset):
+        json_startindex = UNSET
+    else:
+        json_startindex = startindex
+    params["startindex"] = json_startindex
+
     json_after_gid: int | None | Unset
     if isinstance(after_gid, Unset):
         json_after_gid = UNSET
     else:
         json_after_gid = after_gid
     params["after_gid"] = json_after_gid
+
+    json_sortby: None | str | Unset
+    if isinstance(sortby, Unset):
+        json_sortby = UNSET
+    else:
+        json_sortby = sortby
+    params["sortby"] = json_sortby
 
     json_bbox: None | str | Unset
     if isinstance(bbox, Unset):
@@ -196,7 +212,9 @@ def sync_detailed(
     client: AuthenticatedClient | Client,
     limit: int | Unset = 10,
     offset: int | Unset = 0,
+    startindex: int | None | Unset = UNSET,
     after_gid: int | None | Unset = UNSET,
+    sortby: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     datetime_: None | str | Unset = UNSET,
     f: None | str | Unset = UNSET,
@@ -215,24 +233,40 @@ def sync_detailed(
 
      OGC API Features items endpoint -- returns GeoJSON FeatureCollection for a dataset.
 
-    Note: ``datetime`` is accepted per OGC API Features Core but acts as a
-    no-op for per-dataset feature queries.  Per-dataset feature tables contain
-    user-uploaded data with no standard temporal column, so the spec provision
-    \"if the collection does not include temporal information, the datetime
-    parameter SHALL be ignored\" applies (OGC 17-069r4 §7.15.5).
+    Note: a well-formed ``datetime`` is accepted per OGC API Features Core but
+    acts as a no-op for per-dataset feature queries.  Per-dataset feature
+    tables contain user-uploaded data with no standard temporal column, so the
+    spec provision \"if the collection does not include temporal information,
+    the datetime parameter SHALL be ignored\" applies (OGC 17-069r4 §7.15.5).
+    A malformed ``datetime`` is refused with 400.
 
     Args:
         dataset_id (UUID):
         limit (int | Unset): Page size for bulk GeoJSON export. The maximum is an admin-
-            configurable ceiling (default 1000; Network settings tab, `ogc_items_max_page_size`)
+            configurable ceiling (default 5000; Network settings tab, `ogc_items_max_page_size`)
             rather than the 200 used by offset-paged list endpoints, because this route pages via the
             constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-
             response-1(C) a value above the ceiling is clamped to it, not rejected. Default: 10.
         offset (int | Unset): Legacy offset-based pagination. Prefer `after_gid` keyset cursor
             (via the `next` link) — offset is retained for backward compatibility but is O(N) at high
             values. Default: 0.
+        startindex (int | None | Unset): Alias of `offset`, the name ArcGIS clients send. When
+            both are given, a non-zero `offset` must equal it.
         after_gid (int | None | Unset): Keyset cursor: returns features with gid > after_gid. The
-            preferred pagination path; use the rel=next link for follow-up pages.
+            preferred pagination path; use the rel=next link for follow-up pages. Not accepted with
+            `sortby`, whose pages use `offset`.
+        sortby (None | str | Unset): Comma-separated properties to order the features by, each
+            ascending or prefixed with `-` for descending. A leading `+` or space reads as ascending,
+            so an unencoded `+` works. The sortable properties are `id`, the feature id, and the
+            collection's queryables other than geometry; a queryable named `id` takes its place, while
+            an `id` property that isn't queryable, such as a JSON column, leaves `id` sorting by the
+            feature id. Any other name is refused with 400. Features with equal keys are ordered by
+            id, NULLs sort last in both directions, and pages link by `offset`. A collection whose
+            source isn't a table with a unique feature id, such as a registered view or materialized
+            view, refuses `sortby` with 400. Deprecated: until 2027-03-05, on a collection whose table
+            has a column named `sortby` this parameter still filters that column for equality and
+            doesn't sort. Filter it with CQL2 instead: `filter=sortby = 'value'` for text,
+            `filter=sortby = 42` for a number.
         bbox (None | str | Unset): Bounding box: minx,miny,maxx,maxy
         datetime_ (None | str | Unset): OGC datetime interval: instant, start/end, ../end,
             start/..
@@ -263,7 +297,9 @@ def sync_detailed(
         dataset_id=dataset_id,
         limit=limit,
         offset=offset,
+        startindex=startindex,
         after_gid=after_gid,
+        sortby=sortby,
         bbox=bbox,
         datetime_=datetime_,
         f=f,
@@ -288,7 +324,9 @@ def sync(
     client: AuthenticatedClient | Client,
     limit: int | Unset = 10,
     offset: int | Unset = 0,
+    startindex: int | None | Unset = UNSET,
     after_gid: int | None | Unset = UNSET,
+    sortby: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     datetime_: None | str | Unset = UNSET,
     f: None | str | Unset = UNSET,
@@ -308,24 +346,40 @@ def sync(
 
      OGC API Features items endpoint -- returns GeoJSON FeatureCollection for a dataset.
 
-    Note: ``datetime`` is accepted per OGC API Features Core but acts as a
-    no-op for per-dataset feature queries.  Per-dataset feature tables contain
-    user-uploaded data with no standard temporal column, so the spec provision
-    \"if the collection does not include temporal information, the datetime
-    parameter SHALL be ignored\" applies (OGC 17-069r4 §7.15.5).
+    Note: a well-formed ``datetime`` is accepted per OGC API Features Core but
+    acts as a no-op for per-dataset feature queries.  Per-dataset feature
+    tables contain user-uploaded data with no standard temporal column, so the
+    spec provision \"if the collection does not include temporal information,
+    the datetime parameter SHALL be ignored\" applies (OGC 17-069r4 §7.15.5).
+    A malformed ``datetime`` is refused with 400.
 
     Args:
         dataset_id (UUID):
         limit (int | Unset): Page size for bulk GeoJSON export. The maximum is an admin-
-            configurable ceiling (default 1000; Network settings tab, `ogc_items_max_page_size`)
+            configurable ceiling (default 5000; Network settings tab, `ogc_items_max_page_size`)
             rather than the 200 used by offset-paged list endpoints, because this route pages via the
             constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-
             response-1(C) a value above the ceiling is clamped to it, not rejected. Default: 10.
         offset (int | Unset): Legacy offset-based pagination. Prefer `after_gid` keyset cursor
             (via the `next` link) — offset is retained for backward compatibility but is O(N) at high
             values. Default: 0.
+        startindex (int | None | Unset): Alias of `offset`, the name ArcGIS clients send. When
+            both are given, a non-zero `offset` must equal it.
         after_gid (int | None | Unset): Keyset cursor: returns features with gid > after_gid. The
-            preferred pagination path; use the rel=next link for follow-up pages.
+            preferred pagination path; use the rel=next link for follow-up pages. Not accepted with
+            `sortby`, whose pages use `offset`.
+        sortby (None | str | Unset): Comma-separated properties to order the features by, each
+            ascending or prefixed with `-` for descending. A leading `+` or space reads as ascending,
+            so an unencoded `+` works. The sortable properties are `id`, the feature id, and the
+            collection's queryables other than geometry; a queryable named `id` takes its place, while
+            an `id` property that isn't queryable, such as a JSON column, leaves `id` sorting by the
+            feature id. Any other name is refused with 400. Features with equal keys are ordered by
+            id, NULLs sort last in both directions, and pages link by `offset`. A collection whose
+            source isn't a table with a unique feature id, such as a registered view or materialized
+            view, refuses `sortby` with 400. Deprecated: until 2027-03-05, on a collection whose table
+            has a column named `sortby` this parameter still filters that column for equality and
+            doesn't sort. Filter it with CQL2 instead: `filter=sortby = 'value'` for text,
+            `filter=sortby = 42` for a number.
         bbox (None | str | Unset): Bounding box: minx,miny,maxx,maxy
         datetime_ (None | str | Unset): OGC datetime interval: instant, start/end, ../end,
             start/..
@@ -357,7 +411,9 @@ def sync(
         client=client,
         limit=limit,
         offset=offset,
+        startindex=startindex,
         after_gid=after_gid,
+        sortby=sortby,
         bbox=bbox,
         datetime_=datetime_,
         f=f,
@@ -376,7 +432,9 @@ async def asyncio_detailed(
     client: AuthenticatedClient | Client,
     limit: int | Unset = 10,
     offset: int | Unset = 0,
+    startindex: int | None | Unset = UNSET,
     after_gid: int | None | Unset = UNSET,
+    sortby: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     datetime_: None | str | Unset = UNSET,
     f: None | str | Unset = UNSET,
@@ -395,24 +453,40 @@ async def asyncio_detailed(
 
      OGC API Features items endpoint -- returns GeoJSON FeatureCollection for a dataset.
 
-    Note: ``datetime`` is accepted per OGC API Features Core but acts as a
-    no-op for per-dataset feature queries.  Per-dataset feature tables contain
-    user-uploaded data with no standard temporal column, so the spec provision
-    \"if the collection does not include temporal information, the datetime
-    parameter SHALL be ignored\" applies (OGC 17-069r4 §7.15.5).
+    Note: a well-formed ``datetime`` is accepted per OGC API Features Core but
+    acts as a no-op for per-dataset feature queries.  Per-dataset feature
+    tables contain user-uploaded data with no standard temporal column, so the
+    spec provision \"if the collection does not include temporal information,
+    the datetime parameter SHALL be ignored\" applies (OGC 17-069r4 §7.15.5).
+    A malformed ``datetime`` is refused with 400.
 
     Args:
         dataset_id (UUID):
         limit (int | Unset): Page size for bulk GeoJSON export. The maximum is an admin-
-            configurable ceiling (default 1000; Network settings tab, `ogc_items_max_page_size`)
+            configurable ceiling (default 5000; Network settings tab, `ogc_items_max_page_size`)
             rather than the 200 used by offset-paged list endpoints, because this route pages via the
             constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-
             response-1(C) a value above the ceiling is clamped to it, not rejected. Default: 10.
         offset (int | Unset): Legacy offset-based pagination. Prefer `after_gid` keyset cursor
             (via the `next` link) — offset is retained for backward compatibility but is O(N) at high
             values. Default: 0.
+        startindex (int | None | Unset): Alias of `offset`, the name ArcGIS clients send. When
+            both are given, a non-zero `offset` must equal it.
         after_gid (int | None | Unset): Keyset cursor: returns features with gid > after_gid. The
-            preferred pagination path; use the rel=next link for follow-up pages.
+            preferred pagination path; use the rel=next link for follow-up pages. Not accepted with
+            `sortby`, whose pages use `offset`.
+        sortby (None | str | Unset): Comma-separated properties to order the features by, each
+            ascending or prefixed with `-` for descending. A leading `+` or space reads as ascending,
+            so an unencoded `+` works. The sortable properties are `id`, the feature id, and the
+            collection's queryables other than geometry; a queryable named `id` takes its place, while
+            an `id` property that isn't queryable, such as a JSON column, leaves `id` sorting by the
+            feature id. Any other name is refused with 400. Features with equal keys are ordered by
+            id, NULLs sort last in both directions, and pages link by `offset`. A collection whose
+            source isn't a table with a unique feature id, such as a registered view or materialized
+            view, refuses `sortby` with 400. Deprecated: until 2027-03-05, on a collection whose table
+            has a column named `sortby` this parameter still filters that column for equality and
+            doesn't sort. Filter it with CQL2 instead: `filter=sortby = 'value'` for text,
+            `filter=sortby = 42` for a number.
         bbox (None | str | Unset): Bounding box: minx,miny,maxx,maxy
         datetime_ (None | str | Unset): OGC datetime interval: instant, start/end, ../end,
             start/..
@@ -443,7 +517,9 @@ async def asyncio_detailed(
         dataset_id=dataset_id,
         limit=limit,
         offset=offset,
+        startindex=startindex,
         after_gid=after_gid,
+        sortby=sortby,
         bbox=bbox,
         datetime_=datetime_,
         f=f,
@@ -466,7 +542,9 @@ async def asyncio(
     client: AuthenticatedClient | Client,
     limit: int | Unset = 10,
     offset: int | Unset = 0,
+    startindex: int | None | Unset = UNSET,
     after_gid: int | None | Unset = UNSET,
+    sortby: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     datetime_: None | str | Unset = UNSET,
     f: None | str | Unset = UNSET,
@@ -486,24 +564,40 @@ async def asyncio(
 
      OGC API Features items endpoint -- returns GeoJSON FeatureCollection for a dataset.
 
-    Note: ``datetime`` is accepted per OGC API Features Core but acts as a
-    no-op for per-dataset feature queries.  Per-dataset feature tables contain
-    user-uploaded data with no standard temporal column, so the spec provision
-    \"if the collection does not include temporal information, the datetime
-    parameter SHALL be ignored\" applies (OGC 17-069r4 §7.15.5).
+    Note: a well-formed ``datetime`` is accepted per OGC API Features Core but
+    acts as a no-op for per-dataset feature queries.  Per-dataset feature
+    tables contain user-uploaded data with no standard temporal column, so the
+    spec provision \"if the collection does not include temporal information,
+    the datetime parameter SHALL be ignored\" applies (OGC 17-069r4 §7.15.5).
+    A malformed ``datetime`` is refused with 400.
 
     Args:
         dataset_id (UUID):
         limit (int | Unset): Page size for bulk GeoJSON export. The maximum is an admin-
-            configurable ceiling (default 1000; Network settings tab, `ogc_items_max_page_size`)
+            configurable ceiling (default 5000; Network settings tab, `ogc_items_max_page_size`)
             rather than the 200 used by offset-paged list endpoints, because this route pages via the
             constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-
             response-1(C) a value above the ceiling is clamped to it, not rejected. Default: 10.
         offset (int | Unset): Legacy offset-based pagination. Prefer `after_gid` keyset cursor
             (via the `next` link) — offset is retained for backward compatibility but is O(N) at high
             values. Default: 0.
+        startindex (int | None | Unset): Alias of `offset`, the name ArcGIS clients send. When
+            both are given, a non-zero `offset` must equal it.
         after_gid (int | None | Unset): Keyset cursor: returns features with gid > after_gid. The
-            preferred pagination path; use the rel=next link for follow-up pages.
+            preferred pagination path; use the rel=next link for follow-up pages. Not accepted with
+            `sortby`, whose pages use `offset`.
+        sortby (None | str | Unset): Comma-separated properties to order the features by, each
+            ascending or prefixed with `-` for descending. A leading `+` or space reads as ascending,
+            so an unencoded `+` works. The sortable properties are `id`, the feature id, and the
+            collection's queryables other than geometry; a queryable named `id` takes its place, while
+            an `id` property that isn't queryable, such as a JSON column, leaves `id` sorting by the
+            feature id. Any other name is refused with 400. Features with equal keys are ordered by
+            id, NULLs sort last in both directions, and pages link by `offset`. A collection whose
+            source isn't a table with a unique feature id, such as a registered view or materialized
+            view, refuses `sortby` with 400. Deprecated: until 2027-03-05, on a collection whose table
+            has a column named `sortby` this parameter still filters that column for equality and
+            doesn't sort. Filter it with CQL2 instead: `filter=sortby = 'value'` for text,
+            `filter=sortby = 42` for a number.
         bbox (None | str | Unset): Bounding box: minx,miny,maxx,maxy
         datetime_ (None | str | Unset): OGC datetime interval: instant, start/end, ../end,
             start/..
@@ -536,7 +630,9 @@ async def asyncio(
             client=client,
             limit=limit,
             offset=offset,
+            startindex=startindex,
             after_gid=after_gid,
+            sortby=sortby,
             bbox=bbox,
             datetime_=datetime_,
             f=f,

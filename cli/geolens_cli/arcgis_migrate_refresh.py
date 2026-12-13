@@ -16,6 +16,8 @@ GeoLens stops the publication for review if the data changes after that.
 from __future__ import annotations
 
 import tempfile
+import unicodedata
+from contextlib import suppress
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
@@ -33,20 +35,42 @@ from .arcgis_migrate_files import (
     _layer_name,
     _limit,
     _megabytes,
+    _NoFile,
     _Skipped,
 )
 from .arcgis_migrate_layers import (
     JOB_POLL_INTERVAL,
     JOB_TIMEOUT,
     _layer_key,
+    layer_report,
     _layer_label,
+    _redacted,
     _send,
+    _shared_notes,
+    _title,
     attachment_flags,
+    forget_other_service,
     importable_layers,
+    backfill_named_beside,
+    recorded_titles,
     relationship_records,
 )
-from .arcgis_migrate_session import GeoLensError, ItemFailed, MigrationContext
-from .arcgis_migrate_state import ItemState, aware_time, whole_number
+from .arcgis_migrate_session import (
+    kept_visibility_note,
+    GeoLensError,
+    ItemFailed,
+    MigrationContext,
+    refuse_credentials,
+    write_refusal,
+)
+from .arcgis_migrate_state import (
+    MAX_ERROR_CHARS,
+    ItemState,
+    aware_time,
+    whole_number,
+)
+from .arcgis_plan import IMPORT_FILE
+from .arcgis_portal import redact_json
 from .refresh import (
     RefreshPollResult,
     _value,
@@ -56,6 +80,12 @@ from .refresh import (
 
 _ENDED = frozenset({"succeeded", "failed", "cancelled", "blocked"})
 RUN_PAGE = 50
+CHANGED = "changed in GeoLens since"
+# What an operator can do now about an item changed on both sides.
+KEEP_GEOLENS = (
+    "To keep the GeoLens version, set the item's action to skip in the plan, "
+    "or accept it at cutover with --accept-unfinished-items"
+)
 
 # Starts one dataset's refresh or replacement and records its marker: the
 # dataset id, its GeoLens record and the data revision to send. Returns why it
@@ -294,10 +324,23 @@ def changed_in_geolens(
             and dataset.updated_at <= finished
         ):
             return None
-        return "changed in GeoLens since it was migrated"
-    if snapshot(dataset) != seen:
-        return "changed in GeoLens since the last run"
+        return f"{CHANGED} it was migrated"
+    now = snapshot(dataset)
+    if now != seen:
+        return f"{CHANGED} the last run ({_what_changed(seen, now)})"
     return None
+
+
+def _what_changed(seen: Mapping[str, Any], now: Mapping[str, Any]) -> str:
+    """What moved between two snapshots, for an operator to look at."""
+    before, after = seen.get("feature_count"), now["feature_count"]
+    if before != after:
+        what = f"its data was edited, {before} features then, {after} now"
+    elif seen.get("data_revision") != now["data_revision"]:
+        what = "its data was edited"
+    else:
+        what = "its title, description, sharing or other details were edited"
+    return f"{what}; last changed at {now['updated_at']}"
 
 
 def _wait_for_run(
@@ -434,6 +477,7 @@ def refresh_layers(
     if row is None or not row.get("url"):
         return ["the inventory has no service URL for the item"]
     if entry.service_url not in (None, row["url"]):
+        forget_other_service(entry, row["url"])
         return [
             "its service URL changed in the portal since it was migrated, so its "
             "datasets were not refreshed from the old one"
@@ -465,16 +509,70 @@ def refresh_layers(
         key: related[key] for key in entry.layer_datasets if key in related
     }
     ctx.save()
-    wanted, _notes, entry.left_behind = importable_layers(probe)
+    wanted, _notes, left_behind = importable_layers(probe)
+    # A refused layer the portal no longer lists is no longer a loss.
+    listed = {_layer_key(layer) for layer in probe.layers}
+    backfill_named_beside(entry, row["url"])
+    recorded = entry.refusals(row["url"])
+    refused = {k: r for k, r in recorded.items() if k in listed}
+    entry.refused_layers = refused
+    _drop_refusal_notes(
+        ctx, entry, [r["reason"] for k, r in recorded.items() if k not in refused]
+    )
+    entry.left_behind = [
+        *_redacted(ctx, left_behind),
+        *(r["reason"] for r in refused.values()),
+    ]
+    # Added only: the optional metadata may be missing from this probe, and a
+    # loss already reported stays true.
+    known = [layer for layer in wanted if _layer_key(layer) in entry.layer_datasets]
+    found = []
+    for layer in known:
+        key = _layer_key(layer)
+        stale = list(entry.layers_unread.get(key, []))
+        held = layer_report(ctx, entry, layer)
+        # The stored text, not a regenerated one: the layer may have been renamed.
+        entry.notes[:] = [n for n in entry.notes if n not in stale or n in held]
+        if entry.import_pass is not None:
+            # A resumed pass hands its notes back to the item.
+            entry.import_pass["notes"] = [
+                n for n in entry.import_pass["notes"] if n not in stale or n in held
+            ]
+        found += held
+    entry.notes.extend(n for n in found if n not in entry.notes)
     added = [
         f"layer {_layer_label(layer)} was added to the service in the portal and "
         "isn't migrated"
         for layer in wanted
         if _layer_key(layer) not in entry.layer_datasets
+        and _layer_key(layer) not in entry.shared
+        and _layer_key(layer) not in refused
     ]
-    return added + _bring_each(
-        ctx, item, entry, partial(_start_refresh, ctx, row, entry)
+    _notes, gone = _shared_notes(ctx, item, entry)
+    return (
+        added
+        + gone
+        + _bring_each(ctx, item, entry, partial(_start_refresh, ctx, row, entry))
     )
+
+
+def _drop_refusal_notes(
+    ctx: MigrationContext, entry: ItemState, reasons: list[str]
+) -> None:
+    """Take *reasons*, refusals of layers the portal no longer lists, out of
+    the item's notes, stored cleaned, and its import pass's, stored as built;
+    a reason a kept refusal shares stays."""
+    kept = {r["reason"] for r in entry.refused_layers.values()}
+    gone = set(reasons) - kept
+    if not gone:
+        return
+    cleaned = {redact_json(r, ctx.redact)[:MAX_ERROR_CHARS] for r in gone}
+    cleaned -= {redact_json(r, ctx.redact)[:MAX_ERROR_CHARS] for r in kept}
+    entry.notes[:] = [n for n in entry.notes if n not in cleaned]
+    if entry.import_pass is not None:
+        entry.import_pass["notes"] = [
+            n for n in entry.import_pass["notes"] if n not in gone
+        ]
 
 
 def _start_replace(
@@ -574,12 +672,24 @@ def refresh_file(
             f"not replaced: the file is {_megabytes(size)}, over the instance's "
             f"upload limit of {_megabytes(limit)}"
         ]
+    try:
+        # The upload's file name is made from the portal's title.
+        refuse_credentials(ctx, {"title": [item["title"], _filename(item, extension)]})
+    except ItemFailed as exc:
+        return [str(exc)]
     with tempfile.TemporaryDirectory(prefix="geolens-arcgis-") as tmp:
         path = Path(tmp) / _filename(item, extension)
         try:
             _download(ctx, item["id"], path, limit)
         except _Skipped as skipped:
             return [f"not replaced: {skipped}"]
+        except _NoFile:
+            return [
+                "not replaced: the portal says the item has no file now, as for "
+                "an item added by URL; its dataset keeps the data it has. Upload "
+                "a file to the item, or set its action to skip to keep the "
+                "dataset as it is and stop checking it"
+            ]
         except ItemFailed as exc:
             return [str(exc)]
         layers_seen: set[str] = set()
@@ -627,11 +737,15 @@ def _bring_one(
             "up to date safely"
         )
     reason = changed_in_geolens(ctx, entry, dataset_id, dataset)
+    if reason and reason.startswith(CHANGED):
+        modified = (ctx.inventory.get(item["id"]) or {}).get("modified")
+        portal = (
+            f" Its portal item was last modified at {modified}." if modified else ""
+        )
+        return f"{reason}; it was left as it is.{portal} {KEEP_GEOLENS}"
     if reason:
         return f"{reason}; it was left as it is"
-    problem, dataset = _apply_visibility(ctx, item, entry, dataset_id, dataset)
-    if problem:
-        return problem
+    dataset = _apply_visibility(ctx, item, entry, dataset_id, dataset)
     problem = start(dataset_id, dataset, revision)
     if problem:
         return problem
@@ -652,14 +766,71 @@ def _bring_one(
             "changed in GeoLens while its refresh ran; it was left as it is",
         )
     record(entry, dataset_id, published)
+    base = entry.metadata_baseline.get(dataset_id)
+    given = entry.title_baseline.get(dataset_id)
+    if base is not None and not base.get("title") and isinstance(dataset.title, str):
+        # The title this command gave it; with no record (a reused dataset, an
+        # older CLI's state) the current one, unchanged since this command left
+        # it. An older CLI's metadata pass records "" while GeoLens keeps it.
+        if given is None:
+            base["title"] = unicodedata.normalize("NFC", dataset.title)
+        elif given.get("title"):
+            base["title"] = given["title"]
     ctx.save()
-    apply_item_metadata(ctx, item, entry, [dataset_id])
+    try:
+        apply_item_metadata(
+            ctx,
+            item,
+            entry,
+            [dataset_id],
+            _dataset_titles(
+                item, entry, (ctx.inventory.get(item["id"]) or {}).get("url")
+            ),
+        )
+    except ItemFailed:
+        # A metadata write can land before a later step fails; it is this
+        # command's own, so the next run mustn't take it for a GeoLens edit.
+        with suppress(GeoLensError):
+            _record_own_write(ctx, entry, dataset_id, marker)
+        raise
+    if not _record_own_write(ctx, entry, dataset_id, marker):
+        return "changed in GeoLens while its metadata was written; it was left as it is"
+    return None
+
+
+def _record_own_write(
+    ctx: MigrationContext, entry: ItemState, dataset_id: str, marker: Mapping[str, Any]
+) -> bool:
+    """Record the dataset as it is now when this command's run still accounts
+    for it; whether it did."""
     after = get_dataset(ctx, dataset_id)
     if not _published_unchanged(ctx, after, marker):
-        return "changed in GeoLens while its metadata was written; it was left as it is"
+        return False
     record(entry, dataset_id, after)
     ctx.save()
-    return None
+    return True
+
+
+def _dataset_titles(
+    item: Mapping[str, Any], entry: ItemState, url: str | None
+) -> dict[str, str]:
+    """Dataset -> the title an import of the item would give it now, for the
+    datasets the state records the layer of; *url* is the item's service."""
+    base = item["target"]["title"] or item["title"]
+    if item["action"] == IMPORT_FILE:
+        many = JOB_KEY not in entry.layer_datasets
+        return {
+            dataset: _title(base, _layer_name(key) if many else None)
+            for key, dataset in entry.layer_datasets.items()
+        }
+    recorded = (entry.import_pass or {}).get("layers") or {}
+    if not recorded or set(recorded) != {*entry.layer_datasets, *entry.shared}:
+        return {}
+    return {
+        entry.layer_datasets[key]: title
+        for key, title in recorded_titles(base, entry, url).items()
+        if key in entry.layer_datasets
+    }
 
 
 def _apply_visibility(
@@ -668,14 +839,14 @@ def _apply_visibility(
     entry: ItemState,
     dataset_id: str,
     dataset: Any,
-) -> tuple[str | None, Any]:
+) -> Any:
     """Give the dataset the plan's visibility when the portal's sharing moved
-    it since the import; why it can't, or None, and the dataset as this left
-    it.
+    it since this command last wrote it; the dataset as this left it.
 
-    A visibility changed in GeoLens since this command set it is kept and
-    reported, and so is a difference a state file without the record can't
-    tell the origin of.
+    A visibility that isn't the one this command last wrote was set in
+    GeoLens: it is kept, even when the plan has come to match it, and noted
+    on the item when it differs, and so is a difference a state file without
+    the record can't tell the origin of.
     """
     from geolens.api.datasets import (
         update_dataset_metadata_datasets_dataset_id_patch as patch,
@@ -683,21 +854,14 @@ def _apply_visibility(
     from geolens.models.dataset_meta import DatasetMeta
 
     wanted = item["target"]["visibility"]
-    applied = entry.visibility.get(dataset_id)
     current = _value(dataset.visibility)
     if current == wanted:
-        entry.visibility[dataset_id] = wanted
-        return None, dataset
-    if applied is None:
-        return (
-            f"its visibility is {current} in GeoLens and {wanted} in the plan, and "
-            "the state doesn't say which changed; set it by hand"
-        ), dataset
-    if current != applied:
-        return (
-            f"its visibility was changed to {current} in GeoLens, and the plan now "
-            f"says {wanted}; it was left as it is"
-        ), dataset
+        return dataset
+    if current != entry.visibility.get(dataset_id):
+        note = kept_visibility_note(dataset_id)
+        if note not in entry.notes:
+            entry.notes.append(note)
+        return dataset
     written = ctx.geolens.write(
         patch.sync_detailed,
         during="its visibility was written",
@@ -707,7 +871,7 @@ def _apply_visibility(
     record(entry, dataset_id, written)
     entry.visibility[dataset_id] = wanted
     ctx.save()
-    return None, written
+    return written
 
 
 def _settle_unrecorded(
@@ -725,6 +889,9 @@ def _bring_each(
 ) -> list[str]:
     problems = []
     for dataset_id in dict.fromkeys(entry.layer_datasets.values()):
+        if refused := write_refusal(ctx, entry, dataset_id):
+            problems.append(refused)
+            continue
         try:
             problem = _bring_one(ctx, item, entry, dataset_id, start)
         except (ItemFailed, GeoLensError) as exc:

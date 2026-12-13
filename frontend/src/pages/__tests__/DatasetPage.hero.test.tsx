@@ -50,6 +50,21 @@ vi.mock('@/components/dataset/hooks/use-dataset', () => ({
   useDatasetRefreshWatch: () => ({ latestRun: undefined, isBusy: false, trackDispatchedRun: vi.fn() }),
 }));
 
+const mockTileToken = vi.hoisted(() => ({
+  value: { data: undefined, isPending: false } as {
+    data: unknown;
+    isPending: boolean;
+    isError?: boolean;
+    isFetching?: boolean;
+    refetch?: () => void;
+  },
+}));
+
+vi.mock('@/hooks/use-tile-token', () => ({
+  useTileToken: (id: string | undefined) =>
+    id ? { isError: false, isFetching: false, refetch: vi.fn(), ...mockTileToken.value } : { data: undefined, isPending: false },
+}));
+
 vi.mock('@/hooks/use-settings', () => ({
   useAllSettings: () => ({ data: { tabs: { general: [] } } }),
   useFeatureFlags: () => ({ data: { enable_dataset_editing: false, require_metadata_for_publish: false } }),
@@ -70,7 +85,7 @@ vi.mock('@/stores/drawing-store', () => ({
 }));
 
 vi.mock('@/components/dataset/DatasetMap', () => ({
-  DatasetMap: (props: { onMapReady?: () => void; onTileError?: () => void }) => {
+  DatasetMap: (props: { onMapReady?: () => void; onTileError?: () => void; bbox?: number[] | null }) => {
     const { onMapReady, onTileError } = props;
     React.useEffect(() => {
       if (mockMapConfig.autoFireMapReady && onMapReady) {
@@ -80,6 +95,7 @@ vi.mock('@/components/dataset/DatasetMap', () => ({
     return (
       <div
         data-testid="dataset-map"
+        data-bbox={props.bbox ? props.bbox.join(',') : ''}
         data-has-on-map-ready={String(!!onMapReady)}
         data-has-on-tile-error={String(!!onTileError)}
       />
@@ -198,6 +214,7 @@ const EDITOR_USER: UserResponse = {
   status: 'active',
   last_login_at: null,
   can_reset_password: true,
+  must_change_password: false,
   created_at: '2026-03-01T00:00:00Z',
   roles: ['editor'],
 };
@@ -341,6 +358,133 @@ describe('DatasetPage hero state machine', () => {
     expect(screen.getByTestId('dataset-map')).toHaveAttribute('data-has-on-map-ready', 'true');
     expect(screen.queryByTestId('hero-skeleton')).not.toBeInTheDocument();
     expect(screen.queryByText('Preview unavailable')).not.toBeInTheDocument();
+  });
+
+  const demRaster = { tile_url: '/raster-tiles/test/{z}/{x}/{y}.png', is_dem: true } as DatasetResponse['raster'];
+
+  it('frames a DEM with no extent to the tile token bounds', async () => {
+    mockTileToken.value = { data: { kind: 'raster', bounds: [7.6, 45.9, 7.7, 46.0] }, isPending: false };
+    setup({ record_type: 'raster_dataset', extent_bbox: null, raster: demRaster });
+    render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    expect(screen.getByTestId('dataset-map')).toHaveAttribute('data-bbox', '7.6,45.9,7.7,46');
+    expect(screen.queryByTestId('dem-no-preview')).not.toBeInTheDocument();
+  });
+
+  it('shows no preview at once for a DEM with neither extent nor token bounds', async () => {
+    mockTileToken.value = { data: { kind: 'raster', bounds: null }, isPending: false };
+    setup({ record_type: 'raster_dataset', extent_bbox: null, raster: demRaster });
+    render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    expect(screen.getByTestId('dem-no-preview')).toHaveTextContent('Preview unavailable');
+    expect(screen.queryByTestId('dataset-map')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  });
+
+  it('offers a retry that refetches the token when the token request fails', async () => {
+    const refetch = vi.fn();
+    mockTileToken.value = { data: undefined, isPending: false, isError: true, isFetching: false, refetch };
+    setup({ record_type: 'raster_dataset', extent_bbox: null, raster: demRaster });
+    render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    expect(screen.getByText('Preview unavailable')).toBeInTheDocument();
+    expect(screen.queryByTestId('dem-no-preview')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('dataset-map')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(refetch).toHaveBeenCalled();
+  });
+
+  it('starts a fresh load when bounds arrive after the hero timed out', async () => {
+    mockTileToken.value = { data: undefined, isPending: true };
+    setup({ record_type: 'raster_dataset', extent_bbox: null, raster: demRaster });
+    const { rerender } = render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(screen.getByText('Preview unavailable')).toBeInTheDocument();
+
+    mockTileToken.value = { data: { kind: 'raster', bounds: [7.6, 45.9, 7.7, 46.0] }, isPending: false };
+    rerender(<DatasetPage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    expect(screen.getByTestId('dataset-map')).toBeInTheDocument();
+    expect(screen.queryByText('Preview unavailable')).not.toBeInTheDocument();
+  });
+
+  it('keeps the error overlay when the map errors after mounting with token bounds', async () => {
+    mockTileToken.value = { data: { kind: 'raster', bounds: [7.6, 45.9, 7.7, 46.0] }, isPending: false };
+    setup({ record_type: 'raster_dataset', extent_bbox: null, raster: demRaster });
+    render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const map = screen.getByTestId('dataset-map');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    expect(screen.getByText('Preview unavailable')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(screen.getByTestId('dataset-map')).toBe(map);
+  });
+
+  it('keeps the error overlay on a later error after Retry was clicked before bounds arrived', async () => {
+    mockTileToken.value = { data: undefined, isPending: true };
+    setup({ record_type: 'raster_dataset', extent_bbox: null, raster: demRaster });
+    const { rerender } = render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    mockTileToken.value = { data: { kind: 'raster', bounds: [7.6, 45.9, 7.7, 46.0] }, isPending: false };
+    rerender(<DatasetPage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const map = screen.getByTestId('dataset-map');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    expect(screen.getByText('Preview unavailable')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(screen.getByTestId('dataset-map')).toBe(map);
+  });
+
+  it('keeps the map mounted when a token refetch fails but the cached bounds remain', async () => {
+    mockTileToken.value = {
+      data: { kind: 'raster', bounds: [7.6, 45.9, 7.7, 46.0] },
+      isPending: false,
+      isError: true,
+      isFetching: false,
+    };
+    setup({ record_type: 'raster_dataset', extent_bbox: null, raster: demRaster });
+    render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    expect(screen.getByTestId('dataset-map')).toBeInTheDocument();
+    expect(screen.queryByText('Preview unavailable')).not.toBeInTheDocument();
+  });
+
+  it('restarts the hero timeout when bounds arrive after a Retry', async () => {
+    mockTileToken.value = { data: undefined, isPending: true };
+    setup({ record_type: 'raster_dataset', extent_bbox: null, raster: demRaster });
+    const { rerender } = render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+
+    mockTileToken.value = { data: { kind: 'raster', bounds: [7.6, 45.9, 7.7, 46.0] }, isPending: false };
+    rerender(<DatasetPage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+
+    expect(screen.queryByText('Preview unavailable')).not.toBeInTheDocument();
+    expect(screen.getByTestId('dataset-map')).toBeInTheDocument();
+  });
+
+  it('keeps the dataset extent for a DEM that has one', async () => {
+    mockTileToken.value = { data: { kind: 'raster', bounds: [1, 2, 3, 4] }, isPending: false };
+    setup({ record_type: 'raster_dataset', extent_bbox: [5, 45, 10, 48], raster: demRaster });
+    render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    expect(screen.getByTestId('dataset-map')).toHaveAttribute('data-bbox', '5,45,10,48');
   });
 
   it('shows error overlay with retry button when heroState is error (via timeout)', () => {
@@ -613,5 +757,36 @@ describe('DatasetPage task-tab map preview', () => {
 
     expect(screen.queryByRole('button', { name: /map preview/i })).not.toBeInTheDocument();
     expect(screen.queryByTestId('dataset-map')).not.toBeInTheDocument();
+  });
+});
+
+describe('DatasetPage feature id warning', () => {
+  afterEach(() => {
+    setUser(null);
+  });
+
+  it.each([
+    ['feature_ids_repeat', 'Feature ids repeat or are missing', /share a gid or have none/],
+    ['feature_ids_unverified', 'Feature ids not verified', /could not finish checking/],
+  ])('warns on a dataset flagged %s', async (issue, title, description) => {
+    setup({ feature_id_issue: issue });
+
+    await act(async () => {
+      render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    });
+
+    expect(screen.getByText(title)).toBeInTheDocument();
+    expect(screen.getByText(description)).toBeInTheDocument();
+  });
+
+  it('shows no feature id warning on an unflagged dataset', async () => {
+    setup({ feature_id_issue: null });
+
+    await act(async () => {
+      render(<DatasetPage />, { route: '/datasets/dataset-1' });
+    });
+
+    expect(screen.queryByText('Feature ids repeat or are missing')).not.toBeInTheDocument();
+    expect(screen.queryByText('Feature ids not verified')).not.toBeInTheDocument();
   });
 });

@@ -13,6 +13,13 @@ This module is the one place that knows about refuse-to-coerce downgrades:
   any user's ``key_epoch`` has been bumped. Also normalized
   automatically — see ``_API_KEY_STATE_NORMALIZATION`` for why this one is
   auto-cleaned while the two below are not.
+- ``0084``, ``0086``, ``0087`` and ``0104`` (the scoped API keys): each
+  refuses while an active ``dataset_write``, ``dataset_append``, ``publish``
+  or ``map_author`` key exists, and relabels an inactive one as an expired
+  ``read_only`` key, which 0029 then refuses further down the same chain.
+  Normalized automatically by deleting those keys, since ordinary tests
+  commit them through ``tests.factories.stored_api_key`` and the expiry
+  appears mid-chain, after any normalization could clear it.
 - ``0010_oauth_github_provider_type``: refuses while GitHub OAuth providers
   exist. Not auto-cleaned — deleting provider rows is semantic test state,
   and the only test that creates them (test_oauth_github_migration) manages
@@ -40,6 +47,10 @@ This module is the one place that knows about refuse-to-coerce downgrades:
 - ``0088_dataset_kept_versions``: refuses while any dataset keeps more than
   one previous version. Normalized automatically by forgetting all but each
   dataset's newest, since ordinary replacement tests keep several.
+- ``0103_database_origin``: refuses while any dataset uses the ``database``
+  source format or any refresh run the ``database`` origin kind. Normalized
+  automatically by deleting those runs and rebinding those datasets as
+  uploads, since ordinary database import tests leave both behind.
 
 If a future migration gains a refuse-to-coerce downgrade, teach this module
 about it rather than adding cleanup to individual test files.
@@ -160,6 +171,25 @@ $$;
 """
 
 
+# Scoped keys are fixture noise in a test database. Their downgrades refuse
+# an active one and turn an inactive one into an expiring read_only key, so
+# they must be gone before the chain starts rather than cleared at 0029.
+_SCOPED_API_KEY_SCOPES = "('dataset_write', 'dataset_append', 'publish', 'map_author')"
+_SCOPED_API_KEY_NORMALIZATION = f"""
+DO $$
+BEGIN
+    IF to_regclass('catalog.api_keys') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'catalog' AND table_name = 'api_keys'
+          AND column_name = 'scope'
+    ) THEN
+        DELETE FROM catalog.api_keys WHERE scope IN {_SCOPED_API_KEY_SCOPES};
+    END IF;
+END
+$$;
+"""
+
+
 # Restore runs are fixture noise in a test database; 0077's downgrade refuses
 # them because the earlier CHECK has no 'restore'.
 _RESTORE_RUN_NORMALIZATION = """
@@ -197,6 +227,29 @@ $$;
 """
 
 
+# Database-origin rows are fixture noise in a test database; 0103's downgrade
+# refuses them because the earlier checks have no 'database'.
+_DATABASE_ORIGIN_NORMALIZATION = """
+DO $$
+BEGIN
+    IF to_regclass('catalog.dataset_refresh_runs') IS NOT NULL THEN
+        DELETE FROM catalog.dataset_refresh_runs WHERE origin_kind = 'database';
+    END IF;
+    -- Below 0036 there is no origin column and below 0103 no database row.
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'catalog' AND table_name = 'datasets'
+          AND column_name = 'origin_ref'
+    ) THEN
+        UPDATE catalog.datasets SET source_format = 'geojson', origin_uri = NULL,
+            origin_ref = '{"kind": "upload"}'::jsonb
+        WHERE source_format = 'database';
+    END IF;
+END
+$$;
+"""
+
+
 def _execute_normalization(sql: str) -> None:
     from app.core.config import settings
 
@@ -220,6 +273,25 @@ def normalize_api_key_state() -> None:
     _execute_normalization(_API_KEY_STATE_NORMALIZATION)
 
 
+def normalize_scoped_api_keys() -> None:
+    """Delete scoped API keys so downgrades can cross 0104, 0087, 0086 and 0084."""
+    _execute_normalization(_SCOPED_API_KEY_NORMALIZATION)
+
+
+def clear_scoped_api_keys(conn: sqlalchemy.Connection) -> None:
+    """Delete scoped API keys inside ``conn``'s open transaction.
+
+    For tests that run one scoped-key migration in a transaction they roll
+    back: keys other tests committed would otherwise trip its guard or
+    constraint, and the rollback brings them back.
+    """
+    conn.execute(
+        sqlalchemy.text(
+            f"DELETE FROM catalog.api_keys WHERE scope IN {_SCOPED_API_KEY_SCOPES}"
+        )
+    )
+
+
 def normalize_restore_runs() -> None:
     """Delete restore refresh runs so downgrades can cross 0077."""
     _execute_normalization(_RESTORE_RUN_NORMALIZATION)
@@ -230,8 +302,25 @@ def normalize_kept_versions() -> None:
     _execute_normalization(_KEPT_VERSION_NORMALIZATION)
 
 
+def normalize_database_origins() -> None:
+    """Remove database-origin rows so downgrades can cross 0103."""
+    _execute_normalization(_DATABASE_ORIGIN_NORMALIZATION)
+
+
+# Each refuse-to-coerce guard a downgrade can meet, by the revision that adds
+# it, and the normalization that clears its state.
+_NORMALIZATIONS = {
+    "0029": normalize_api_key_state,
+    "0030": normalize_seam_extents,
+    "0077": normalize_restore_runs,
+    "0084": normalize_scoped_api_keys,
+    "0088": normalize_kept_versions,
+    "0103": normalize_database_origins,
+}
+
+
 def run_alembic(
-    *args: str, extra_env: dict | None = None, normalize: bool = True
+    *args: str, extra_env: dict | None = None, keep_guard: str | None = None
 ) -> subprocess.CompletedProcess:
     """Run an alembic command via subprocess against the per-worker TEST DB.
 
@@ -242,27 +331,37 @@ def run_alembic(
     SHARED main DB (``postgres`` on CI), which would corrupt sibling workers
     and the drift check.
 
-    Every ``downgrade`` is preceded by ``normalize_seam_extents()`` and
-    ``normalize_api_key_state()`` — with the current head at/above 0030, even a
-    plain ``downgrade -1`` crosses a refuse-to-coerce guard on its first step,
-    so the normalizations run unconditionally rather than parsing the revision
-    graph (both are idempotent and free when the state they clear is absent).
+    Every ``downgrade`` is preceded by every normalization in
+    ``_NORMALIZATIONS``: with the current head above the guards, even a plain
+    ``downgrade -1`` can cross one, so they run unconditionally rather than
+    parsing the revision graph (each is idempotent and free when the state it
+    clears is absent).
 
-    ``normalize=False`` skips them. It exists for the tests that assert a guard
-    actually FIRES; nothing else should pass it, because skipping the
-    normalization is how the cross-file failures in #933 happened.
+    ``keep_guard`` names the one guard whose state stays, for a test that
+    asserts that guard fires or that it passes on clean state. Every other guard
+    is still cleared, so state a sibling test left on this worker never fires
+    the wrong one.
     """
     from app.core.config import settings
 
-    if normalize and args and args[0] == "downgrade":
-        normalize_seam_extents()
-        normalize_api_key_state()
-        normalize_restore_runs()
-        normalize_kept_versions()
+    if keep_guard is not None and keep_guard not in _NORMALIZATIONS:
+        raise ValueError(f"no normalization for guard {keep_guard!r}")
+    if args and args[0] == "downgrade":
+        for guard, normalize in _NORMALIZATIONS.items():
+            if guard != keep_guard:
+                normalize()
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_BACKEND_DIR)
     env["POSTGRES_DB"] = settings.postgres_db_test
+    # An override in the parent environment or the root .env would beat
+    # POSTGRES_DB, and a database role set there must match the connection
+    # user that override supplies, so Settings could refuse to start; it
+    # reads an empty string as unset.
+    env["DATABASE_URL_OVERRIDE"] = ""
+    env["TILE_DATABASE_URL_OVERRIDE"] = ""
+    env["GEOLENS_RUNTIME_DB_ROLE"] = ""
+    env["GEOLENS_MIGRATION_DB_ROLE"] = ""
     # Stripped for determinism — migration 0012's dims fallback
     # reads these from the subprocess env, and every caller should see exactly
     # what its test injects via extra_env, never ambient shell state.

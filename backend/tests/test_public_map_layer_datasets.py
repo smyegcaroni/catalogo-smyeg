@@ -156,6 +156,10 @@ async def test_stored_images_go_only_to_callers_who_can_read_every_dataset(
         MapLayer(map_id=uuid.UUID(map_id), dataset_id=private_ds.id, sort_order=1)
     )
     await test_db_session.commit()
+    # The stored images predate that layer, so even the owner waits for new ones.
+    owner = await client.get(f"/maps/{map_id}/thumbnail/", headers=admin_auth_header)
+    assert owner.status_code == 404
+    await _store_images(client, admin_auth_header, map_id)
 
     for path in ("thumbnail", "og-image"):
         assert (await client.get(f"/maps/{map_id}/{path}/")).status_code == 404
@@ -311,9 +315,12 @@ async def test_map_list_checks_thumbnails_for_the_page_at_once(
     async def list_statements() -> int:
         count = 0
 
-        def tick(*_args) -> None:
+        def tick(_conn, _cursor, statement, *_args) -> None:
             nonlocal count
-            count += 1
+            # The test session factory probes each connection with SELECT 1 and
+            # repeats the probe when the server is out of connections.
+            if statement != "SELECT 1":
+                count += 1
 
         event.listen(Engine, "before_cursor_execute", tick)
         try:
@@ -326,10 +333,14 @@ async def test_map_list_checks_thumbnails_for_the_page_at_once(
         assert all(m["thumbnail_url"] for m in resp.json()["maps"])
         return count
 
+    async def settled_statements() -> int:
+        # A per-process cache can lapse between two requests and cost one more
+        # statement, so a figure is the lower of two runs. A query per map
+        # raises both.
+        return min(await list_statements(), await list_statements())
+
     await _map_with_images(client, owner_header, f"{tag} 1", [dataset.id])
-    # The first request also fills per-process caches.
-    await list_statements()
-    one_map = await list_statements()
+    one_map = await settled_statements()
     for n in (2, 3, 4):
         await _map_with_images(client, owner_header, f"{tag} {n}", [dataset.id])
-    assert await list_statements() == one_map
+    assert await settled_statements() == one_map

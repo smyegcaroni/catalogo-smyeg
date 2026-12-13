@@ -489,6 +489,29 @@ async def test_stale_revision_is_refused(client: AsyncClient, people):
     assert _detail(stale)["code"] == "stale_revision"
 
 
+async def test_a_draft_save_answers_the_revision_it_wrote(
+    client: AsyncClient, people, test_db_session, monkeypatch
+):
+    from app.modules.catalog.stories import router as stories_router
+
+    story = await _story(client, people["owner"])
+    commit_pruning = stories_router.commit_pruning
+
+    async def commit_then_other_editor_saves(db, story_row, **kwargs):
+        await commit_pruning(db, story_row, **kwargs)
+        await _store(
+            test_db_session, story["id"], draft_revision=Story.draft_revision + 1
+        )
+
+    monkeypatch.setattr(
+        stories_router, "commit_pruning", commit_then_other_editor_saves
+    )
+
+    saved = await _saved(client, people["owner"], story, [_chapter()])
+
+    assert saved["revision"] == story["revision"] + 1
+
+
 async def test_discard_reverts_to_the_published_document(client: AsyncClient, people):
     owner = people["owner"]
     story = await _story(client, owner)
@@ -644,6 +667,8 @@ def _restrict_public_visibility(monkeypatch):
         async def get(self, _db):
             return True
 
+        get_uncached = get
+
     monkeypatch.setattr(pc, "RESTRICT_PUBLIC_VISIBILITY", _AlwaysOn())
 
 
@@ -661,6 +686,72 @@ async def test_restrict_public_visibility_stops_a_non_admin_making_a_story_publi
         url, json={"visibility": "public"}, headers=people["admin"]
     )
     assert allowed.status_code == 200, allowed.text
+
+
+async def test_patch_judges_public_visibility_by_the_policy_read_under_the_lock(
+    client: AsyncClient, people, monkeypatch
+):
+    """A restriction turned on while the PATCH waits for the story lock refuses it."""
+    import app.core.persistent_config as pc
+    import app.modules.catalog.stories.router as story_router
+
+    class _Policy:
+        on = False
+
+        async def get(self, _db):
+            return self.on
+
+        get_uncached = get
+
+    policy = _Policy()
+    monkeypatch.setattr(pc, "RESTRICT_PUBLIC_VISIBILITY", policy)
+    real_lock_story = story_router.lock_story
+
+    async def lock_after_policy_change(*args, **kwargs):
+        policy.on = True
+        return await real_lock_story(*args, **kwargs)
+
+    monkeypatch.setattr(story_router, "lock_story", lock_after_policy_change)
+
+    story = await _story(client, people["owner"])
+    url = f"/stories/{story['id']}"
+    refused = await client.patch(
+        url, json={"visibility": "public"}, headers=people["owner"]
+    )
+    assert refused.status_code == 403, refused.text
+    after = await client.get(url, headers=people["owner"])
+    assert after.json()["visibility"] == "private"
+
+
+async def test_patch_reads_the_committed_restriction_not_a_stale_cached_one(
+    client: AsyncClient, people, monkeypatch, test_db_session
+):
+    """A cached "off" does not let a non-admin make a story public once "on" is committed."""
+    from app.core.db.models import AppSetting
+    import app.core.persistent_config as pc
+
+    async def stale_off(_db):
+        return False
+
+    monkeypatch.setattr(pc.RESTRICT_PUBLIC_VISIBILITY, "get", stale_off)
+    await test_db_session.merge(
+        AppSetting(key="restrict_public_visibility", value={"v": True})
+    )
+    await test_db_session.commit()
+    try:
+        story = await _story(client, people["owner"])
+        url = f"/stories/{story['id']}"
+        refused = await client.patch(
+            url, json={"visibility": "public"}, headers=people["owner"]
+        )
+        assert refused.status_code == 403, refused.text
+        after = await client.get(url, headers=people["owner"])
+        assert after.json()["visibility"] == "private"
+    finally:
+        await test_db_session.execute(
+            sa_delete(AppSetting).where(AppSetting.key == "restrict_public_visibility")
+        )
+        await test_db_session.commit()
 
 
 async def test_publish_needs_the_current_revision(client: AsyncClient, people):

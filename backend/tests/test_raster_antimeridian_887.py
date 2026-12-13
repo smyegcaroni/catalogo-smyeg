@@ -108,7 +108,9 @@ def _write_tif(
         profile["nodata"] = nodata
 
     buf = io.BytesIO()
-    with MemoryFile() as mem:
+    # Only the main file is copied out of the MemoryFile, so the mask has to
+    # be inside it, whatever GDAL_TIFF_INTERNAL_MASK the process inherited.
+    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), MemoryFile() as mem:
         with mem.open(**profile) as ds:
             ds.write(np.full((height, width), fill, dtype="uint8"), 1)
             if mask:
@@ -558,13 +560,20 @@ class TestSeamDecisionOpensNothing:
     _STALL_SECONDS = 6.0
     _ELAPSED_BUDGET = 2.0
 
+    @pytest.fixture(autouse=True)
+    def _canned_xml_names_no_member(self, monkeypatch):
+        """The stand-in gdalbuildvrt writes fixed XML that names none of the
+        requested sources, which the build would refuse as members left out."""
+        monkeypatch.setattr(vrt_module, "_absent_members", lambda *_args: [])
+
     def _stalling_server(self, requested: list[str]):
         stall = self._STALL_SECONDS
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802 (BaseHTTPRequestHandler API)
                 requested.append(self.path)
-                time.sleep(stall)  # the stalled /vsi read this test is about
+                # test-wait: the stalled /vsi read this test is about
+                time.sleep(stall)
                 self.send_response(200)
                 self.send_header("Content-Type", "image/tiff")
                 self.end_headers()
@@ -729,6 +738,12 @@ class TestSeamFrameRewrite:
     Rebuilding the seam case by hand instead would lose what GDAL writes into
     each source: nodata, colour interpretation and masks.
     """
+
+    @pytest.fixture(autouse=True)
+    def _canned_xml_names_no_member(self, monkeypatch):
+        """The stand-in gdalbuildvrt writes fixed XML that names none of the
+        requested sources, which the build would refuse as members left out."""
+        monkeypatch.setattr(vrt_module, "_absent_members", lambda *_args: [])
 
     def _tiles(self, tmp_path, lon_pairs, *, epsg=4326):
         return [

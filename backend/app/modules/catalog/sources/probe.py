@@ -23,7 +23,7 @@ from app.platform.service_auth import (
     service_carries_method,
     url_query_token,
 )
-from app.core.url_redaction import redact_url_credentials
+from app.core.url_redaction import credential_free_url
 from app.modules.catalog.sources.adapters.arcgis import (
     ARCGIS_SERVICE_FORMAT,
     ArcGISTokenError,
@@ -141,6 +141,12 @@ def _build_arcgis_response(
             importable=layer.get("importable", True),
             has_attachments=layer.get("has_attachments"),
             relationships=layer.get("relationships") or [],
+            time_fields=layer.get("time_fields"),
+            subtype_field=layer.get("subtype_field"),
+            has_m=layer.get("has_m"),
+            time_only_fields=layer.get("time_only_fields") or [],
+            timestamp_offset_fields=layer.get("timestamp_offset_fields") or [],
+            properties_read=layer.get("properties_read", False),
             kind=classify_layer_kind(layer, adapter_type="arcgis"),
         )
         for layer in enriched_layers
@@ -240,7 +246,7 @@ async def detect_service_type(
             raise
 
     if looks_arcgis:
-        logger.info("URL pattern matches ArcGIS", url=redact_url_credentials(url))
+        logger.info("URL pattern matches ArcGIS", url=credential_free_url(url))
         base_url, layer_id = normalize_arcgis_url(url)
         result = await _arcgis_probe(base_url)
         if result is not None:
@@ -254,12 +260,12 @@ async def detect_service_type(
             )
 
     if not looks_arcgis and looks_wfs:
-        logger.info("URL pattern matches WFS", url=redact_url_credentials(url))
+        logger.info("URL pattern matches WFS", url=credential_free_url(url))
         result = await _header_auth_probe(probe_wfs)
         if result is not None:
             return _build_probe_response(result, result["layers"], url)
 
-    logger.info("Trying all probes", url=redact_url_credentials(url))
+    logger.info("Trying all probes", url=credential_free_url(url))
 
     ogcapi_result = await _header_auth_probe(probe_ogcapi)
     if ogcapi_result is not None:

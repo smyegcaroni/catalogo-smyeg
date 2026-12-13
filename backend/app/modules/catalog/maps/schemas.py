@@ -21,8 +21,9 @@ from pydantic import (
 from app.core.edition import is_enterprise
 from app.core.text import normalize_nfc as _nfc
 from app.modules.auth.schemas import GroupRef
+from app.platform.map_bookmarks import MAX_MAP_BOOKMARKS, MapBookmark
 from app.modules.catalog.maps.dashboard import DashboardConfig, DashboardConfigInput
-from app.modules.catalog.maps.filter_grammar import validate_filter
+from app.modules.catalog.maps.filter_grammar import bounded_filter
 from app.modules.catalog.maps.publish_vocabulary import (
     LABEL_CONFIG_DESCRIPTION,
     STYLE_CONFIG_DESCRIPTION,
@@ -149,6 +150,18 @@ _MAX_STYLE_DICT_BYTES = (
 )  # 64 KB serialized — generous for any real style override
 # MapUpdate.layers caps the per-map layer count. Real maps rarely exceed 50 layers.
 _MAX_LAYERS_PER_MAP = 200
+# Highest draw order a layer may hold; the input schemas and the server-side
+# append both enforce it.
+_MAX_SORT_ORDER = 32767
+
+
+def check_sort_order(order: int) -> int:
+    """Return a server-allocated draw order, refusing one past the maximum."""
+    if order > _MAX_SORT_ORDER:
+        raise ValueError(f"Layer order exceeds maximum {_MAX_SORT_ORDER}")
+    return order
+
+
 # How many style-import warnings the summary reports individually before it
 # starts counting instead.
 _MAX_IMPORT_WARNINGS = 100
@@ -173,22 +186,6 @@ def _validate_style_dict(v: dict | None) -> dict | None:
     """Reject style-override dicts whose JSON serialization exceeds the cap."""
     _reject_oversize_json(v, "Style configuration")
     return v
-
-
-def _validate_filter_field(v: list | None) -> list | None:
-    """Bound a layer filter's nesting and size, then normalize its grammar.
-
-    `filter` needs its own size cap (the cap above only covers dicts); an
-    unbounded filter would store megabytes of JSONB, re-serialized on every
-    export and builder load.
-
-    `validate_filter` runs first since it carries the nesting bound;
-    size-checking an unbounded filter first would RecursionError instead
-    of a Pydantic-catchable ValueError.
-    """
-    normalized = validate_filter(v)
-    _reject_oversize_json(normalized, "Filter expression")
-    return normalized
 
 
 def _validate_maplibre_style_dict(v: dict | None) -> dict | None:
@@ -664,11 +661,15 @@ class MapLayerInput(BaseModel):
         description="Existing layer id to update in place (full-save reconcile)",
     )
     dataset_id: uuid.UUID
-    sort_order: int = Field(
-        default=0,
+    sort_order: int | None = Field(
+        default=None,
         ge=0,
-        le=32767,
-        description="Draw order (lower draws first)",
+        le=_MAX_SORT_ORDER,
+        description=(
+            "Draw order; 0 draws on top. When omitted, a new layer is added "
+            "after the map's other layers and a full save uses the layer's "
+            "position in the submitted list."
+        ),
     )
     visible: bool = True
     opacity: float = Field(
@@ -710,8 +711,8 @@ class MapLayerInput(BaseModel):
     _validate_style_config = field_validator("style_config")(_validate_style_dict)
     # The editable MapLibre filter subset (filter_grammar, shared with style
     # import/export and AI set_filter), plus the size cap the other open
-    # columns carry, via _validate_filter_field.
-    _validate_filter = field_validator("filter")(_validate_filter_field)
+    # columns carry, via bounded_filter.
+    _validate_filter = field_validator("filter")(bounded_filter)
     layer_type: str | None = Field(
         default=None,
         pattern=r"^(vector_geolens|raster_geolens|geojson)$",
@@ -738,7 +739,7 @@ class MapLayerInput(BaseModel):
 
 class MapLayerPatch(BaseModel):
     id: uuid.UUID
-    sort_order: int | None = Field(default=None, ge=0, le=32767)
+    sort_order: int | None = Field(default=None, ge=0, le=_MAX_SORT_ORDER)
     visible: bool | None = None
     opacity: float | None = Field(default=None, ge=0.0, le=1.0)
     paint: dict | None = Field(
@@ -774,8 +775,8 @@ class MapLayerPatch(BaseModel):
     _validate_style_config = field_validator("style_config")(_validate_style_dict)
     # The editable MapLibre filter subset (filter_grammar, shared with style
     # import/export and AI set_filter), plus the size cap the other open
-    # columns carry, via _validate_filter_field.
-    _validate_filter = field_validator("filter")(_validate_filter_field)
+    # columns carry, via bounded_filter.
+    _validate_filter = field_validator("filter")(bounded_filter)
 
     @model_validator(mode="before")
     @classmethod
@@ -827,6 +828,14 @@ class MapLayerDiffRequest(BaseModel):
         default=False,
         description="Client hint only; PATCH never performs full replacement",
     )
+    expected_updated_at: datetime | None = Field(
+        default=None,
+        description=(
+            "The map's `updated_at` the caller read. When set and the map has "
+            "changed since, nothing is written and the answer is 409 with "
+            "`detail.code` `stale_write`. Omit it to write unconditionally."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_unique_ids(self) -> "MapLayerDiffRequest":
@@ -867,6 +876,11 @@ class MapCreate(BaseModel):
     basemap_config: BasemapConfig | None = Field(
         default=None,
         description="Curated map-level basemap appearance preferences",
+    )
+    bookmarks: list[MapBookmark] | None = Field(
+        default=None,
+        max_length=MAX_MAP_BOOKMARKS,
+        description=f"Named areas, in display order (max {MAX_MAP_BOOKMARKS})",
     )
 
     @field_validator("name", "description", "notes", mode="before")
@@ -923,6 +937,14 @@ class MapUpdate(BaseModel):
         default=None,
         description="The dashboard. Omit to keep it; null removes the widgets you see.",
     )
+    bookmarks: list[MapBookmark] | None = Field(
+        default=None,
+        max_length=MAX_MAP_BOOKMARKS,
+        description=(
+            f"Named areas, in display order (max {MAX_MAP_BOOKMARKS}). Omit to "
+            "keep them; null or an empty list removes them."
+        ),
+    )
     visibility: MapVisibility | None = Field(
         default=None,
         description=(
@@ -934,7 +956,15 @@ class MapUpdate(BaseModel):
     layers: list[MapLayerInput] | None = Field(
         default=None,
         max_length=_MAX_LAYERS_PER_MAP,
-        description=f"Full replacement layer list (max {_MAX_LAYERS_PER_MAP} layers)",
+        description=(
+            f"Full replacement layer list (max {_MAX_LAYERS_PER_MAP} layers, "
+            "counting the hidden layers the save keeps). Every stored layer the "
+            "caller can read when the update runs and doesn't name is deleted, "
+            "including one that became readable after the caller last read the "
+            "map; layers hidden from the caller are kept. PATCH "
+            "/maps/{map_id}/layers changes only the layers it names and deletes "
+            "only the ids in `removed`."
+        ),
     )
     plugins: list[str] | None = Field(
         default=None,
@@ -1084,6 +1114,7 @@ class MapResponse(BaseModel):
     basemap_config: BasemapConfig | None = None
     terrain_config: TerrainConfig | None = None
     dashboard_config: DashboardConfig | None = None
+    bookmarks: list[MapBookmark] = Field(default_factory=list)
     visibility: ReadMapVisibility
     thumbnail_url: str | None = None
     og_image_url: str | None = None
@@ -1440,6 +1471,7 @@ class SharedMapResponse(BaseModel):
     basemap_config: BasemapConfig | None = None
     terrain_config: TerrainConfig | None = None
     dashboard_config: DashboardConfig | None = None
+    bookmarks: list[MapBookmark] = Field(default_factory=list)
     has_non_public_layers: bool = False
     legend_title: str | None = None
     layers: list[SharedLayerResponse]
@@ -1535,6 +1567,14 @@ class ThumbnailUploadRequest(BaseModel):
     """
 
     data_uri: str = Field(min_length=22, max_length=100_000)
+    expected_updated_at: datetime | None = Field(
+        default=None,
+        description=(
+            "The map's `updated_at` the caller read. When set and the map has "
+            "changed since, nothing is written and the answer is 409 with "
+            "`detail.code` `stale_write`. Omit it to write unconditionally."
+        ),
+    )
 
 
 class OgImageUploadRequest(BaseModel):
@@ -1552,6 +1592,14 @@ class OgImageUploadRequest(BaseModel):
     """
 
     data_uri: str = Field(min_length=22, max_length=750_000)
+    expected_updated_at: datetime | None = Field(
+        default=None,
+        description=(
+            "The map's `updated_at` the caller read. When set and the map has "
+            "changed since, nothing is written and the answer is 409 with "
+            "`detail.code` `stale_write`. Omit it to write unconditionally."
+        ),
+    )
 
 
 class VisibilityCheckResponse(BaseModel):
@@ -1583,6 +1631,14 @@ class BulkDeleteLayersRequest(BaseModel):
             "(matches _MAX_LAYERS_PER_MAP)."
         ),
     )
+    expected_updated_at: datetime | None = Field(
+        default=None,
+        description=(
+            "The map's `updated_at` the caller read. When set and the map has "
+            "changed since, nothing is written and the answer is 409 with "
+            "`detail.code` `stale_write`. Omit it to write unconditionally."
+        ),
+    )
 
     @field_validator("layer_ids")
     @classmethod
@@ -1604,3 +1660,10 @@ class BulkDeleteLayersResponse(BaseModel):
 
     deleted: list[str]
     failed: list[BulkDeleteLayersFailure]
+    updated_at: datetime | None = Field(
+        default=None,
+        description=(
+            "The map's `updated_at` after the request, to send as "
+            "`expected_updated_at` with the next write."
+        ),
+    )

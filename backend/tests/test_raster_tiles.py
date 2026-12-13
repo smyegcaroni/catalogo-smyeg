@@ -51,6 +51,8 @@ async def _create_raster_dataset(
     nodata: str | None = None,
     dtype: str | None = None,
     band_count: int | None = None,
+    band_info: list | None = None,
+    storage_backend: str = "local",
 ) -> tuple[Record, Dataset, RasterAsset | None]:
     """Create a Record + Dataset (+ optional RasterAsset) for raster tests."""
     dataset = await create_raster_dataset(
@@ -72,8 +74,9 @@ async def _create_raster_dataset(
         raster_asset = RasterAsset(
             dataset_id=dataset.id,
             asset_uri=f"rasters/{dataset.id}/abc123/source.cog.tif",
-            storage_backend="local",
+            storage_backend=storage_backend,
             is_dem=is_dem,
+            band_info=band_info,
             nodata=nodata,
             dtype=dtype,
             band_count=band_count,
@@ -670,6 +673,37 @@ class TestDemTerrainNodataAuthCheck:
         assert "algorithm=terrainrgb" not in render_params
 
 
+class TestDemTerrainResamplingAuthCheck:
+    """Titiler reads elevation with nearest unless told otherwise, which repeats
+    rows and columns and shows as stripes under a hillshade."""
+
+    async def _render_params(self, client, session, **raster) -> list[str]:
+        admin_id = await _get_admin_id(session)
+        _, dataset, _ = await _create_raster_dataset(
+            session, created_by=admin_id, visibility="public", **raster
+        )
+        resp = await client.get(
+            "/tiles/raster-auth-check/", params={"dataset_id": str(dataset.id)}
+        )
+        assert resp.status_code == 200
+        return resp.headers["x-geolens-render-params"].split("&")
+
+    async def test_dem_decimates_and_warps_with_bilinear(
+        self, client: AsyncClient, test_db_session
+    ):
+        params = await self._render_params(
+            client, test_db_session, is_dem=True, nodata="-9999"
+        )
+        assert "resampling=bilinear" in params
+        assert "reproject=bilinear" in params
+
+    async def test_non_dem_raster_keeps_titiler_default_resampling(
+        self, client: AsyncClient, test_db_session
+    ):
+        params = await self._render_params(client, test_db_session, is_dem=False)
+        assert not [p for p in params if p.startswith(("resampling=", "reproject="))]
+
+
 class TestDefaultRescaleAuthCheck:
     """raster_auth_check flags float and single-band signed integer rasters whose
     default rescale is the data range."""
@@ -727,6 +761,157 @@ class TestDefaultRescaleAuthCheck:
         headers = await self._headers(client, test_db_session, dtype=dtype, is_dem=True)
         assert "x-geolens-data-range-default" not in headers
         assert headers["x-geolens-render-params"].startswith("algorithm=terrainrgb")
+
+
+class TestPaletteRasterAuthCheck:
+    """A raster with a colour table is flagged, so the tile proxy can leave
+    its class ids unscaled; the render defaults stay for a named colormap."""
+
+    async def _headers(self, client, session, **raster):
+        admin_id = await _get_admin_id(session)
+        _, dataset, _ = await _create_raster_dataset(
+            session, created_by=admin_id, band_count=1, dtype="uint16", **raster
+        )
+        resp = await client.get(
+            "/tiles/raster-auth-check/", params={"dataset_id": str(dataset.id)}
+        )
+        assert resp.status_code == 200
+        return resp.headers
+
+    @pytest.mark.parametrize("storage_backend", ["local", "remote"])
+    async def test_palette_raster_is_flagged(
+        self, client: AsyncClient, test_db_session, storage_backend
+    ):
+        headers = await self._headers(
+            client,
+            test_db_session,
+            storage_backend=storage_backend,
+            band_info=[{"min": 1, "max": 3, "mean": 2, "color_interp": "palette"}],
+        )
+        assert headers["x-geolens-palette"] == "1"
+        assert headers["x-geolens-render-params"].startswith("rescale=")
+
+    async def test_remote_palette_raster_without_statistics_keeps_the_dtype_rescale(
+        self, client: AsyncClient, test_db_session
+    ):
+        """A named colormap still needs it; the proxy drops it for the table."""
+        headers = await self._headers(
+            client,
+            test_db_session,
+            storage_backend="remote",
+            band_info=[{"color_interp": "palette"}],
+        )
+        assert headers["x-geolens-palette"] == "1"
+        assert headers["x-geolens-render-params"] == "rescale=0,65535"
+
+    async def test_plain_raster_is_not_flagged(
+        self, client: AsyncClient, test_db_session
+    ):
+        headers = await self._headers(
+            client,
+            test_db_session,
+            band_info=[{"index": 1, "dtype": "uint16", "color_interp": "gray"}],
+        )
+        assert headers["x-geolens-render-params"] == "rescale=0,65535"
+        assert "x-geolens-palette" not in headers
+
+
+_B1 = {"min": 10, "max": 200, "mean": 90}
+_B2 = {"min": 20, "max": 300, "mean": 95}
+_B3 = {"min": 30, "max": 400, "mean": 99}
+_B4 = {"min": 40, "max": 500, "mean": 99}
+_NO_RANGE = {"mean": 99}
+
+
+class TestRemoteStatisticsRescaleAuthCheck:
+    """A remote raster with statistics draws the bands a local one would, each
+    rescaled to its own data range, or all of them to the dtype range."""
+
+    async def _render_params(self, client, session, band_info):
+        admin_id = await _get_admin_id(session)
+        _, dataset, _ = await _create_raster_dataset(
+            session,
+            created_by=admin_id,
+            storage_backend="remote",
+            dtype="uint16",
+            band_count=len(band_info),
+            band_info=band_info,
+        )
+        resp = await client.get(
+            "/tiles/raster-auth-check/", params={"dataset_id": str(dataset.id)}
+        )
+        assert resp.status_code == 200
+        return resp.headers["x-geolens-render-params"]
+
+    @pytest.mark.parametrize(
+        ("band_info", "expected"),
+        [
+            ([_B1], "rescale=10,200"),
+            ([_B1, _B2], "bidx=1&rescale=10,200"),
+            (
+                [_B1, _B2, _B3],
+                "bidx=1&bidx=2&bidx=3&rescale=10,200&rescale=20,300&rescale=30,400",
+            ),
+            (
+                [_B1, _B2, _B3, _B4],
+                "bidx=1&bidx=2&bidx=3&rescale=10,200&rescale=20,300&rescale=30,400",
+            ),
+        ],
+        ids=["one-band", "two-bands", "three-bands", "four-bands"],
+    )
+    async def test_drawn_bands_are_selected_and_rescaled_to_their_ranges(
+        self, client: AsyncClient, test_db_session, band_info, expected
+    ):
+        """Two bands draw the first alone; the second would be read as alpha."""
+        assert await self._render_params(client, test_db_session, band_info) == expected
+
+    @pytest.mark.parametrize(
+        ("band_info", "expected"),
+        [
+            ([_NO_RANGE], "rescale=0,65535"),
+            ([_NO_RANGE, _B2], "bidx=1&rescale=0,65535"),
+            (
+                [_B1, _NO_RANGE, _B3],
+                "bidx=1&bidx=2&bidx=3&rescale=10,200&rescale=0,65535&rescale=30,400",
+            ),
+            (
+                [_B1, _B2, {"min": 30}],
+                "bidx=1&bidx=2&bidx=3&rescale=10,200&rescale=20,300&rescale=0,65535",
+            ),
+            (
+                [_B1, _B2, {"max": 400}, _B4],
+                "bidx=1&bidx=2&bidx=3&rescale=10,200&rescale=20,300&rescale=0,65535",
+            ),
+        ],
+        ids=[
+            "one-band-no-min",
+            "two-bands-first-no-min",
+            "three-bands-second-no-min",
+            "three-bands-third-no-max",
+            "four-bands-third-no-min",
+        ],
+    )
+    async def test_a_drawn_band_without_a_range_takes_the_dtype_range_alone(
+        self, client: AsyncClient, test_db_session, band_info, expected
+    ):
+        """Every drawn band gets a value, since a shorter list stretches them all to the first."""
+        assert await self._render_params(client, test_db_session, band_info) == expected
+
+    @pytest.mark.parametrize(
+        ("band_info", "expected"),
+        [
+            ([_B1, _NO_RANGE], "bidx=1&rescale=10,200"),
+            (
+                [_B1, _B2, _B3, _NO_RANGE],
+                "bidx=1&bidx=2&bidx=3&rescale=10,200&rescale=20,300&rescale=30,400",
+            ),
+        ],
+        ids=["two-bands-second-no-min", "four-bands-fourth-no-min"],
+    )
+    async def test_a_band_that_is_not_drawn_needs_no_range(
+        self, client: AsyncClient, test_db_session, band_info, expected
+    ):
+        assert await self._render_params(client, test_db_session, band_info) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1065,6 +1250,23 @@ def test_stretch_rescale_keeps_extreme_bounds_intact(stretch, band, expected):
     )
 
 
+@pytest.mark.parametrize("stretch", ["percentile", "stddev"])
+def test_stretch_rescale_is_empty_unless_every_band_has_a_range(stretch):
+    from app.processing.tiles.router import _compute_stretch_rescale
+
+    good = {"percentile_2": 10, "percentile_98": 200, "mean": 50, "std": 20}
+    flat = {"percentile_2": 0, "percentile_98": 0, "mean": 5, "std": 0}
+
+    def rescale(bands, n):
+        return _compute_stretch_rescale(
+            bands, stretch, n, pmin=2.0, pmax=98.0, sigma=2.0
+        )
+
+    assert rescale([good, flat, good], 3) == []
+    assert rescale([good, good], 3) == []
+    assert len(rescale([good, good, good], 3)) == 3
+
+
 @pytest.mark.asyncio
 async def test_concurrent_band_stats_lookups_share_one_titiler_call(monkeypatch):
     """Tiles that miss the cache together trigger a single statistics scan."""
@@ -1082,6 +1284,7 @@ async def test_concurrent_band_stats_lookups_share_one_titiler_call(monkeypatch)
     ok.json.return_value = {"b1": {"min": 0.0, "max": 9.0}}
 
     async def slow_get(_url):
+        # test-wait: yields so concurrent band-stats callers overlap
         await asyncio.sleep(0.01)
         return ok
 
@@ -1372,3 +1575,102 @@ class TestSignedRasterTileTemplate:
 
         assert resp.status_code == 200
         assert asset.asset_uri in resp.headers["x-geolens-asset-openpath"]
+
+
+class TestRasterMinzoom:
+    """A by-reference raster's source floor follows its Web Mercator size, so a
+    zoomed-out view stops requesting tiles that show a speck."""
+
+    @staticmethod
+    def _asset(storage_backend="remote"):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(storage_backend=storage_backend)
+
+    @staticmethod
+    def _minzoom(asset, bounds, maxzoom=14, **kwargs):
+        from app.processing.tiles.router import _raster_minzoom_from_metadata
+
+        return _raster_minzoom_from_metadata(asset, bounds, maxzoom, **kwargs)
+
+    # A 110 km Sentinel-2 scene near 41 N: 1.31 degrees wide, 0.99 tall.
+    SENTINEL = [-74.65, 40.5, -73.34, 41.49]
+
+    def test_a_sentinel_scene_floors_at_seven(self):
+        assert self._minzoom(self._asset(), self.SENTINEL) == 7
+
+    def test_the_same_ground_size_floors_lower_near_the_pole(self):
+        # 110 km at 80 N spans ~6.3 degrees of longitude and ~1 of latitude.
+        polar = [10.0, 80.0, 16.3, 81.0]
+        equator = [10.0, 0.0, 11.0, 1.0]
+        assert self._minzoom(self._asset(), equator) == 7
+        assert self._minzoom(self._asset(), polar) == 4
+
+    def test_a_whole_world_extent_gets_zero(self):
+        assert self._minzoom(self._asset(), [-180, -85, 180, 85]) == 0
+
+    def test_a_seam_crossing_extent_uses_its_honest_width(self):
+        spanned = [-180.0, 10.0, 180.0, 11.0]
+        assert self._minzoom(self._asset(), spanned) == 0
+        assert self._minzoom(self._asset(), spanned, lon_span=2.0) == 6
+
+    def test_the_floor_never_exceeds_maxzoom(self):
+        assert self._minzoom(self._asset(), self.SENTINEL, maxzoom=3) == 3
+
+    @pytest.mark.parametrize("bounds", [None, [1, 1, 1, 1], [0, 0, 1]])
+    def test_missing_or_degenerate_bounds_give_zero(self, bounds):
+        assert self._minzoom(self._asset(), bounds) == 0
+
+    @pytest.mark.parametrize("backend", ["local", "s3"])
+    def test_managed_rasters_keep_minzoom_zero(self, backend):
+        assert self._minzoom(self._asset(backend), self.SENTINEL) == 0
+
+    def test_no_asset_gives_zero(self):
+        assert self._minzoom(None, self.SENTINEL) == 0
+
+
+def test_tile_rescale_matches_remote_quicklook_per_band():
+    from app.platform.storage.remote_quicklook import _render_query
+    from app.processing.tiles.router import _data_range_rescale
+
+    band_info = [
+        {"min": 10.0, "max": 900.0},
+        {"min": 7.0, "max": 7.0},
+        {"min": 0.0, "max": 4000.0},
+    ]
+    preview = [
+        v
+        for k, v in _render_query(
+            {"band_count": 3, "dtype": "uint16", "band_info": band_info}
+        )
+        if k == "rescale"
+    ]
+    tiles = _data_range_rescale(band_info, 3, "uint16")
+
+    assert [t.removeprefix("rescale=") for t in tiles] == preview
+    assert preview[1] == "0,65535"
+
+
+def test_tile_rescale_float_band_without_range_keeps_dtype_rescale():
+    from app.processing.tiles.router import _data_range_rescale
+
+    bands = [
+        {"min": 0.0, "max": 1.0},
+        {"min": 2.0, "max": 2.0},
+        {"min": 0.0, "max": 3.0},
+    ]
+    assert _data_range_rescale(bands, 3, "float32") == []
+
+
+def test_tile_rescale_uint8_band_without_range_keeps_no_rescale():
+    from app.platform.storage.remote_quicklook import _render_query
+    from app.processing.tiles.router import _data_range_rescale
+
+    band_info = [
+        {"min": 10, "max": 200},
+        {"min": 7, "max": 7},
+        {"min": 30, "max": 180},
+    ]
+    described = {"band_count": 3, "dtype": "uint8", "band_info": band_info}
+    assert not [k for k, _ in _render_query(described) if k == "rescale"]
+    assert _data_range_rescale(band_info, 3, "uint8") == []

@@ -12,6 +12,7 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
     apt-get install -y --no-install-recommends \
     gdal-bin \
     libexpat1 \
+    tdsodbc \
     xmlsec1 libxmlsec1-openssl \
     && dpkg --compare-versions \
         "$(dpkg-query -W -f='${Version}' perl-base)" \
@@ -252,11 +253,15 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
 # backup-entrypoint.sh sources nothing, so no further script needs to move.
 COPY scripts/backup-entrypoint.sh scripts/restore.sh /scripts/
 COPY scripts/lib/common.sh /scripts/lib/common.sh
-RUN chmod +x /scripts/backup-entrypoint.sh /scripts/restore.sh
+# The managed-database bootstrap runs from this image too, since it already has
+# psql: init-db.sh finds the role reconciler at lib/configure-runtime-db-role.sh.
+COPY scripts/init-db.sh /scripts/init-db.sh
+COPY scripts/lib/configure-runtime-db-role.sh /scripts/lib/configure-runtime-db-role.sh
+RUN chmod +x /scripts/backup-entrypoint.sh /scripts/restore.sh /scripts/init-db.sh
 
 ENTRYPOINT ["/scripts/backup-entrypoint.sh"]
 
-FROM node:26.12.1-alpine@sha256:40cd011b55415bc894e45b02fdd5a5dfde056921b7d23a64c74f80497af48797 AS frontend-build
+FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS frontend-build
 
 WORKDIR /app
 COPY frontend/package.json frontend/package-lock.json ./
@@ -327,7 +332,7 @@ USER nginx
 # read-only production root filesystem without mutating image layers.
 COPY --from=frontend-build --chown=nginx:nginx /app/dist /opt/geolens/html
 COPY --from=frontend-build --chown=nginx:nginx /app/public/env-config.template.js /opt/geolens/html/env-config.template.js
-COPY frontend/nginx.conf /opt/geolens/default.conf.template
+COPY --chown=nginx:nginx --chmod=644 frontend/nginx.conf /opt/geolens/default.conf.template
 COPY --chmod=755 frontend/docker-entrypoint.sh /docker-entrypoint.sh
 
 ENTRYPOINT ["/docker-entrypoint.sh"]

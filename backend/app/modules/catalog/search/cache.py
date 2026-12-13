@@ -9,23 +9,27 @@ import time
 from typing import Literal
 
 import structlog
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.identity import Identity
 from app.modules.catalog.search.service import SearchFilters
 from app.platform.cache import (
+    fenced_cache_key,
     get_cache,
     tenant_cache_context_available,
-    tenant_cache_key,
 )
 
 logger = structlog.stdlib.get_logger(__name__)
 
 SEARCH_CACHE_TTL = 30  # seconds
+# Raised when a cached response changes shape, so a shared cache never serves
+# an entry an older release wrote during a rolling upgrade.
+_KEY_VERSION = 3
 _COLLECTION_META_CACHE: dict[str, tuple[float, dict]] = {}
 _COLLECTION_META_TTL = 60
 _COLLECTION_META_MAX_SIZE = 200
 
-EndpointKind = Literal["search", "facets"]
+EndpointKind = Literal["search", "records", "facets"]
 
 
 def is_anon_cacheable(user: Identity | None) -> bool:
@@ -35,11 +39,16 @@ def is_anon_cacheable(user: Identity | None) -> bool:
     return user is None and tenant_cache_context_available()
 
 
-def collection_metadata_cache_key(identity: str) -> str | None:
-    """Return a tenant-scoped metadata key, or disable cache on unscoped hosts."""
+async def collection_metadata_cache_key(
+    session: AsyncSession, identity: str
+) -> str | None:
+    """Return a tenant-scoped, generation-fenced metadata key, or None to skip
+    the cache (unscoped hosts)."""
     if not tenant_cache_context_available():
         return None
-    return tenant_cache_key(identity)
+    return await fenced_cache_key(
+        session, "catalog", f"catalog:collection-meta:{identity}"
+    )
 
 
 def get_collection_metadata_cached(key: str | None) -> dict | None:
@@ -68,7 +77,13 @@ def set_collection_metadata_cached(key: str | None, data: dict) -> None:
         _COLLECTION_META_CACHE.pop(oldest_key, None)
 
 
-def build_cache_key(
+async def build_cache_key(session: AsyncSession, **parts) -> str | None:
+    """:func:`search_cache_key` fenced by the catalog cache generation and
+    tenant-scoped; None means skip the cache."""
+    return await fenced_cache_key(session, "catalog", search_cache_key(**parts))
+
+
+def search_cache_key(
     *,
     endpoint: EndpointKind,
     filters: SearchFilters,
@@ -87,6 +102,7 @@ def build_cache_key(
     is preserved, not sorted.
     """
     payload: dict[str, object] = {
+        "key_version": _KEY_VERSION,
         "filters": dataclasses.asdict(filters),
         "endpoint": endpoint,
         "roles": sorted(user_roles),
@@ -100,7 +116,7 @@ def build_cache_key(
         json.dumps(payload, default=str, sort_keys=True).encode(),
         usedforsecurity=False,
     ).hexdigest()
-    return tenant_cache_key(f"catalog:search:{endpoint}:{digest}")
+    return f"catalog:search:{endpoint}:{digest}"
 
 
 async def get_cached(key: str) -> dict | None:

@@ -16,9 +16,18 @@ from app.core.geo import shown_extent
 from app.modules.catalog.records.localization import select_localized_record_text
 from app.standards.distributions import (
     PublishedDistribution,
+    is_uri_template,
     published_distributions,
 )
-from app.standards.text import has_text, required_description
+from app.standards.text import (
+    frequency_node,
+    has_text,
+    iri_reference,
+    license_node,
+    mailto,
+    media_type_node,
+    required_description,
+)
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -238,6 +247,7 @@ def _lang_to_uri(code: str | None) -> dict | None:
 DCAT_CONTEXT = {
     "dcat": "http://www.w3.org/ns/dcat#",
     "dcterms": "http://purl.org/dc/terms/",
+    "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
     "dqv": "http://www.w3.org/ns/dqv#",
     "foaf": "http://xmlns.com/foaf/0.1/",
     "oa": "http://www.w3.org/ns/oa#",
@@ -321,7 +331,7 @@ def record_to_dcat(
     result["dcterms:publisher"] = {"@type": "foaf:Agent", "foaf:name": publisher_name}
 
     if record.license is not None:
-        result["dcterms:license"] = record.license
+        result["dcterms:license"] = license_node(record.license)
 
     if lineage_summary is not None:
         result["dcterms:provenance"] = {
@@ -330,10 +340,13 @@ def record_to_dcat(
         }
 
     if record.update_frequency is not None:
-        result["dcterms:accrualPeriodicity"] = record.update_frequency
+        result["dcterms:accrualPeriodicity"] = frequency_node(record.update_frequency)
 
     if record.access_constraints is not None:
-        result["dcterms:accessRights"] = record.access_constraints
+        result["dcterms:accessRights"] = {
+            "@type": "dcterms:RightsStatement",
+            "rdfs:label": record.access_constraints,
+        }
 
     if dataset.quality_statement is not None:
         result["dqv:hasQualityAnnotation"] = {
@@ -354,7 +367,9 @@ def record_to_dcat(
         has_raster_asset=has_raster_asset,
     )
     if distributions:
-        result["dcat:distribution"] = [_distribution_to_dcat(d) for d in distributions]
+        result["dcat:distribution"] = [
+            _distribution_to_dcat(d, result["@id"]) for d in distributions
+        ]
 
     if record.temporal_start or record.temporal_end:
         temporal: dict = {"@type": "dcterms:PeriodOfTime"}
@@ -409,7 +424,7 @@ def _contact_to_dcat(contact: RecordContact) -> dict:
     if contact.name is not None:
         result["vcard:fn"] = contact.name
     if contact.email is not None:
-        result["vcard:hasEmail"] = contact.email
+        result["vcard:hasEmail"] = {"@id": iri_reference(mailto(contact.email))}
     if contact.organization is not None:
         result["vcard:organization-name"] = contact.organization
     if contact.role is not None:
@@ -417,14 +432,24 @@ def _contact_to_dcat(contact: RecordContact) -> dict:
     return {k: v for k, v in result.items() if v is not None}
 
 
-def _distribution_to_dcat(dist: PublishedDistribution) -> dict:
+def _distribution_to_dcat(dist: PublishedDistribution, landing_iri: str) -> dict:
     """Serialize a published distribution to a dcat:Distribution dict."""
     result: dict = {"@type": "dcat:Distribution"}
     if dist.title is not None:
         result["dcterms:title"] = dist.title
-    result["dcat:accessURL"] = dist.url
+    description = dist.description
+    url = dist.url
+    # A URI template is not an IRI: point at the dataset and keep the template
+    # readable in the description.
+    if is_uri_template(url):
+        note = f"Tile URL template: {url}"
+        description = f"{note} {description}" if description else note
+        url = landing_iri
+    if description is not None:
+        result["dcterms:description"] = description
+    result["dcat:accessURL"] = {"@id": iri_reference(url)}
     if dist.media_type is not None:
-        result["dcat:mediaType"] = dist.media_type
+        result["dcat:mediaType"] = media_type_node(dist.media_type)
     if dist.format is not None:
         result["dcterms:format"] = dist.format
     return {k: v for k, v in result.items() if v is not None}

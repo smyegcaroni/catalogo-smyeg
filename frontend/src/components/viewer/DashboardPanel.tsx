@@ -17,6 +17,7 @@ import { getClusterSourceStrategy } from '@/components/builder/cluster-source';
 import { useTileConfig } from '@/hooks/use-settings';
 import { isCql2QueryableColumn, type Cql2Expression } from '@/lib/maplibre-filter-utils';
 import { isMvtSourceLayerConfigReady } from '@/lib/tile-utils';
+import { valueLabelFor } from '@/lib/value-labels';
 import { readStorage, removeStorage, storageKeys, writeStorage } from '@/lib/storage';
 import { cn } from '@/lib/utils';
 import type { SharedLayerResponse } from '@/types/api';
@@ -98,6 +99,7 @@ export function DashboardWidget({
   selection,
   onSelect,
   mapHidden = false,
+  panelFollowsView = false,
   onZoomTo,
 }: {
   parsed: ReadyWidget;
@@ -116,6 +118,8 @@ export function DashboardWidget({
   onSelect?: (selection: WidgetSelection | null) => void;
   /** Set where the dashboard hides its map: a view-scoped widget then reads its whole layer and says so. */
   mapHidden?: boolean;
+  /** Set where the panel says its numbers follow the map view, so a card that doesn't says so. */
+  panelFollowsView?: boolean;
   /** Set where the dashboard has a map the widget can zoom; see `WidgetRenderProps`. */
   onZoomTo?: WidgetRenderProps<unknown>['onZoomTo'];
 }) {
@@ -124,15 +128,16 @@ export function DashboardWidget({
   const layerLineId = useId();
   const Heading = headingLevel === 4 ? 'h4' : 'h3';
   const { instance, definition } = parsed;
-  const { query, filterIgnored, loading, followsView, loadMore, loadingMore, loadMoreFailed } = useWidgetAggregate({
-    instance,
-    definition,
-    layer,
-    viewBbox,
-    embedToken,
-    linked,
-    mapHidden,
-  });
+  const { query, filterIgnored, ownFilterUnsupported, loading, followsView, loadMore, loadingMore, loadMoreFailed } =
+    useWidgetAggregate({
+      instance,
+      definition,
+      layer,
+      viewBbox,
+      embedToken,
+      linked,
+      mapHidden,
+    });
   const layerColors = useMemo(() => categoryColors(layer), [layer]);
   const loadingSkeleton = (
     <Skeleton className="h-12 w-full">
@@ -140,9 +145,11 @@ export function DashboardWidget({
     </Skeleton>
   );
   const layerName = layerDisplayName(layer);
+  const wholeLayer = panelFollowsView && !followsView;
   const named = widgetName(definition, instance, layer.column_info, t);
   const heading = named || layerName;
-  const layerBelow = !!named;
+  // A stat card titled with its layer's name would print the name twice.
+  const layerBelow = !!named && named.trim() !== layerName?.trim();
   // Numbers kept on screen while a pan's new ones load.
   const stale = query.isPlaceholderData;
   const failed = query.isError;
@@ -168,11 +175,11 @@ export function DashboardWidget({
             <Loader2 aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 animate-spin text-muted-foreground" />
           )}
         </div>
-        {(layerBelow || followsView) && (
+        {(layerBelow || wholeLayer) && (
           <p className="text-xs text-muted-foreground break-words">
             {layerBelow && <span id={layerLineId}>{layerName}</span>}
-            {layerBelow && followsView && ' · '}
-            {followsView && t('dashboard.followsView')}
+            {layerBelow && wholeLayer && ' · '}
+            {wholeLayer && t('dashboard.wholeLayer')}
           </p>
         )}
       </header>
@@ -181,6 +188,7 @@ export function DashboardWidget({
           {t(linked?.length ? 'dashboard.filterIgnoredWithPicks' : 'dashboard.filterIgnored')}
         </p>
       )}
+      {ownFilterUnsupported && <p className="text-xs text-destructive">{t('dashboard.ownFilterUnsupported')}</p>}
       {failed && (
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-xs text-destructive">{t(errorKey(code))}</p>
@@ -193,7 +201,7 @@ export function DashboardWidget({
       )}
       {loading ? (
         loadingSkeleton
-      ) : failed && query.data === undefined ? null : (
+      ) : ownFilterUnsupported || (failed && query.data === undefined) ? null : (
         <div className={cn('transition-opacity', stale && 'opacity-50')}>
           <LayerColorsProvider value={layerColors}>
             <WidgetView
@@ -207,6 +215,9 @@ export function DashboardWidget({
               loadMoreFailed={loadMoreFailed}
               onZoomTo={onZoomTo}
               columnLabel={(column) => columnDisplayName(layer.column_info, column)}
+              valueLabel={(column, value) =>
+                valueLabelFor(layer.column_info?.find((info) => info.name === column)?.value_labels, value)
+              }
               loadingFallback={loadingSkeleton}
             />
           </LayerColorsProvider>
@@ -266,6 +277,30 @@ export function dashboardLayout(config: PanelConfig | null | undefined): Dashboa
 const WIDE_SPAN = '@[32.75rem]:col-span-2';
 const WIDE_TYPES: ReadonlySet<string> = new Set(['bar_chart', 'pie_chart', 'histogram', 'table', 'feature_list']);
 
+/** The widgets left once the reader's hidden layers are taken out; a layer saved hidden still counts. */
+function shownWidgets(widgets: readonly PanelWidget[], hiddenLayers?: ReadonlySet<string>): readonly PanelWidget[] {
+  return hiddenLayers?.size
+    ? widgets.filter(({ parsed }) => !parsed.ok || !hiddenLayers.has(parsed.instance.layer_id ?? ''))
+    : widgets;
+}
+
+/** Whether any shown widget reads the map view; a table layer has no geometry to bound, so its widget never does. */
+function panelFollowsView(
+  layout: DashboardLayout,
+  shown: readonly PanelWidget[],
+  layers: readonly SharedLayerResponse[],
+): boolean {
+  return (
+    layout !== 'page' &&
+    shown.some(
+      ({ parsed }) =>
+        parsed.ok &&
+        parsed.instance.scope === 'view' &&
+        layers.some((layer) => layer.id === parsed.instance.layer_id && !!layer.geometry_type),
+    )
+  );
+}
+
 /** The expanded panel's widgets; unmounted on collapse, so the view bbox starts over on reopen. */
 function DashboardWidgetList({
   id,
@@ -279,6 +314,7 @@ function DashboardWidgetList({
   onChoose,
   onZoom,
   onProblemChange,
+  intro,
 }: {
   id: string;
   widgets: readonly PanelWidget[];
@@ -292,16 +328,16 @@ function DashboardWidgetList({
   /** Set where a map can show a feature a widget names. */
   onZoom?: (layer: SharedLayerResponse, feature: { id: number | string; bbox: Bbox }) => void;
   onProblemChange: (id: string, problem: WidgetProblem | null) => void;
+  /** Text above the widgets that scrolls with them, so a long one can't squeeze them out. */
+  intro?: ReactNode;
 }) {
   const { t } = useTranslation('widgets');
   const { data: tileConfig } = useTileConfig();
   const layersById = useMemo(() => new Map(layers.map((layer) => [layer.id, layer])), [layers]);
   // A widget leaves the panel only when the reader turns its layer off; a
   // layer saved hidden can still drive numbers, as a reference layer does.
-  const shown = hiddenLayers?.size
-    ? widgets.filter(({ parsed }) => !parsed.ok || !hiddenLayers.has(parsed.instance.layer_id ?? ''))
-    : widgets;
-  const followsView = layout !== 'page' && shown.some(({ parsed }) => parsed.ok && parsed.instance.scope === 'view');
+  const shown = shownWidgets(widgets, hiddenLayers);
+  const followsView = panelFollowsView(layout, shown, layers);
   const viewBbox = useMapViewBbox(map, followsView);
   // Built once per change of picks, so each widget's request memo holds between them.
   const linkedByWidget = useMemo(() => {
@@ -316,17 +352,27 @@ function DashboardWidgetList({
   }, [widgets, picks]);
 
   if (shown.length === 0) {
-    return (
+    const hidden = (
       <p id={id} className="p-3 text-sm text-muted-foreground">
         {t('dashboard.allHidden')}
       </p>
     );
+    return intro ? (
+      <div className="relative min-h-0 flex-1 overflow-y-auto">
+        {intro}
+        {hidden}
+      </div>
+    ) : (
+      hidden
+    );
   }
-  return (
+  const list = (
     <ul
       id={id}
       className={cn(
-        'min-h-0 flex-1 overflow-y-auto p-3',
+        'p-3',
+        // Positioned so its screen-reader-only table captions stay inside the scroll area instead of stretching the page.
+        !intro && 'relative min-h-0 flex-1 overflow-y-auto',
         layout !== 'right'
           ? '@container grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),1fr))] content-start gap-3'
           : 'space-y-3',
@@ -363,6 +409,7 @@ function DashboardWidgetList({
                 viewBbox={parsed.instance.scope === 'view' ? viewBbox : null}
                 embedToken={embedToken}
                 mapHidden={layout === 'page'}
+                panelFollowsView={followsView}
                 onZoomTo={onZoom ? (feature) => onZoom(layer, feature) : undefined}
                 onProblemChange={onProblemChange}
                 linked={linkedByWidget.get(widgetId)}
@@ -382,6 +429,14 @@ function DashboardWidgetList({
         );
       })}
     </ul>
+  );
+  return intro ? (
+    <div className="relative min-h-0 flex-1 overflow-y-auto">
+      {intro}
+      {list}
+    </div>
+  ) : (
+    list
   );
 }
 
@@ -409,6 +464,9 @@ interface DashboardPanelProps {
   logoUrl?: string;
   /** False where the map isn't the viewer's, as in the Builder's preview, so features aren't offered a zoom. */
   canZoom?: boolean;
+  /** The map's name and description, which head the page when the dashboard hides the map that otherwise shows them. */
+  mapName?: string;
+  mapDescription?: string | null;
 }
 
 /**
@@ -430,6 +488,8 @@ export function DashboardPanel({
   onPicksChange,
   logoUrl,
   canZoom = true,
+  mapName,
+  mapDescription,
 }: DashboardPanelProps) {
   const { t } = useTranslation('widgets');
   const contentId = useId();
@@ -443,7 +503,6 @@ export function DashboardPanel({
   const collapsed = !mapHidden && collapsedChoice;
   const toggleRef = useRef<HTMLButtonElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const { choose, remove, announcement, layerName, pickLabel } = usePicks(picks, onPicksChange, layers);
   const zoomTo = useFeatureZoom(mapHidden ? null : map);
   // One announcement for the panel, so a pan that fails every widget doesn't speak once per widget.
   const [problems, setProblems] = useState<ReadonlyMap<string, WidgetProblem>>(() => new Map());
@@ -466,6 +525,12 @@ export function DashboardPanel({
       })),
     [config],
   );
+  // Widgets with their own filter send it with the picks on the layer's other widgets.
+  const filtered = useMemo(
+    () => widgets.flatMap(({ parsed }) => (parsed.ok && parsed.instance.filter ? [parsed.instance] : [])),
+    [widgets],
+  );
+  const { choose, remove, announcement, layerName, pickLabel } = usePicks(picks, onPicksChange, layers, filtered);
   // Renderer chunks download alongside the aggregate requests.
   useEffect(() => {
     for (const { parsed } of widgets) {
@@ -533,9 +598,15 @@ export function DashboardPanel({
         )}
         {!collapsed && (
           // Focusable by script so focus has a place to land when the last chip leaves with no toggle.
-          <h2 ref={headingRef} tabIndex={-1} className="flex-1 text-sm font-semibold outline-none">
-            {t('dashboard.title')}
-          </h2>
+          mapHidden && mapName ? (
+            <h1 ref={headingRef} tabIndex={-1} className="flex-1 text-base font-semibold break-words outline-none">
+              {mapName}
+            </h1>
+          ) : (
+            <h2 ref={headingRef} tabIndex={-1} className="flex-1 text-sm font-semibold outline-none">
+              {t('dashboard.title')}
+            </h2>
+          )
         )}
         {!mapHidden && (
           <Button
@@ -578,6 +649,9 @@ export function DashboardPanel({
       {!collapsed && mapHidden && widgets.some(({ parsed }) => parsed.ok && parsed.instance.scope === 'view') && (
         <p className="px-3 pt-2 text-xs text-muted-foreground">{t('dashboard.viewScopeUnavailable')}</p>
       )}
+      {!collapsed && panelFollowsView(layout, shownWidgets(widgets, hiddenLayers), layers) && (
+        <p className="px-3 pt-2 text-xs text-muted-foreground">{t('dashboard.followsView')}</p>
+      )}
       {!collapsed && (
         <DashboardWidgetList
           id={contentId}
@@ -591,6 +665,11 @@ export function DashboardPanel({
           onChoose={onPicksChange ? choose : undefined}
           onZoom={map && !mapHidden && canZoom ? zoomTo : undefined}
           onProblemChange={onProblemChange}
+          intro={
+            mapHidden && mapName && mapDescription?.trim() ? (
+              <p className="px-3 pt-2 text-sm text-muted-foreground">{mapDescription}</p>
+            ) : undefined
+          }
         />
       )}
     </section>

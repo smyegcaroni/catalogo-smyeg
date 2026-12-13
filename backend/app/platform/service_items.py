@@ -9,7 +9,8 @@ prefix applies to nothing for http(s) URLs, because ``CPLHTTPFetch``
 consults path-specific options only for the ``/vsi*`` handlers.
 
 So the pages are read here instead, with the bounded client that
-revalidates SSRF and refuses to leave the origin, streamed to a local
+revalidates SSRF and, for a credentialed read, refuses to leave the
+origin, streamed to a local
 GeoJSON file GDAL is handed in place of the OAPIF source — it follows
 nothing, because there's nothing left to follow.
 
@@ -18,8 +19,9 @@ against the GetFeature endpoint ``service_endpoints`` already validates.
 
 What a collection may cost, since the whole chain is the service's to
 choose: ``MAX_PAGES`` requests, ``MAX_BYTES`` downloaded and the same
-again written to staging, ``MAX_PAGE_BYTES`` on the wire per page, and
-``MAX_STRUCTURAL_TOKENS`` values/containers per page once decoded.
+again written to staging, ``MAX_PAGE_BYTES`` per page on the wire and
+again inflated, and ``MAX_STRUCTURAL_TOKENS`` values/containers per page
+once decoded.
 Reaching any of them is a refusal, never a short answer — a caller can't
 tell a prefix from a collection, and the worker would import one over an
 existing dataset.
@@ -43,16 +45,29 @@ from app.core.runtime.staging import (
     OAPIF_ITEMS_SCRATCH_PREFIX,
     OAPIF_ITEMS_SCRATCH_SUFFIX,
 )
+from app.core.failure_reason import FixedReason
+from app.platform.egress_proxy import pinned_origin
+from app.platform.esri_services import (
+    RECOGNITION_RETRY_DELAYS,
+    EsriEvidence,
+    esri_evidence,
+    oapif_page_is_esri,
+    oapif_self_hrefs,
+)
 from app.platform.security import (
     PROBE_TIMEOUT,
+    SSRFError,
+    SSRFResolutionError,
     make_safe_client,
     same_origin,
+    validate_url_for_ssrf,
 )
 from app.platform.service_endpoints import (
     MAX_DOCUMENT_BYTES,
     MAX_DOCUMENT_TOKENS,
     EndpointCheckFailedError,
     HrefTooLongError,
+    OGC_DOCUMENT_ACCEPT,
     OGC_JSON_ACCEPT,
     bounded_parse_qsl,
     bounded_service_url,
@@ -95,11 +110,15 @@ class MaterialisedCollection(NamedTuple):
     ``numberMatched`` if published, else the features written when the
     walk ran to the end. ``None`` when the walk stopped at a sample limit
     and the service said nothing.
+
+    ``stated_total`` is the whole query's ``numberMatched`` as the service
+    stated it, ``None`` when it stated none or only a last page's remainder.
     """
 
     path: str
     features: int
     total: int | None
+    stated_total: int | None = None
 
 
 class ItemFetchFailedError(EndpointCheckFailedError):
@@ -111,6 +130,75 @@ class ItemFetchFailedError(EndpointCheckFailedError):
     """
 
 
+SERVICE_AUTH_REFUSED_CODE = "service_auth_refused"
+SERVICE_AUTH_REFUSED_POLICY = (
+    "The service refused the credential when GeoLens read this collection. "
+    "Check that the token is valid and has not expired, then try again."
+)
+SERVICE_ERROR_CODE = "service_error"
+SERVICE_ERROR_POLICY = (
+    "The service answered with an error instead of this collection's "
+    "features. Check the collection and the request, then try again."
+)
+
+
+class ServiceErrorResponseError(ItemFetchFailedError):
+    """An ArcGIS error envelope, HTTP 200 with ``{"error": {...}}``, in place
+    of a document, or an HTTP 401/403 to a credentialed read. Reports the
+    numeric code only, never the service's text."""
+
+    def __init__(self, service_code: object) -> None:
+        super().__init__("service error envelope")
+        # ArcGIS token codes: 499 token required, 498 invalid or expired.
+        auth = service_code in (401, 403, 498, 499)
+        text = SERVICE_AUTH_REFUSED_POLICY if auth else SERVICE_ERROR_POLICY
+        if type(service_code) is int and 0 <= service_code < 10_000:
+            text += f" (Service error {service_code}.)"
+        # Two call sites, one per code: the failure-code gate reads each
+        # `code=` from the source.
+        self.policy = (
+            FixedReason(text, code=SERVICE_AUTH_REFUSED_CODE)
+            if auth
+            else FixedReason(text, code=SERVICE_ERROR_CODE)
+        )
+        self.code = self.policy.code
+        self.args = (self.policy,)
+
+
+EMPTY_PAGE_CODE = "service_empty_page"
+EMPTY_PAGE_POLICY = (
+    "The service returned an empty page for this collection. Retry in a few minutes."
+)
+
+
+RECOGNITION_FAILED_POLICY = (
+    "GeoLens couldn't read this collection to tell how its pages must be "
+    "read, so it stopped rather than risk importing part of it. Retry in a "
+    "few minutes."
+)
+
+
+class RecognitionFailedError(ItemFetchFailedError):
+    """The collection couldn't be inspected for which server it is, so
+    neither reader can be trusted with it."""
+
+    def __init__(self, reason: str = "recognition failed") -> None:
+        super().__init__(reason)
+        self.policy = FixedReason(RECOGNITION_FAILED_POLICY, code=SERVICE_ERROR_CODE)
+        self.code = self.policy.code
+        self.args = (self.policy,)
+
+
+class EmptyPageError(ItemFetchFailedError):
+    """An HTTP 200 whose body is empty, which no document can be."""
+
+    def __init__(self) -> None:
+        super().__init__("empty page")
+        self.policy = FixedReason(EMPTY_PAGE_POLICY, code=EMPTY_PAGE_CODE)
+        self.code = self.policy.code
+        self.args = (self.policy,)
+
+
 def _discard(path: str) -> None:
     try:
         os.unlink(path)
@@ -118,10 +206,22 @@ def _discard(path: str) -> None:
         pass
 
 
-def _items_url(url: str, collection: str) -> str:
+def _items_url(url: str, collection: str, page_size: int) -> str:
     return (
         f"{url.rstrip('/')}/collections/{quote(collection, safe='')}"
-        f"/items?limit={PAGE_SIZE}"
+        f"/items?limit={page_size}"
+    )
+
+
+def _esri_evidence(url: str, document: object, from_url: str) -> EsriEvidence | None:
+    """What a document read from ``from_url`` shows about ``url`` being an
+    ArcGIS OGC API Features service, or None."""
+    return esri_evidence(
+        "oapif",
+        url,
+        final_url=from_url,
+        advertised=oapif_self_hrefs(document),
+        marker=oapif_page_is_esri(document),
     )
 
 
@@ -134,11 +234,17 @@ def _require_object(document: object, what: str) -> dict:
     """
     if not isinstance(document, dict):
         raise ItemFetchFailedError(f"malformed {what}")
+    error = document.get("error")
+    if isinstance(error, dict) and "features" not in document:
+        raise ServiceErrorResponseError(error.get("code"))
     return document
 
 
-def _require_feature_page(document: object, *, first_page: bool) -> list:
-    """The features of one items page, or a refusal.
+def _require_feature_page(
+    document: object, *, first_page: bool, arcgis: bool = False
+) -> tuple[list, bool]:
+    """The features of one items page, and whether it ends an ArcGIS chain
+    by counting its own remainder, or a refusal.
 
     MALFORMED MEANS REFUSE, NEVER END-OF-COLLECTION. `_has_next`/`_next_href`
     both answer None for a shape they can't read, indistinguishable from
@@ -154,7 +260,10 @@ def _require_feature_page(document: object, *, first_page: bool) -> list:
     * ``links`` missing entirely on a page that is NOT the first — reaching
       it means following a link, so no links is a truncated response.
       Tolerated on the first page, where a single-page collection commonly
-      omits them.
+      omits them, and, on an ArcGIS collection (``arcgis``), on a later
+      page whose ``numberMatched`` equals the features it carries: ArcGIS
+      Online ends its chain that way, counting the matches from the page's
+      own offset rather than the whole query.
     * ``numberMatched`` present and not a non-negative integer — the number
       a preview reports as the collection's size.
     * ``numberReturned`` present and not equal to ``len(features)`` — the
@@ -171,19 +280,23 @@ def _require_feature_page(document: object, *, first_page: bool) -> list:
     features = page.get("features")
     if not isinstance(features, list):
         raise ItemFetchFailedError("malformed items page")
-    _require_links(page, first_page=first_page)
     _require_counts(page, features)
-    return features
+    counts_remainder = arcgis and _counts_its_own_remainder(page)
+    _require_links(page, first_page=first_page, counts_remainder=counts_remainder)
+    return features, counts_remainder
 
 
-def _require_links(page: dict, *, first_page: bool) -> None:
+def _counts_its_own_remainder(page: dict) -> bool:
+    """Whether a page without ``links`` says it holds every match left: its
+    ``numberMatched`` equals the features it carries."""
+    return "links" not in page and page.get("numberMatched") == len(page["features"])
+
+
+def _require_links(page: dict, *, first_page: bool, counts_remainder: bool) -> None:
     """Refuse a ``links`` member the pagination walk could misread."""
     links = page.get("links")
     if links is None:
-        if "links" in page or not first_page:
-            # An explicit null is malformed either way; absence is
-            # tolerated only on the first page. Whether that absence proves
-            # the collection complete is `_walk_pages`'s question, not this.
+        if "links" in page or not (first_page or counts_remainder):
             raise ItemFetchFailedError("malformed items page")
         return
     if not isinstance(links, list):
@@ -243,9 +356,10 @@ def _advertised_items_href(document: dict, base: str) -> str | None:
     an advertised link as authoritative; the conventional
     ``/collections/{id}/items`` layout is the fallback if it says nothing.
     """
+    links = document.get("links")
     candidates = [
         link
-        for link in document.get("links", []) or []
+        for link in (links if isinstance(links, list) else [])
         if isinstance(link, dict) and link.get("rel") == _ITEMS_REL and link.get("href")
     ]
     if not candidates:
@@ -272,7 +386,7 @@ def _advertised_items_href(document: dict, base: str) -> str | None:
         raise ItemFetchFailedError("unparseable items link") from None
 
 
-def _with_page_size(href: str) -> str:
+def _with_page_size(href: str, page_size: int) -> str:
     """The advertised link, asking for the page size this module wants.
 
     Every other parameter the service put on its own link is kept: an
@@ -287,7 +401,7 @@ def _with_page_size(href: str) -> str:
     query = [
         (key, value) for key, value in bounded_parse_qsl(parts.query) if key != "limit"
     ]
-    query.append(("limit", str(PAGE_SIZE)))
+    query.append(("limit", str(page_size)))
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
@@ -336,31 +450,42 @@ async def _fetch_page(
     *,
     budget: int,
     token_budget: int | None = None,
+    accept: str = OGC_JSON_ACCEPT,
+    gzip: bool = False,
     on_first_request: "Callable[[], None] | None" = None,
-) -> tuple[object, int, str]:
-    """One items page, its wire size and its URL, or a refusal.
+    report_refusal: bool = False,
+) -> tuple[object, int, int, str]:
+    """One items page, its decoded size, the bytes read off the wire for it
+    and its URL, or a refusal.
 
     The request itself is `fetch_document` in `service_endpoints`, shared
     with the description reads, so the protections the two paths need
     can't diverge. This adds only what's specific to an items page: the
-    caps it's read under, and the decode.
+    caps it's read under, gzip, and the decode. An empty body is refused
+    with `EmptyPageError`, whatever the encoding.
     """
-    body, final_url = await fetch_document(
+    body, final_url, wire = await fetch_document(
         client,
         url,
         headers,
-        # The same Accept the probe and endpoint check send, so
-        # HTML-for-`*/*` can't answer one of the three reads differently.
-        accept=OGC_JSON_ACCEPT,
+        # Never `*/*`, so a service that serves HTML for it can't answer
+        # this read differently from the probe and the endpoint check.
+        accept=accept,
         budget=budget,
         # Read at call time, like `fetch_document` does: a default argument
         # would freeze the constant at definition.
         token_budget=MAX_STRUCTURAL_TOKENS if token_budget is None else token_budget,
         error=ItemFetchFailedError,
         on_first_request=on_first_request,
+        gzip=gzip,
+        # Only a read that carries a credential had one refused, unless the
+        # caller needs a 401/403 told apart from a failure.
+        refused=ServiceErrorResponseError if headers or report_refusal else None,
     )
+    if not body:
+        raise EmptyPageError()
     try:
-        return json.loads(body), len(body), final_url
+        return json.loads(body), len(body), wire, final_url
     except (ValueError, RecursionError) as exc:
         # A JSON depth bomb is under both the byte cap and
         # MAX_STRUCTURAL_TOKENS (which counts brackets, not depth) and
@@ -374,35 +499,42 @@ async def _resolve_items_url(
     url: str,
     collection: str,
     headers: dict,
+    held: bool,
+    page_size: int = PAGE_SIZE,
     on_first_request: "Callable[[], None] | None" = None,
-) -> tuple[str, int]:
-    """Where this collection actually keeps its items, and what asking cost.
+    report_refusal: bool = False,
+) -> tuple[str, int, EsriEvidence | None]:
+    """Where this collection actually keeps its items, what asking cost, and
+    what the collection document shows about it being an ArcGIS service.
 
     The collection document is read first and its ``rel=items`` link is
     what the walk follows, judged by the same rules as a ``next``:
     resolved against the URL the document came from, refused if it leaves
-    the submitted origin, and revalidated for SSRF by `_fetch_page` before
+    the submitted origin on a ``held`` read, and revalidated for SSRF by `_fetch_page` before
     it's requested.
 
     A document that advertises no items link falls back to the
     conventional layout.
     """
-    document, size, from_url = await _fetch_page(
+    document, size, _wire, from_url = await _fetch_page(
         client,
         f"{url.rstrip('/')}/collections/{quote(collection, safe='')}",
         headers,
         budget=MAX_DOCUMENT_BYTES,
         # A collection document is a description, so it gets the
-        # description budget rather than an items page's.
+        # description budget and Accept rather than an items page's.
         token_budget=MAX_DOCUMENT_TOKENS,
+        accept=OGC_DOCUMENT_ACCEPT,
         on_first_request=on_first_request,
+        report_refusal=report_refusal,
     )
     href = _advertised_items_href(
         _require_object(document, "collection document"), from_url
     )
+    arcgis = _esri_evidence(url, document, from_url)
     if href is None:
-        return _items_url(url, collection), size
-    if not same_origin(url, href):
+        return _items_url(url, collection, page_size), size, arcgis
+    if held and not same_origin(url, href):
         # Same rule as the page chain, for the same reason: the document
         # chose this address and doesn't get to choose a different service
         # to be paid with this credential.
@@ -410,11 +542,19 @@ async def _resolve_items_url(
     try:
         # `_with_page_size` re-parses href's query to replace
         # `limit`, bounding both its length and field count.
-        return _with_page_size(href), size
+        return _with_page_size(href, page_size), size, arcgis
     except HrefTooLongError:
         raise ItemFetchFailedError("items link exceeds the length limit") from None
     except ValueError:
         raise ItemFetchFailedError("unparseable items link") from None
+
+
+def _service_says_more(document: dict) -> bool:
+    """Whether an ArcGIS page says the collection did not fit in it."""
+    properties = document.get("properties")
+    return (
+        isinstance(properties, dict) and properties.get("exceededTransferLimit") is True
+    )
 
 
 def _sample_truncated(
@@ -432,7 +572,7 @@ def _sample_truncated(
     unparseable link) rather than `_next_href`, since this link is never
     going to be followed either way. `None` when the page proves neither.
     """
-    if landed_mid_page:
+    if landed_mid_page or _service_says_more(document):
         return True
     complete = _page_proves_complete(
         document,
@@ -471,7 +611,7 @@ def _page_proves_complete(
     raises — refusing a preview over a link it was never going to use
     would turn "preview complete" into a failure.
     """
-    if has_next:
+    if has_next or _service_says_more(document):
         return False
     if "links" in document:
         return True
@@ -488,6 +628,7 @@ def _end_of_chain(
     observed: int,
     number_matched: int | None,
     truncated: bool | None,
+    held: bool,
 ) -> tuple[str | None, bool | None]:
     """The page this walk's `for ... else` reaches without breaking early:
     either another page to fetch, or the genuine end of the chain.
@@ -500,18 +641,23 @@ def _end_of_chain(
     `_page_proves_complete` proves it, `None` where it doesn't. The LAST
     page decides, not a value an intermediate one left behind.
 
-    Raises `ItemFetchFailedError` for a `next` that leaves the origin, or
+    Raises `ItemFetchFailedError` for a `next` that leaves the origin of a
+    ``held`` walk, or
     (full walks only, first page only) one that can't prove it's the last.
     """
     following = _next_href(document, from_url)
-    if following is not None and not same_origin(url, following):
+    if following is not None and held and not same_origin(url, following):
         # The page chose the next address; it doesn't get to choose a
         # different service to be paid with this credential.
         raise ItemFetchFailedError("next page leaves the origin")
-    if following is None and feature_limit is None and pages == 1:
-        # A FULL walk ending on the FIRST page with no `next`
-        # must PROVE it — see `_page_proves_complete`. `has_next=False`:
-        # this branch needs `following is None`.
+    if (
+        following is None
+        and feature_limit is None
+        and (pages == 1 or _service_says_more(document))
+    ):
+        # A FULL walk ending on the FIRST page with no `next`, or on a page
+        # that says more exists, must PROVE it — see `_page_proves_complete`.
+        # `has_next=False`: this branch needs `following is None`.
         provably_complete = _page_proves_complete(
             document, has_next=False, observed=observed, number_matched=number_matched
         )
@@ -540,13 +686,14 @@ async def _walk_pages(
     headers: dict,
     feature_limit: int | None,
     on_first_request: Callable[[], None] | None,
-) -> tuple[int, int, int | None, bool | None]:
+) -> tuple[int, int, int | None, bool | None, bool]:
     """Follow the chain, writing features.
 
     Returns pages read, features written, what the service said the whole
-    collection holds, and whether the walk stopped SHORT — `True`,
+    collection holds, whether the walk stopped SHORT — `True`,
     `False`, or `None` where the last page proved neither, in which case
-    the total is unknown rather than short.
+    the total is unknown rather than short — and whether that total was
+    summed from a later page's remainder rather than stated.
 
     The count-shaped invariants, complete: the OGC items schema has
     exactly two integer members, ``numberMatched`` and ``numberReturned``,
@@ -579,6 +726,7 @@ async def _walk_pages(
     pages = 0
     on_disk = 0
     number_matched: int | None = None
+    summed = False
     # Whether the walk STOPPED SHORT, tri-state. Only the
     # breaking site knows; a FULL walk never touches it; `None` means the
     # page proved neither, so the total is unknown.
@@ -587,24 +735,49 @@ async def _walk_pages(
     # moment a caller dating origin contacts hears about. `fire_once`
     # means no loop tracks which pass it's on.
     arm = fire_once(on_first_request)
-    first_page, downloaded = await _resolve_items_url(
-        client, url=url, collection=collection, headers=headers, on_first_request=arm
+    # A walk carrying no credential, in a header or a `token` query, may
+    # follow the service's links to another origin; each request is still
+    # revalidated for SSRF and counted against the same caps.
+    held = pinned_origin(url, credential=bool(headers)) is not None
+    # Only an ArcGIS chain may end on a page that counts its own remainder;
+    # the evidence can arrive with any page before the one that ends it.
+    first_page, downloaded, evidence = await _resolve_items_url(
+        client,
+        url=url,
+        collection=collection,
+        headers=headers,
+        held=held,
+        on_first_request=arm,
     )
+    arcgis = evidence is not None
+    # Counted apart: a gzip page's wire bytes can exceed what it decodes to,
+    # and each total is held to MAX_BYTES. The collection document is
+    # identity, so it seeds both.
+    wire_downloaded = downloaded
     out.write(b'{"type": "FeatureCollection", "features": [')
     page_url: str | None = first_page
     while page_url is not None and pages < MAX_PAGES:
         pages += 1
-        document, size, from_url = await _fetch_page(
+        document, size, wire, from_url = await _fetch_page(
             client,
             page_url,
             headers,
-            budget=min(MAX_PAGE_BYTES, MAX_BYTES - downloaded),
+            budget=min(MAX_PAGE_BYTES, MAX_BYTES - max(downloaded, wire_downloaded)),
+            # ArcGIS Online answers a repeat of an identity request for the
+            # same page with an empty 200 for minutes; gzip gets the page.
+            gzip=True,
             on_first_request=arm,
         )
         downloaded += size
+        wire_downloaded += wire
         # One rule, one site, so a malformed page cannot mean different
         # things depending on where in the chain it arrived.
-        features = _require_feature_page(document, first_page=pages == 1)
+        # Before the page is judged: the redirect that names the service can
+        # arrive with the page that ends the chain.
+        arcgis = arcgis or _esri_evidence(url, document, from_url) is not None
+        features, counts_remainder = _require_feature_page(
+            document, first_page=pages == 1, arcgis=arcgis
+        )
         # The page's own claim about its size, before the sample loop below
         # may stop partway through it.
         observed += len(features)
@@ -613,6 +786,12 @@ async def _walk_pages(
             # page — two pages giving different answers describe two
             # different queries.
             reported = document["numberMatched"]
+            if counts_remainder and number_matched is None:
+                # ArcGIS counts from the page's own offset, so the whole
+                # query matched everything read so far.
+                reported = observed
+                # A first page's remainder is the whole query, as stated.
+                summed = pages > 1
             if number_matched is None:
                 number_matched = reported
             elif reported != number_matched:
@@ -659,6 +838,7 @@ async def _walk_pages(
                 observed=observed,
                 number_matched=number_matched,
                 truncated=truncated,
+                held=held,
             )
     if page_url is not None:
         # Page cap reached with more to come — closing the
@@ -676,24 +856,26 @@ async def _walk_pages(
         if feature_limit is None and observed != number_matched:
             raise ItemFetchFailedError("collection is shorter than reported")
     out.write(b"]}")
-    return pages, written, number_matched, truncated
+    return pages, written, number_matched, truncated, summed
 
 
 async def materialise_oapif_items(
     url: str,
     collection: str,
     *,
-    credential_line: str,
+    credential_line: str | None,
     staging_dir: str | Path,
     feature_limit: int | None = None,
     deadline: float | None = None,
     on_first_request: Callable[[], None] | None = None,
 ) -> MaterialisedCollection:
-    """Write a protected collection to a local GeoJSON file and describe it.
+    """Write a collection to a local GeoJSON file and describe it.
 
     The caller hands the returned path to GDAL INSTEAD of the OAPIF
     source, and writes no header file at all — that's what removes the
-    credential from everything GDAL does.
+    credential from everything GDAL does. ``credential_line`` is None for
+    an ArcGIS collection read anonymously (see `recognise_esri_oapif`); the
+    walk and its bounds are the same.
 
     ``feature_limit`` stops early for a preview, which needs a handful of
     rows rather than the collection.
@@ -708,13 +890,14 @@ async def materialise_oapif_items(
     requested, for callers that date origin contacts.
 
     Raises :class:`ItemFetchFailedError` for a page that can't be read, a
-    page over the size bound, a ``next`` leaving the submitted origin, the
+    page over the size bound, a ``next`` leaving the submitted origin of a
+    credentialed read, the
     deadline, and a chain still offering a ``next`` at ``MAX_PAGES``; the
     file is removed before any of them escape. Every bound refuses rather
     than stopping short, since the caller can't tell a prefix from a
     collection and the worker would import one over an existing dataset.
     """
-    headers = credential_headers(credential_line)
+    headers = credential_headers(credential_line) if credential_line else {}
     # prefix/suffix come from the module that sweeps them, so
     # a file this writes is one that sweep recognises.
     handle, path = tempfile.mkstemp(
@@ -739,12 +922,12 @@ async def materialise_oapif_items(
         # the same outer-deadline shape `url_fetch` uses for the same reason.
         async with asyncio.timeout(budget):
             async with make_safe_client(
-                timeout=PROBE_TIMEOUT, credential_header=next(iter(headers))
+                timeout=PROBE_TIMEOUT, credential_header=next(iter(headers), None)
             ) as client:
                 # Binary: the features are encoded once, so the count that
                 # bounds the file is the count that is written.
                 with open(path, "wb") as out:
-                    pages, written, number_matched, truncated = await _walk_pages(
+                    walked = await _walk_pages(
                         client,
                         out,
                         url=url,
@@ -762,6 +945,7 @@ async def materialise_oapif_items(
         _discard(path)
         raise
 
+    pages, written, number_matched, truncated, summed = walked
     logger.info(
         "materialised a protected OGC API collection locally",
         pages=pages,
@@ -774,4 +958,121 @@ async def materialise_oapif_items(
         total: int | None = None
     else:
         total = number_matched if number_matched is not None else written
-    return MaterialisedCollection(path=path, features=written, total=total)
+    return MaterialisedCollection(
+        path=path,
+        features=written,
+        total=total,
+        stated_total=None if summed else number_matched,
+    )
+
+
+async def _recognise_once(
+    client: httpx.AsyncClient,
+    url: str,
+    collection: str,
+    on_first_request: Callable[[], None] | None,
+) -> EsriEvidence | None:
+    """One inspection: the collection document, then, unless it already
+    names the service, a one-feature page from the items link it advertises."""
+    held = pinned_origin(url, credential=False) is not None
+    href, _size, evidence = await _resolve_items_url(
+        client,
+        url=url,
+        collection=collection,
+        headers={},
+        held=held,
+        page_size=1,
+        on_first_request=on_first_request,
+        report_refusal=True,
+    )
+    if evidence is not None:
+        return evidence
+    document, _size, _wire, from_url = await _fetch_page(
+        client,
+        href,
+        {},
+        budget=MAX_DOCUMENT_BYTES,
+        token_budget=MAX_DOCUMENT_TOKENS,
+        gzip=True,
+        on_first_request=on_first_request,
+        report_refusal=True,
+    )
+    page = _require_object(document, "items page")
+    if page.get("type") != "FeatureCollection":
+        # A 200 carrying an exception document is no answer about the server.
+        raise ItemFetchFailedError("malformed items page")
+    return _esri_evidence(url, page, from_url)
+
+
+async def recognise_esri_oapif(
+    url: str,
+    collection: str,
+    *,
+    deadline: float | None = None,
+    on_first_request: Callable[[], None] | None = None,
+) -> EsriEvidence | None:
+    """What shows an anonymous OGC API collection is served by ArcGIS, or
+    None when it was inspected and isn't.
+
+    A URL naming the service decides without a request. Otherwise the
+    collection document and a one-feature page from the items link it
+    advertises are read: a redirect to the service's path, a self, items
+    or next link naming it, or ArcGIS's ``exceededTransferLimit`` member
+    recognises it.
+
+    Anything that isn't an answer (a failed or unresolved read, a status
+    error, a body over its bound, or a document that isn't a collection and
+    a feature collection) is retried after each of
+    `RECOGNITION_RETRY_DELAYS` within ``deadline``, then raised: an error
+    envelope or empty page as itself, anything else as
+    `RecognitionFailedError`, since GDAL could publish part of an ArcGIS
+    collection. A refused credential or an HTTP 401/403 is raised at once
+    as `service_auth_refused`. None is returned
+    only for an answer from another server, or for an address the SSRF
+    policy refuses, which GDAL's egress proxy refuses too.
+    """
+    arm = fire_once(on_first_request)
+    named = esri_evidence("oapif", url)
+    if named is not None:
+        return named
+    if not collection:
+        raise RecognitionFailedError("no collection to inspect")
+    failure: ItemFetchFailedError = RecognitionFailedError()
+    try:
+        budget = deadline_budget(deadline, error=RecognitionFailedError)
+        async with asyncio.timeout(budget):
+            try:
+                await validate_url_for_ssrf(url)
+            except SSRFResolutionError:
+                # A lookup that failed is no answer; each read below retries it.
+                pass
+            except SSRFError as exc:
+                logger.warning(
+                    "esri_oapif_recognition_failed", error_class=type(exc).__name__
+                )
+                return None
+            async with make_safe_client(timeout=PROBE_TIMEOUT) as client:
+                for pause in (*RECOGNITION_RETRY_DELAYS, None):
+                    try:
+                        evidence = await _recognise_once(client, url, collection, arm)
+                    except ItemFetchFailedError as exc:
+                        # A refused credential won't clear on a retry.
+                        if exc.code == SERVICE_AUTH_REFUSED_CODE:
+                            raise
+                        failure = exc
+                        logger.warning(
+                            "esri_oapif_recognition_failed",
+                            error_class=type(exc).__name__,
+                        )
+                        if pause is None:
+                            break
+                        await asyncio.sleep(pause)
+                        continue
+                    if evidence is not None:
+                        logger.info("esri_oapif_recognised", evidence=evidence)
+                    return evidence
+    except TimeoutError:
+        raise RecognitionFailedError() from None
+    if isinstance(failure, (EmptyPageError, ServiceErrorResponseError)):
+        raise failure
+    raise RecognitionFailedError()

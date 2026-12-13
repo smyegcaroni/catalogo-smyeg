@@ -13,12 +13,23 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    literal_column,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
+
+# A map's updated_at is the version a write names as expected_updated_at, so it
+# only moves forward. now() is the transaction's start, which can be older than
+# a value another transaction committed meanwhile; the UPDATE evaluates this
+# against the newest row version under its row lock.
+NEXT_MAP_VERSION = func.greatest(
+    func.now(),
+    literal_column("maps.updated_at") + text("interval '1 microsecond'"),
+    type_=DateTime(timezone=True),
+)
 
 
 class Map(Base):
@@ -47,6 +58,12 @@ class Map(Base):
             "ix_maps_forked_from",
             "forked_from",
             postgresql_where=text("forked_from IS NOT NULL"),
+        ),
+        Index(
+            "uq_maps_manifest_key",
+            "manifest_key",
+            unique=True,
+            postgresql_where=text("manifest_key IS NOT NULL"),
         ),
         # No composite Map.visibility + created_by index: EXPLAIN showed no seq
         # scan below ~10k rows, so its write and disk cost isn't worth it yet.
@@ -98,6 +115,11 @@ class Map(Base):
         JSONB, nullable=True, default=None
     )
 
+    # Named areas in display order, validated by platform/map_bookmarks.py (null = none)
+    bookmarks: Mapped[list[dict] | None] = mapped_column(
+        JSONB, nullable=True, default=None
+    )
+
     # Whether viewers offer the layers' attribute tables; embed tokens may page
     # rows only while it is on.
     show_attribute_table: Mapped[bool] = mapped_column(
@@ -128,9 +150,25 @@ class Map(Base):
         ForeignKey("catalog.maps.id", ondelete="SET NULL"), nullable=True
     )
 
+    # The identity a publish manifest gives the map, unique across the server.
+    # A duplicate starts without one; an ownership transfer keeps it.
+    manifest_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    # Layer ids publishes removed, oldest first (maps/removed_layer_ids.py).
+    # Deferred so map reads and lists don't carry it.
+    removed_layer_ids: Mapped[list[uuid.UUID] | None] = mapped_column(
+        ARRAY(UUID(as_uuid=True)), nullable=True, deferred=True
+    )
+
     # Ownership
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("catalog.users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # The map_author API key that created the map, set at creation and never
+    # changed. No FK: a revoked or deleted key keeps its id here and matches no
+    # live key, and a key id is never issued twice.
+    created_by_api_key_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
     )
     # Dormant tenant_id: nullable, no FK enforcement.
     tenant_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -140,7 +178,7 @@ class Map(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+        DateTime(timezone=True), server_default=func.now(), onupdate=NEXT_MAP_VERSION
     )
 
 
@@ -150,6 +188,13 @@ class MapLayer(Base):
         CheckConstraint(
             "layer_type IN ('vector_geolens', 'raster_geolens', 'geojson')",
             name="chk_map_layers_layer_type",
+        ),
+        Index(
+            "uq_map_layers_map_manifest_key",
+            "map_id",
+            "manifest_key",
+            unique=True,
+            postgresql_where=text("manifest_key IS NOT NULL"),
         ),
         {"schema": "catalog"},
     )
@@ -181,6 +226,9 @@ class MapLayer(Base):
     show_in_legend: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="true"
     )
+    # The layer's identity within its map in a publish manifest; null for a
+    # layer added in the builder.
+    manifest_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

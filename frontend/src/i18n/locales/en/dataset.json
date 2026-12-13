@@ -214,12 +214,16 @@
     "parquet": "GeoParquet",
     "fgb": "FlatGeobuf",
     "pmtiles": "PMTiles",
+    "kml": "KML",
+    "kmz": "KMZ",
     "duckdbHint": "Query with DuckDB",
     "failed": "Export failed"
   },
   "attributes": {
     "noData": "No data available",
-    "showing": "Showing {{start}}-{{end}} of ~{{total}} rows",
+    "showing_one": "Showing {{start}}-{{end}} of ~{{total}} row",
+    "showing_many": "Showing {{start}}-{{end}} of ~{{total}} rows",
+    "showing_other": "Showing {{start}}-{{end}} of ~{{total}} rows",
     "previous": "Previous",
     "filter": "Filter...",
     "filterColumn": "Filter {{column}}",
@@ -227,8 +231,12 @@
     "editFailed": "Failed to update cell",
     "editInvalidValue": "Not a valid {{type}} value",
     "noResults": "No matching rows found.",
-    "showingExact": "Showing {{start}}-{{end}} of {{total}} rows",
-    "showingAtLeast": "Showing {{start}}-{{end}} of {{total}}+ rows",
+    "showingExact_one": "Showing {{start}}-{{end}} of {{total}} row",
+    "showingExact_many": "Showing {{start}}-{{end}} of {{total}} rows",
+    "showingExact_other": "Showing {{start}}-{{end}} of {{total}} rows",
+    "showingAtLeast_one": "Showing {{start}}-{{end}} of {{total}}+ row",
+    "showingAtLeast_many": "Showing {{start}}-{{end}} of {{total}}+ rows",
+    "showingAtLeast_other": "Showing {{start}}-{{end}} of {{total}}+ rows",
     "rowsPerPage": "Rows per page",
     "columns": "Columns",
     "loadFailed": "Failed to load data. Please try again.",
@@ -257,12 +265,42 @@
     "system": "System",
     "changed": "Changed:",
     "changedFields": "Changed: {{fields}}",
+    "exportFormat": "Format: {{format}}",
+    "retentionClearedMissing": "Retention turned off: the column {{column}} is missing",
+    "retentionClearedNotTemporal": "Retention turned off: the column {{column}} is no longer a date or timestamp",
+    "retentionClearedOther": "Retention turned off: the column {{column}} can no longer be used",
     "actions": {
       "metadataEdit": "Metadata updated",
       "datasetDelete": "Dataset deleted",
       "datasetCreate": "Dataset created",
       "datasetTransferOwner": "Owner changed",
-      "datasetRetentionPrune": "Retention cleanup"
+      "datasetRetentionPrune": "Retention cleanup",
+      "datasetExport": "Dataset exported",
+      "datasetDownloadCog": "COG downloaded",
+      "datasetPointcloudRead": "Point cloud read",
+      "datasetRestore": "Dataset restored",
+      "datasetBindingRepair": "Bindings repaired",
+      "datasetPreviousVersionDetached": "Previous version detached",
+      "datasetPreviousVersionDropped": "Previous version dropped",
+      "featureInsert": "Feature added",
+      "featureUpdate": "Feature updated",
+      "featureDelete": "Feature deleted",
+      "featureBulkInsert": "Features added in bulk",
+      "featureBulkDelete": "Features deleted in bulk",
+      "featureReplace": "Features replaced",
+      "refreshDispatch": "Refresh started",
+      "refreshSucceeded": "Refresh succeeded",
+      "refreshFailed": "Refresh failed",
+      "refreshCancelled": "Refresh cancelled",
+      "refreshBlocked": "Refresh blocked",
+      "refreshAbandoned": "Refresh abandoned",
+      "reuploadCommit": "Data replaced",
+      "layerAddColumn": "Column added",
+      "layerRenameColumn": "Column renamed",
+      "layerDropColumn": "Column removed",
+      "layerAlterColumnType": "Column type changed",
+      "attributeEdit": "Attribute metadata edited",
+      "attributeReset": "Attribute metadata reset"
     },
     "retentionPruned_one": "{{formattedCount}} row deleted",
     "retentionPruned_other": "{{formattedCount}} rows deleted",
@@ -312,7 +350,10 @@
     "deleting": "Deleting...",
     "deleteDataset": "Delete Dataset",
     "failed": "Failed to delete dataset",
-    "dependentVrtMessage": "This dataset is used as a source in the following VRTs. Remove it from these VRTs before deleting."
+    "dependentVrtMessage": "This dataset is used as a source in the following VRTs. Remove it from these VRTs before deleting.",
+    "hiddenVrts_one": "{{count}} VRT you can't see",
+    "hiddenVrts_many": "{{count}} VRTs you can't see",
+    "hiddenVrts_other": "{{count}} VRTs you can't see"
   },
   "reupload": {
     "title": "Re-upload dataset",
@@ -381,6 +422,8 @@
     "reviewReasonsLabel": "Changes that need review",
     "warningSchemaChanges": "Warning: This re-upload includes schema changes that may affect existing queries.",
     "confirmReupload": "Confirm Re-Upload",
+    "crsInvalid": "Enter a whole-number EPSG code, such as 27700.",
+    "crsMissing": "GeoLens couldn't read a coordinate reference system from this file. Enter the EPSG code its coordinates use; the replacement fails without one.",
     "committingMessage": "Committing re-upload...",
     "processingMessage": "Processing re-upload...",
     "trackingBackground": "The dataset is being updated in the background.",
@@ -649,13 +692,17 @@
     "accessPermissions": "Who can access this dataset",
     "primary": "Primary",
     "copyUrl": "Copy URL",
-    "downloadUrl": "Download",
+    "downloadNamed": "Download {{name}}",
+    "downloadTitle": "{{format}} Download",
+    "copyNamedUrl": "Copy {{name}} URL",
     "downloadFailed": "Failed to download.",
     "loadError": "Failed to load distributions.",
     "setPrimary": "Set {{name}} as primary",
     "currentPrimary": "{{name}} is the primary distribution",
     "primaryUpdated": "Primary distribution updated.",
-    "setPrimaryFailed": "Failed to set primary distribution."
+    "setPrimaryFailed": "Failed to set primary distribution.",
+    "nameWithFormat": "{{name}} ({{format}})",
+    "nameWithPosition": "{{name}} #{{position}}"
   },
   "publish": {
     "publish": "Publish",
@@ -783,6 +830,10 @@
     "resolution": "Resolution",
     "reviewIssues": "Review issues",
     "source": "Source",
+    "derivedFrom": "Derived from",
+    "derivedWith": "with",
+    "derivedUnknownDataset": "another dataset",
+    "derivedOperationUnknown": "Analysis",
     "tagsTitle": "Tags",
     "vrtType": "VRT Type",
     "detailsTitle": "Details",
@@ -814,7 +865,8 @@
       "stac": "Referenced remotely from a STAC catalog. The source asset must remain available.",
       "created": "Created in GeoLens and stored as an owned, editable dataset.",
       "vrt": "Composed from other raster datasets managed by GeoLens.",
-      "unknown": "No machine-readable origin is recorded for this dataset."
+      "unknown": "No machine-readable origin is recorded for this dataset.",
+      "database": "Imported from a connected database. GeoLens keeps an owned copy; a refresh copies the table again."
     },
     "storage": {
       "upload": "Owned copy",
@@ -823,7 +875,8 @@
       "stac": "Remote reference",
       "created": "Owned copy",
       "vrt": "Composite",
-      "unknown": "Not recorded"
+      "unknown": "Not recorded",
+      "database": "Owned copy"
     },
     "openInArcgis": "Open in ArcGIS",
     "opensInNewTab": "opens in a new tab",
@@ -836,7 +889,9 @@
       "endpoint": "Source URL (credentials removed)",
       "collection": "STAC collection",
       "asset": "STAC asset",
-      "item": "STAC item"
+      "item": "STAC item",
+      "connection": "Database connection",
+      "sourceTable": "Source table"
     },
     "status": {
       "health": {
@@ -882,7 +937,7 @@
     },
     "refresh": {
       "action": "Refresh from source",
-      "busyHint": "A refresh is already in progress. See refresh history below.",
+      "busyHint": "A refresh, replacement or restore is already in progress. See refresh history below.",
       "featureEditBlockedHint": "Finish editing or deselect the feature before refreshing.",
       "dialogTitle": "Refresh from source",
       "dialogDescription": "Re-pull this dataset's data from where it was originally imported. The dataset keeps serving its current data until the new data is ready.",
@@ -1336,5 +1391,11 @@
     "confirmDescription_other": "{{formattedCount}} rows are older than {{cutoff}}. Hourly runs delete them in batches, so a large backlog can take several runs. This cannot be undone.",
     "confirmDescription_many": "{{formattedCount}} rows are older than {{cutoff}}. Hourly runs delete them in batches, so a large backlog can take several runs. This cannot be undone.",
     "confirmAction": "Delete and save"
+  },
+  "featureIds": {
+    "repeatTitle": "Feature ids repeat or are missing",
+    "repeatDescription": "Some rows of this view share a gid or have none, so maps, feature lists and the OGC API can show one feature in place of another or leave one out. Give every row a gid of its own that does not change, such as the key of its base table, then refresh the dataset.",
+    "unverifiedTitle": "Feature ids not verified",
+    "unverifiedDescription": "GeoLens could not finish checking whether every row of this view has a gid of its own. If two rows share one, or a row has none, maps, feature lists and the OGC API can show one feature in place of another or leave one out."
   }
 }

@@ -1,5 +1,6 @@
 import { apiFetch, ApiError, sendInSession } from './client';
 import { uploadChunks } from './_presignedUpload';
+import { runPreview } from './preview-gate';
 import { API_BASE } from '@/lib/constants';
 import { describeUploadRefusal, UPLOAD_REFUSAL_FALLBACK_KEYS } from '@/lib/error-map';
 import i18n from '@/i18n/i18n';
@@ -29,6 +30,10 @@ import type {
   ArcgisSigninRequest,
   ArcgisSigninResponse,
   ServiceAuthRequest,
+  CapabilitiesResponse,
+  DatabaseTableListResponse,
+  DatabaseImportRequest,
+  DatabaseImportResponse,
 } from '@/types/api';
 
 /** Byte-transfer progress callback (0–1). */
@@ -264,16 +269,22 @@ export async function getJobStatusByDataset(
 // as a real verdict rather than a client-side abort.
 const PREVIEW_TIMEOUT_MS = 630_000;
 
-export async function previewFile(jobId: string, layerName?: string): Promise<FilePreviewResponse | RasterPreviewResponse | TilesetPreviewResponse | PointCloudPreviewResponse> {
+export async function previewFile(
+  jobId: string,
+  layerName?: string,
+  // Withdraws the preview while it waits for a place or a busy retry.
+  signal?: AbortSignal,
+): Promise<FilePreviewResponse | RasterPreviewResponse | TilesetPreviewResponse | PointCloudPreviewResponse> {
   const url = layerName
     ? `/ingest/preview/${encodeURIComponent(jobId)}?layer_name=${encodeURIComponent(layerName)}`
     : `/ingest/preview/${encodeURIComponent(jobId)}`;
   try {
-    return await apiFetch<FilePreviewResponse | RasterPreviewResponse | TilesetPreviewResponse | PointCloudPreviewResponse>(url, {
+    return await runPreview(() => apiFetch<FilePreviewResponse | RasterPreviewResponse | TilesetPreviewResponse | PointCloudPreviewResponse>(url, {
       method: 'POST',
       timeoutMs: PREVIEW_TIMEOUT_MS,
-    });
+    }), signal);
   } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
     // Runs outside any TanStack mutation (UploadForm calls it directly), so report
     // here. Drop the job id from the reported path: an id isn't reliably
     // distinguishable from a secret by shape. Not gated on `instanceof ApiError`:
@@ -330,17 +341,18 @@ export async function probeService(
 }
 
 // A WFS namespace mismatch makes run_service_preview run twice server-side at
-// 30s each, past apiFetch's 30s default.
-const SERVICE_PREVIEW_TIMEOUT_MS = 90_000;
+// 30s each, and its 30s budget starts after auth and URL checks, both past
+// apiFetch's 30s default. Shared with the reupload service preview.
+export const SERVICE_PREVIEW_TIMEOUT_MS = 90_000;
 
 export async function previewServiceLayer(
   request: ServicePreviewRequest,
 ): Promise<ServicePreviewResponse> {
-  return apiFetch<ServicePreviewResponse>('/services/preview/', {
+  return runPreview(() => apiFetch<ServicePreviewResponse>('/services/preview/', {
     method: 'POST',
     body: JSON.stringify(request),
     timeoutMs: SERVICE_PREVIEW_TIMEOUT_MS,
-  });
+  }));
 }
 
 // open_portal_signin's discovery and PortalSignIn.mint's token mint run
@@ -366,6 +378,32 @@ export async function arcgisSignin(
 
 export async function discoverTables(): Promise<DiscoverResponse> {
   return apiFetch<DiscoverResponse>('/ingest/discover/');
+}
+
+export async function getCapabilities(): Promise<CapabilitiesResponse> {
+  return apiFetch<CapabilitiesResponse>('/capabilities/');
+}
+
+// The server waits up to 45 s for each SQL Server read: the import reads the
+// catalog, and the listing reads the catalog and then probes SRIDs.
+const DATABASE_CATALOG_TIMEOUT_MS = 60_000;
+const DATABASE_LISTING_TIMEOUT_MS = 100_000;
+
+export async function listDatabaseTables(connection: string): Promise<DatabaseTableListResponse> {
+  return apiFetch<DatabaseTableListResponse>(
+    `/services/databases/${encodeURIComponent(connection)}/tables/`,
+    { timeoutMs: DATABASE_LISTING_TIMEOUT_MS },
+  );
+}
+
+export async function startDatabaseImport(
+  connection: string,
+  request: DatabaseImportRequest,
+): Promise<DatabaseImportResponse> {
+  return apiFetch<DatabaseImportResponse>(
+    `/services/databases/${encodeURIComponent(connection)}/imports/`,
+    { method: 'POST', body: JSON.stringify(request), timeoutMs: DATABASE_CATALOG_TIMEOUT_MS },
+  );
 }
 
 export async function bulkRegisterTables(

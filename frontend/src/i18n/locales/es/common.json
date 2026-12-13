@@ -1,5 +1,6 @@
 {
   "appName": "Catálogo Geoespacial Cuenca Río Caroní",
+  "institutionLogoAlt": "Ministerio del Poder Popular para el Ecosocialismo",
   "pwaInstall": {
     "title": "Instala Catálogo Datos Geoespaciales",
     "description": "Añade la aplicación a tu dispositivo móvil o de escritorio para abrir el catálogo directamente.",
@@ -20,6 +21,10 @@
   "cancel": "Cancelar",
   "delete": "Eliminar",
   "confirm": "Confirmar",
+  "newVersion": {
+    "message": "Este sitio se ha actualizado. Recarga para usar la nueva versión.",
+    "reload": "Recargar"
+  },
   "close": "Cerrar",
   "search": "Buscar",
   "back": "Volver",
@@ -53,6 +58,10 @@
     "created": {
       "label": "Creado",
       "title": "Creado en GeoLens como capa editable"
+    },
+    "database": {
+      "label": "Base de datos",
+      "title": "Copia importada desde una conexión de base de datos. Actualízala para obtener datos más recientes"
     }
   },
   "sourceState": {
@@ -160,12 +169,17 @@
     "jobFailureBackfillSettleFailed": "El relleno de embeddings no pudo registrar su resultado. Consulta los registros del servidor para ver los detalles.",
     "jobFailureBackfillStartFailed": "El relleno de embeddings no pudo iniciarse. No se cambió nada; vuelve a ejecutarlo.",
     "jobFailureBackfillWorkerShutdown": "El relleno de embeddings se canceló porque el proceso de trabajo se detuvo. Los registros que ya había procesado tienen sus nuevos vectores y el resto no cambió; vuelve a ejecutarlo para terminar lo que falta.",
-    "jobFailureDatasetDeleted": "El conjunto de datos se eliminó mientras este trabajo se ejecutaba.",
+    "jobFailureDatasetDeleted": "El conjunto de datos se eliminó antes de que terminara este trabajo.",
     "jobFailureDispatchInterrupted": "El envío de las capas se interrumpió antes de poner ninguna en cola. Vuelve a subir el archivo para importar sus capas.",
+    "jobFailureDuplicateSource": "Esta fuente ya se importó como otro conjunto de datos. Actualiza ese conjunto de datos en su lugar.",
     "jobFailureMissingCrs": "Falta el CRS: no se detectó ningún sistema de coordenadas. Asegúrate de que el archivo incluya la información del CRS (por ejemplo, un archivo .prj para Shapefiles).",
+    "jobFailureMissingCrsDatabase": "Falta el CRS: las geometrías de la tabla no tienen SRID (SRID 0), o la tabla no tiene filas o solo tiene geometrías vacías. Vuelve a importarla y elige su sistema de coordenadas.",
     "jobFailureMissingCrsRaster": "Falta el CRS: el ráster no tiene sistema de referencia de coordenadas. Proporciona una anulación de CRS (código EPSG) al importar.",
     "jobFailureMissingCrsReupload": "Falta el CRS: no se detectó ningún sistema de coordenadas. Asegúrate de que el archivo incluya la información del CRS (por ejemplo, un archivo .prj para Shapefiles) o proporciona una anulación de SRID.",
+    "jobFailureMixedSridDatabase": "Las geometrías de la tabla usan más de un SRID, por lo que ningún sistema de coordenadas único las describe. Dales un único SRID en una vista e importa esa vista.",
+    "jobFailurePublicVisibilityRestricted": "La visibilidad pública está restringida a los administradores en esta instancia, así que este trabajo no cambió nada. Elige una visibilidad más limitada o pide a un administrador que haga público este contenido.",
     "jobFailureRefreshAbandoned": "La tarea de actualización nunca fue tomada por un proceso de trabajo, o este desapareció antes de registrar un resultado.",
+    "jobFailureRefreshOriginUnsupported": "Esta actualización no se inició: solo los conjuntos de datos de servicio se actualizan de esta forma.",
     "jobFailureReviewRequired": "Este reemplazo cambia el conjunto de datos de formas que requieren revisión, así que no se publicó. Revise los cambios en la pestaña Fuentes del conjunto de datos y acéptelos allí.",
     "jobFailureScheduledClaimExpired": "La actualización programada no se inició antes de su fecha límite.",
     "jobFailureScheduledExecutionTimeout": "La actualización admitida superó su tiempo máximo de ejecución.",
@@ -204,14 +218,18 @@
     "analysisMaskPolygonRequired": "La máscara de recorte debe ser una capa de polígonos.",
     "datasetUnpublishBlockedByMaps": "Estos mapas comparten el conjunto de datos con un público que lo perdería al despublicarlo: {{maps}}. Quita la capa allí o restringe primero esos mapas.",
     "datasetVisibilityBlockedByMaps": "Estos mapas comparten el conjunto de datos con un público que lo perdería: {{maps}}. Quita la capa allí o restringe primero esos mapas.",
+    "datasetDeleteBlockedByMaps": "Estos mapas comparten el conjunto de datos con un público que lo perdería al eliminarlo: {{maps}}. Quita la capa allí o deja de compartir primero esos mapas.",
     "workflowTransitionDeniedNoneAllowed": "Este conjunto de datos no puede pasar de «{{from}}» a «{{to}}» con el flujo de publicación, y no tienes otro paso disponible. Pide ayuda a un revisor o administrador con el rol necesario.",
+    "publicationStatusChanged": "Otra persona cambió el estado de publicación de este conjunto de datos mientras se guardaba tu cambio. Vuelve a cargar el conjunto de datos e inténtalo de nuevo.",
     "workflowTransitionDenied": "Este conjunto de datos no puede pasar de «{{from}}» a «{{to}}» con el flujo de publicación. Pasos disponibles para ti desde aquí: {{allowed}}.",
     "analysisUnknownDissolveColumn": "La columna «{{column}}» no existe en este conjunto de datos. Elige otro campo de agrupación.",
     "columnsNeedRefresh": "Las columnas {{columns}} existen en la tabla, pero GeoLens aún no las conoce. Actualiza el conjunto de datos y vuelve a intentarlo.",
     "corsWildcardNotAllowed": "No se aceptan orígenes comodín. Las solicitudes con credenciales requieren cada origen indicado por completo, por ejemplo https://example.com.",
     "embedDomainLockUnenforceable": "Esta instalación aún no puede aplicar un bloqueo de dominio: su URL pública está configurada como {{resolved}}, pero has accedido desde {{origin}}. Un embebido carga el mapa a través de GeoLens, así que el bloqueo impediría el acceso a todos los visitantes. Configura PUBLIC_APP_URL como {{origin}} y crea el token de nuevo.",
     "duplicateSource": "Ya hay un conjunto de datos registrado desde esta fuente ({{title}}).",
+    "duplicateSourceImporting": "Esta fuente ya se está importando. Espera a que termine esa importación y luego actualiza el conjunto de datos que cree.",
     "refreshDatasetBusy": "Ya hay una actualización en curso para este conjunto de datos. Espera a que termine e inténtalo de nuevo.",
+    "datasetRunBusy": "Se está ejecutando otra actualización, reemplazo o restauración de este conjunto de datos. Espera a que termine e inténtalo de nuevo.",
     "refreshReviewSuperseded": "El conjunto de datos cambió después de que se retuviera este reemplazo. Vuelve a subir el archivo.",
     "refreshOriginChanged": "La fuente de este conjunto de datos cambió mientras la actualización estaba en cola. Revisa la fuente e inténtalo de nuevo.",
     "refreshOriginUnavailable": "El origen registrado de este conjunto de datos está incompleto, por lo que no se puede actualizar automáticamente. Vuelve a importar o registrar la fuente para solucionarlo.",
@@ -230,10 +248,39 @@
     "refreshServiceTokenRequired": "La fuente de este conjunto de datos necesita una credencial de servicio para actualizarse. Proporciona una a continuación para continuar.",
     "refreshSourceUrlBlocked": "La URL de origen almacenada de este conjunto de datos no superó una comprobación de seguridad y no se puede actualizar automáticamente. Contacta con un administrador.",
     "reuploadGeometryLoss": "Este reemplazo no tiene geometría y este conjunto de datos sí la almacena, así que no se cambió nada. Importa el archivo como un conjunto de datos nuevo.",
+    "reuploadGeometryColumnsMissing": "Este reemplazo no tiene las columnas con las que se construye la geometría de este conjunto de datos ({{columns}}), así que no se cambió nada. Añádelas al archivo o impórtalo como un conjunto de datos nuevo.",
+    "jobFailureGeometryXyNotNumeric": "{{rows}} fila(s) tienen valores X o Y que no son números, así que no se pudieron construir los puntos.",
+    "jobFailureGeometryXyOutsideWgs84": "{{rows}} fila(s) tienen coordenadas X/Y fuera de los rangos de longitud y latitud (EPSG:4326). Revisa las columnas o indica el sistema de coordenadas que usan los valores.",
+    "jobFailureGeometryXyNotFinite": "{{rows}} fila(s) tienen coordenadas X/Y que no son números finitos.",
+    "jobFailureGeometryWktInvalidWgs84": "{{rows}} fila(s) tienen geometría WKT no válida o coordenadas fuera de los rangos de longitud y latitud (EPSG:4326).",
+    "jobFailureGeometryWktInvalid": "{{rows}} fila(s) tienen geometría WKT no válida o coordenadas que no son números finitos.",
+    "jobFailureGeometryWktMalformed": "La columna WKT contiene texto que no es una geometría válida.",
+    "jobFailureGeometryWktMixedDimensions": "La columna WKT mezcla dimensiones de coordenadas ({{dimensions}}), así que no se construyó ninguna geometría. Da a todas las filas las mismas dimensiones.",
+    "jobFailureRasterMultipleImages": "El archivo contiene {{images}} imágenes (páginas TIFF, incluida una página de miniatura, o subconjuntos de datos), así que no se importó: guarda cada imagen que necesites como un archivo propio y súbela por separado.",
+    "jobFailureArcgisLayerTooLarge": "La capa de ArcGIS indica {{count}} entidades, más de las que puede contener una importación ({{limit}}).",
+    "jobFailureVrtMemberCrsDiffers": "No se creó el VRT: el miembro {{first}} tiene un sistema de referencia de coordenadas distinto del de estos miembros: {{members}}.",
+    "jobFailureVrtMemberBandCountDiffers": "No se creó el VRT: el miembro {{first}} tiene un número de bandas distinto del de estos miembros: {{members}}.",
+    "jobFailureVrtMemberDataTypeDiffers": "No se creó el VRT: el miembro {{first}} tiene un tipo de datos de banda distinto del de estos miembros: {{members}}.",
+    "jobFailureVrtMemberColorInterpretationDiffers": "No se creó el VRT: el miembro {{first}} tiene una interpretación de color de banda distinta de la de estos miembros: {{members}}.",
+    "jobFailureVrtMemberColorTableDiffers": "No se creó el VRT: el miembro {{first}} tiene una tabla de colores distinta de la de estos miembros: {{members}}.",
+    "jobFailureVrtMemberNotNorthUp": "No se creó el VRT: estos miembros no están georreferenciados con el norte arriba y sin rotación, como debe estarlo cada miembro de un mosaico: {{members}}.",
+    "jobFailureVrtMemberUnreadable": "No se creó el VRT: no se pudieron abrir estos miembros: {{members}}.",
+    "jobFailureVrtMemberBelowOnePixel": "No se creó el VRT: estos miembros quedarían fuera, porque a la resolución elegida se descarta un miembro de menos de un píxel: {{members}}.",
+    "jobFailureVrtMemberRejected": "No se creó el VRT: estos miembros no se pueden combinar con el miembro {{first}}: {{members}}.",
+    "jobFailureGeometryColumnsNotFound": "El archivo no tiene ninguna columna llamada {{columns}}, así que no se construyó ninguna geometría. Elige columnas que tenga el archivo.",
     "serviceLayerNoFeatures": "Esta capa no contiene entidades (es una capa de grupo, ráster, anotación, topología o red de servicios). Importa en su lugar una de sus capas de entidades o tablas.",
     "serviceGeometryUnsupported": "Esta capa contiene geometría multipatch, que no se puede importar. Publícala como una capa de entidades con otro tipo de geometría.",
+    "serviceAuthRefused": "El servicio rechazó la credencial mientras GeoLens leía esta colección. Comprueba que el token sea válido y no haya caducado, y vuelve a intentarlo.",
+    "serviceAnsweredError": "El servicio respondió con un error en lugar de las entidades de esta colección. Revisa la colección y la solicitud, y vuelve a intentarlo.",
+    "serviceEmptyPage": "El servicio devolvió una página vacía para esta colección. Vuelve a intentarlo en unos minutos.",
+    "jobFailureArcgisWfsCountUnavailable": "No se pudieron contar las entidades de este WFS de ArcGIS, así que no se importó nada. Vuelve a intentarlo en unos minutos o importa la URL de FeatureServer o de OGC API Features de la capa.",
+    "jobFailureArcgisWfsRepeated": "El WFS de ArcGIS devolvió las mismas entidades más de una vez, así que no se importó nada. Importa en su lugar la URL de FeatureServer o de OGC API Features de la capa.",
+    "jobFailureArcgisWfsShort": "El WFS de ArcGIS devolvió menos entidades de las que contiene la capa, así que no se importó nada. Importa en su lugar la URL de FeatureServer o de OGC API Features de la capa.",
+    "jobFailureWfsShort": "El WFS devolvió menos entidades de las que contiene la capa, así que no se importó nada.",
+    "jobFailureSourceCountMismatch": "La actualización leyó un número de entidades distinto del que la fuente declara contener, así que no se publicó nada.",
     "reuploadOriginChanged": "La fuente de este conjunto de datos cambió mientras se preparaba el reemplazo, así que no se puso nada en cola. Revisa la fuente del conjunto de datos antes de reemplazar sus datos.",
     "reuploadPointCloudUnsupported": "Los conjuntos de datos de nube de puntos no se pueden reemplazar volviendo a subir un archivo. Sube la nueva nube de puntos como un conjunto de datos nuevo.",
+    "reuploadRegisteredTableUnsupported": "Este conjunto de datos lee una tabla registrada desde la base de datos, así que sus datos no se pueden reemplazar desde un archivo ni desde un servicio. Cambia los datos en esa tabla, o añade los datos nuevos como un conjunto de datos nuevo.",
     "reuploadTilesetUnsupported": "Los conjuntos de datos 3D Tiles no se pueden reemplazar volviendo a subir un archivo. Sube el nuevo conjunto de teselas como un conjunto de datos nuevo.",
     "reuploadUnsupported": "Los conjuntos de datos de este tipo no se pueden reemplazar volviendo a subir un archivo. Sube los datos nuevos como un conjunto de datos nuevo.",
     "unknownLayers": "No se encontraron estas capas en el archivo subido: {{layers}}.",
@@ -246,8 +293,10 @@
     "uploadFileSizeExceeded": "El archivo ({{size_mb}} MB) supera el máximo permitido ({{limit_mb}} MB).",
     "uploadFileSizeLimitExceeded": "El archivo supera el tamaño máximo permitido ({{limit_mb}} MB).",
     "uploadServicePreviewFailed": "No se pudo previsualizar la capa remota. El servicio puede no estar disponible o el formato de la capa no es compatible.",
+    "uploadServicePreviewTimeout": "La capa tardó demasiado en previsualizarse. El servicio respondió, pero no devolvió a tiempo las primeras entidades de la capa.",
     "uploadPreviewFailed": "No se pudo previsualizar el archivo. Puede estar dañado o no ser compatible.",
     "uploadRasterPreviewFailed": "No se pudo previsualizar el archivo ráster. Puede estar dañado o no ser compatible.",
+    "uploadRasterTooLarge": "El ráster ocupa {{size_mb}} MB sin comprimir, según su ancho, alto, bandas y tipo de datos declarados, más de los {{limit_mb}} MB que acepta este servidor, así que no se importó.",
     "uploadFilenameControlCharacters": "El nombre del archivo contiene caracteres de control no permitidos.",
     "uploadFilenameMissingExtension": "No se pudo determinar un nombre de archivo con extensión a partir de la URL. Indica un nombre de archivo explícitamente.",
     "uploadIngestCellLimitExceeded": "El archivo tiene {{cells}} celdas, por encima del límite de {{limit}} celdas. Divide el archivo o elimina columnas que no necesites.",
@@ -316,6 +365,8 @@
     "validationLessThanOrEqual": "{{field}} debe ser como máximo {{limit}}.",
     "validationInvalidChoice": "Elige un valor válido para {{field}}.",
     "validationUrlSchemeInvalid": "{{field}} debe ser una dirección http o https.",
+    "validationUrlCredentialToken": "Quita la credencial de la URL y pégala en el campo de token.",
+    "validationUrlCredentialStac": "Quita la credencial de la URL; este origen no se puede importar desde una URL que la incluya.",
     "datasetNotFound": "Conjunto de datos no encontrado",
     "collectionNotFound": "Colección no encontrada",
     "mapNotFound": "Mapa no encontrado",
@@ -405,7 +456,9 @@
     "storyVisibilityUnsupported": "Las historias aún no se pueden publicar con esta visibilidad.",
     "dashboardTooNew": "Este panel se guardó con una versión más reciente de GeoLens y no se puede cambiar aquí.",
     "dashboardTooManyWidgets": "Un panel admite como máximo 50 widgets. Quita algunos antes de guardar.",
+    "dashboardLayerMoveRefused": "El panel de este mapa tiene widgets que esta versión de GeoLens no puede leer, así que esta capa no puede pasar a un conjunto de datos compartido más ampliamente que el actual. Quita los widgets de la capa en la versión de GeoLens que los añadió o mantén la capa en su conjunto de datos.",
     "dashboardWidgetsRefused": "Algunos widgets del panel usan capas que no están en este mapa o que no puedes leer. Quítalos o elige otras capas.",
+    "dashboardWidgetFilterRefused": "No se puede usar el filtro de un widget del panel en su capa: el servidor rechazó una de sus condiciones, o es demasiado grande junto con el filtro de la capa. Revísalo en Panel.",
     "storyImageUnreadable": "El archivo no es una imagen legible.",
     "storyImageTooLarge": "Esta imagen es demasiado grande. Sube un archivo de menos de 50 MB y con menos píxeles.",
     "storyImageUnsupported": "Solo se pueden subir imágenes PNG, JPEG y WebP.",
@@ -414,7 +467,12 @@
     "storyAssetLimit": "Esta historia ya tiene el máximo de imágenes: 200, o 250 MB en total.",
     "storyAssetOwnerLimit": "Tus historias ya ocupan todo el almacenamiento de imágenes que permite un administrador. Quita imágenes de tus historias o pide a un administrador que aumente el límite.",
     "storyAssetsNotFound": "No se encontraron algunas imágenes de esta historia. Quita esos bloques de imagen y vuelve a guardar.",
-    "storyFrameHostNotAllowed": "Algunas páginas incrustadas o vídeos usan un sitio que ningún administrador ha aprobado. Corrígelos o quítalos y vuelve a intentarlo."
+    "storyFrameHostNotAllowed": "Algunas páginas incrustadas o vídeos usan un sitio que ningún administrador ha aprobado. Corrígelos o quítalos y vuelve a intentarlo.",
+    "databaseConnectionMissing": "La conexión de base de datos {{connection}} ya no está configurada. Pida a un administrador que la restaure.",
+    "passwordChangeRequired": "Elija una contraseña nueva antes de continuar.",
+    "passwordChangeThrottled": "Demasiadas contraseñas actuales incorrectas para esta cuenta. Espere un tiempo y vuelva a intentarlo.",
+    "currentPasswordIncorrect": "La contraseña actual es incorrecta.",
+    "passwordUnchanged": "Elija una contraseña nueva distinta de la actual."
   },
   "settings": {
     "apiKeys": {
@@ -447,6 +505,7 @@
     }
   },
   "footer": {
+    "projectCaroni": "Catálogo de Datos Geoespaciales | Proyecto Caroní",
     "poweredBy": "Desarrollado con GeoLens",
     "community": "Comunidad",
     "docs": "Documentación",
@@ -477,9 +536,9 @@
       "other": "Otros",
       "sampled": "Con este zoom solo se muestra una parte de los elementos. Acerca el zoom para verlos todos.",
       "cluster": {
-        "server": "Clúster del servidor",
-        "bounded": "Clúster acotado",
-        "fallback": "Alternativa de puntos",
+        "server": "Agrupado en clústeres al alejar el zoom",
+        "bounded": "Agrupado en clústeres al alejar el zoom",
+        "fallback": "Se muestra como puntos individuales",
         "pointsPerCluster": "Puntos por clúster"
       },
       "geometry": {
@@ -558,6 +617,7 @@
     "linkRecovery": "Pide al propietario del mapa un nuevo enlace de compartición si aún necesitas acceso.",
     "mapError": "Error de tile — algunas capas podrían no mostrarse correctamente.",
     "openMaps": "Abrir mapas",
+    "opensInNewTab": "(se abre en una pestaña nueva)",
     "signIn": "Iniciar sesión",
     "tokenError": "No se pudieron cargar los tokens de capa — algunas capas podrían no mostrarse.",
     "ai": {
@@ -584,7 +644,8 @@
     },
     "anonMapRecovery": "Puede que este mapa sea privado. Inicia sesión para comprobar si tu cuenta puede abrirlo.",
     "map": {
-      "ariaLabel": "Visor del mapa"
+      "ariaLabel": "Visor del mapa",
+      "bookmarks": "Marcadores"
     }
   },
   "maps": {
@@ -769,6 +830,12 @@
       "confirmDescription": "Esto reemplaza toda la configuración actual y no se puede deshacer. Escribe {{keyword}} para confirmar."
     }
   },
+  "framedRoute": {
+    "title": "Esta página se abre fuera del contenido insertado",
+    "description": "No se puede mostrar dentro de un mapa o una historia insertados.",
+    "open": "Abrir página",
+    "back": "Volver al contenido insertado"
+  },
   "notFound": {
     "title": "Página no encontrada",
     "description": "La página que busca no existe o ha sido movida.",
@@ -785,11 +852,13 @@
     "maps": "Mapas",
     "collections": "Colecciones",
     "dataset": "Conjunto de datos",
+    "datasetNotFound": "Conjunto de datos no encontrado",
     "collection": "Colección",
     "mapBuilder": "Editor de mapas",
     "notFound": "Página no encontrada",
     "sharedMap": "Mapa compartido",
     "map": "Mapa",
+    "mapNotFound": "Mapa no encontrado",
     "adminOverview": "Resumen admin",
     "adminUsers": "Usuarios admin",
     "adminJobs": "Tareas admin",
@@ -800,7 +869,8 @@
     "verifyEmail": "Verificar correo",
     "signingIn": "Iniciando sesión",
     "trustBrowser": "Recordar este navegador",
-    "adminGroups": "Grupos admin"
+    "adminGroups": "Grupos admin",
+    "changePassword": "Elija una contraseña nueva"
   },
   "sidebar": {
     "title": "Barra lateral",
@@ -881,6 +951,9 @@
     "zoomOut": "Alejar",
     "terrainEnable": "Activar el terreno 3D",
     "terrainDisable": "Desactivar el terreno 3D",
+    "cooperativeGesturesWindows": "Usa Ctrl + desplazamiento para hacer zoom en el mapa",
+    "cooperativeGesturesMac": "Usa ⌘ + desplazamiento para hacer zoom en el mapa",
+    "cooperativeGesturesMobile": "Usa dos dedos para mover el mapa",
     "title": "Mapa"
   }
 }

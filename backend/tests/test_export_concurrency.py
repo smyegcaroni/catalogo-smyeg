@@ -44,12 +44,13 @@ async def test_conversion_overflow_gets_429_with_retry_after(
         "app.processing.export.router._conversion_slots", asyncio.Semaphore(1)
     )
     monkeypatch.setattr(
-        "app.processing.export.router.export_dataset", _fake_export(tmp_path, gate)
+        "app.processing.export.selection.export_dataset", _fake_export(tmp_path, gate)
     )
 
     running = asyncio.create_task(
         client.get(f"/datasets/{first.id}/export", params={"format": "gpkg"})
     )
+    # test-wait: lets the first export take the slot before the second is shed
     await asyncio.sleep(0.5)
     shed = await client.get(f"/datasets/{second.id}/export", params={"format": "gpkg"})
     assert shed.status_code == 429
@@ -69,7 +70,7 @@ async def test_failed_conversion_releases_its_slot(
     slots = asyncio.Semaphore(1)
     monkeypatch.setattr("app.processing.export.router._conversion_slots", slots)
     monkeypatch.setattr(
-        "app.processing.export.router.export_dataset",
+        "app.processing.export.selection.export_dataset",
         _fake_export(tmp_path, fail=True),
     )
 

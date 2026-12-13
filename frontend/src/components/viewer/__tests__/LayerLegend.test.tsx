@@ -100,6 +100,24 @@ describe('LayerLegend', () => {
     expect(container.querySelector('circle[fill="#6366f1"]')).toBeNull();
   });
 
+  it('lists a table with its visibility switch and no swatch', () => {
+    const onToggleVisibility = vi.fn();
+    const { container } = render(
+      <LayerLegend
+        layers={[layer({ id: 'budget', display_name: 'Budget', dataset_record_type: 'table', geometry_type: null })]}
+        visibleLayers={new Set(['budget'])}
+        onToggleVisibility={onToggleVisibility}
+        isOpen
+        onToggle={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector('li .lucide-table-2')).not.toBeNull();
+    expect(container.querySelector('li polygon')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Hide Budget' }));
+    expect(onToggleVisibility).toHaveBeenCalledWith('budget');
+  });
+
   it('uses stable layer keys for duplicate sort orders', () => {
     const onToggleVisibility = vi.fn();
     render(
@@ -159,12 +177,12 @@ describe('LayerLegend notes under an entry', () => {
     expect(screen.queryByText(note)).not.toBeInTheDocument();
   });
 
-  it('names each cluster by its saved strategy when the map has reported nothing', () => {
+  it('words each cluster by its saved strategy when the map has reported nothing', () => {
     renderLegend(clusters);
 
-    expect(entry('Bike racks').getByText('Bounded cluster')).toBeInTheDocument();
-    expect(entry('Street trees').getByText('Server cluster')).toBeInTheDocument();
-    expect(entry('Survey points').getByText('Point fallback')).toBeInTheDocument();
+    expect(entry('Bike racks').getByText('Grouped into clusters as you zoom out')).toBeInTheDocument();
+    expect(entry('Street trees').getByText('Grouped into clusters as you zoom out')).toBeInTheDocument();
+    expect(entry('Survey points').getByText('Shown as individual points')).toBeInTheDocument();
   });
 
   it('explains the cluster circle colours with their point counts', () => {
@@ -181,7 +199,7 @@ describe('LayerLegend notes under an entry', () => {
   it('draws the cluster swatches with the cluster circle stroke', () => {
     renderLegend([SAVED_LAYERS.serverCluster]);
 
-    const circle = entry('Street trees').getByText('< 100').closest('li')!.querySelector('circle');
+    const circle = entry('Street trees').getByText('< 100').closest('li')!.querySelector('circle:not(.hidden)');
     expect(circle).toHaveAttribute('fill', '#bbf7d0');
     expect(circle).toHaveAttribute('stroke', MAP_COLORS.cluster.stroke);
   });
@@ -192,14 +210,14 @@ describe('LayerLegend notes under an entry', () => {
     expect(entry('Street trees').queryByText('Points per cluster')).not.toBeInTheDocument();
   });
 
-  it('names a bounded cluster the map drew as single points a point fallback', () => {
+  it('names a bounded cluster the map drew as single points an individual-points note', () => {
     renderLegend(clusters, new Map([
       [SAVED_LAYERS.boundedCluster.id, { drawsAs: 'circle' }],
       [SAVED_LAYERS.serverCluster.id, { drawsAs: 'cluster' }],
     ]));
 
-    expect(entry('Bike racks').getByText('Point fallback')).toBeInTheDocument();
-    expect(entry('Street trees').getByText('Server cluster')).toBeInTheDocument();
+    expect(entry('Bike racks').getByText('Shown as individual points')).toBeInTheDocument();
+    expect(entry('Street trees').getByText('Grouped into clusters as you zoom out')).toBeInTheDocument();
   });
 
   it('names the column a heatmap is weighted by', () => {

@@ -4,6 +4,7 @@ import asyncio
 import math
 import uuid
 from datetime import datetime, timezone
+from functools import partial
 
 import structlog
 from pathlib import Path
@@ -36,6 +37,7 @@ from app.core.async_io import (
 )
 from app.modules.auth.dependencies import (
     get_current_active_user,
+    hold_preview_slot,
     require_mode_permission,
     require_permission,
 )
@@ -51,7 +53,6 @@ from app.processing.ingest.layer_guard import (
     validate_commit_layer_name,
 )
 from app.processing.ingest.ogr import (
-    IngestBudgetExceededError,
     IngestionError,
     detect_geometry_columns,
     run_ogrinfo_preview,
@@ -104,7 +105,7 @@ from app.processing.ingest.service import (
     get_job_or_404,
     queue_ingest_job,
     register_existing_table,
-    registration_failure_reason,
+    registration_failure,
     resolve_file_path,
     save_upload_file,
     validate_file_extension,
@@ -128,7 +129,7 @@ from app.processing.ingest.pointcloud import (
     staged_pointcloud_metadata,
 )
 from app.processing.ingest.tasks import regenerate_vrt_staged
-from app.processing.ingest.vrt_admission import stage_vrt_regeneration
+from app.processing.ingest.vrt_admission import stage_vrt_change
 from app.processing.ingest.tileset import (
     TILESET_UNPACKED_BYTES_FIELD,
     preview_staged_tileset,
@@ -159,6 +160,7 @@ from app.core.persistent_config import (
 )
 from app.modules.quota.service import check_upload_quota, remaining_dataset_quota
 from app.modules.quota.service import DatasetQuotaExceededError
+from app.modules.quota.service import check_dataset_count_quota
 from app.processing.raster.validation import validate_sources_async
 from app.platform.service_auth import (
     credential_or_422,
@@ -171,6 +173,7 @@ from app.platform.upload_filenames import (
     safe_upload_basename,
 )
 from app.platform.storage.titiler_url import resolve_current_storage_key
+from app.platform.vector_preview import preview_vector_file
 from app.standards.ogc.errors import (
     BAD_GATEWAY_RESPONSE,
     ERROR_RESPONSES_WRITE,
@@ -750,8 +753,11 @@ async def _preview_raster(
 
     file_size: int | None = None
     try:
-        inspection = await asyncio.to_thread(
-            probe.inspect_raster, file_path, timeout=probe.PREVIEW_TIMEOUT_SECONDS
+        # Drained, so a cancelled preview keeps its slot until the probe stops.
+        inspection = await run_in_thread_draining(
+            partial(
+                probe.inspect_raster, file_path, timeout=probe.PREVIEW_TIMEOUT_SECONDS
+            )
         )
         try:
             import os
@@ -759,6 +765,11 @@ async def _preview_raster(
             file_size = os.path.getsize(file_path)
         except OSError:
             pass
+    except CodedRefusal as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=refusal_detail(exc),
+        ) from None
     except Exception as exc:  # broad: any failed probe is a failed preview
         kind = exc.kind if isinstance(exc, probe.RasterProbeError) else None
         logger.warning("raster_preview failed", job_id=str(job.id), kind=kind)
@@ -809,6 +820,7 @@ async def preview_file(
         None, description="Sheet/layer name for multi-layer files"
     ),
     user: Identity = Depends(require_permission("upload")),
+    _preview_slot: None = Depends(hold_preview_slot, scope="function"),
     db: AsyncSession = Depends(get_db),
 ) -> StagedPreviewResponse:
     """Run preview on a staged file and return preview data.
@@ -868,36 +880,15 @@ async def preview_file(
     if um.get("file_type") == "raster":
         return await _preview_raster(job, file_path, downloaded_preview_path)
 
-    try:
-        info = await run_ogrinfo_preview(file_path, layer_name=layer_name)
-    except IngestBudgetExceededError as exc:
-        # The ceiling message is server-authored and actionable —
-        # falling through to the generic handler would call an oversized
-        # file "malformed or unsupported" when it's merely too large.
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=refusal_detail(exc),
-        )
-    except UnsafeUploadError as exc:
-        # A server-authored refusal naming what was blocked and what to upload
-        # instead: a presigned upload's first whole-file check, since the
-        # presign door only sees a header probe.
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=refusal_detail(exc),
-        )
-    except Exception as exc:  # broad: GDAL subprocess can raise various errors on unsupported/malformed files
-        logger.exception("ogrinfo_preview failed", job_id=str(job_id), error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                "code": "preview_failed",
-                "message": "Unable to preview file. The file may be malformed or unsupported.",
-            },
-        )
-    finally:
-        if downloaded_preview_path is not None:
-            downloaded_preview_path.unlink(missing_ok=True)
+    # A presigned upload meets its first whole-file content check here, since
+    # the presign door only sees a header probe.
+    info = await preview_vector_file(
+        run_ogrinfo_preview,
+        file_path,
+        layer_name,
+        job_id=job_id,
+        downloaded=downloaded_preview_path,
+    )
 
     # Persist all_layers into job.user_metadata so the fan-out
     # endpoint's layer-name validation has a non-empty set — otherwise
@@ -917,6 +908,7 @@ async def preview_file(
         source_filename=job.source_filename,
         columns=info["columns"],
         crs=info["srid"],
+        crs_unresolved=bool(info.get("crs_unresolved")),
         geometry_type=info["geometry_type"],
         feature_count=info["feature_count"],
         sample_rows=info["sample_rows"],
@@ -969,7 +961,8 @@ async def commit_import(
     Stores user metadata on the job and queues the ingest task.
     Only callable on jobs with status 'pending'. A 3D Tiles tileset's unpacked
     size and a point cloud's size are checked against the storage quota again
-    here.
+    here. The dataset-count cap is checked here, not at upload: an account at
+    its cap gets a 422 and the job stays pending.
     """
     job = await get_job_or_404(db, job_id, user)
 
@@ -979,6 +972,7 @@ async def commit_import(
             detail="Job already processed",
         )
     observed_attempt_id = job.attempt_id
+    observed_file_path = job.file_path
 
     # Re-validate job.source_url against SSRF rules at commit time
     # — closes the preview→commit DNS-rebinding TOCTOU (default 60s job TTL).
@@ -1032,9 +1026,13 @@ async def commit_import(
     await check_public_visibility_allowed(db, user, commit.visibility)
     if Subclass is TilesetCommitRequest:
         await check_upload_quota(db, user.id, staged_unpacked_bytes(job), None)
-    if Subclass is PointCloudCommitRequest:
+    # A job with no file yet is refused at admission, which also refuses one
+    # whose file was bound after this read, since nothing here measured it.
+    if Subclass is PointCloudCommitRequest and job.file_path:
         size = await staged_pointcloud_bytes(job.file_path)
         await check_upload_quota(db, user.id, size, None)
+    # Before the commit marker, so a refused job stays committable.
+    await check_dataset_count_quota(db, user.id, None)
 
     # Only ServiceCommitRequest carries a credential; it is never persisted.
     # The structured `auth` object is what the layers below take; the flat
@@ -1071,7 +1069,9 @@ async def commit_import(
         # Persist only the fact that retry needs fresh credentials. The
         # credential remains request-only and is never written to JSONB.
         commit_metadata["service_auth_required"] = True
-    await admit_import_commit(db, job, observed_attempt_id, commit_metadata)
+    await admit_import_commit(
+        db, job, observed_attempt_id, observed_file_path, commit_metadata, user.id
+    )
     staged_path = job.file_path
 
     # queue_ingest_job owns the orphan guard: a defer failure flips the job to
@@ -1120,7 +1120,8 @@ async def commit_fan_out(
 
     Returns HTTP 202 with per-layer outcomes. Partial success is possible:
     each layer result carries status='queued' or status='failed' with a
-    user-safe error message.
+    user-safe error message. An account at its dataset-count cap gets a 422
+    and nothing is queued.
 
     Permission: same as POST /ingest/commit/{job_id} — 'upload' capability.
     """
@@ -1144,6 +1145,9 @@ async def commit_fan_out(
     await check_public_visibility_allowed(
         db, user, (job.user_metadata or {}).get("visibility")
     )
+    # The layers' datasets belong to the job's owner. One free slot admits
+    # the request; each layer's import reserves its own.
+    await check_dataset_count_quota(db, job.created_by, None)
 
     # A retry after an all-failed dispatch replaces the link a first attempt
     # left on the restored parent rather than adding to it.
@@ -1353,7 +1357,7 @@ async def bulk_register_tables(
                 return BulkRegisterResult(
                     table_name=table_req.table_name,
                     status="error",
-                    error=registration_failure_reason(exc, table_req.table_name),
+                    **registration_failure(exc, table_req.table_name),
                 )
 
     results = await asyncio.gather(
@@ -1540,13 +1544,14 @@ async def add_vrt_source(
     # transaction that swaps the artifact. The full set is staged, so applying
     # it is an idempotent replace. Order is position: the new source appends,
     # and applying renumbers 0..n-1.
-    staged_source_ids = [str(sid) for sid in existing_source_ids] + [
-        str(request.source_dataset_id)
-    ]
-
-    await lock_dataset_rows_for_write(db, vrt_dataset, raster_asset_cls=RasterAsset)
-    job, generation = await stage_vrt_regeneration(
-        db, vrt_asset, dataset_id, staged_source_ids, user
+    job, generation = await stage_vrt_change(
+        db,
+        vrt_asset,
+        vrt_dataset,
+        [str(sid) for sid in existing_source_ids],
+        user,
+        lock_dataset_rows_for_write,
+        request.source_dataset_id,
     )
 
     # A queue outage fails the job below and releases the VRT with it before
@@ -1677,9 +1682,8 @@ async def remove_vrt_source(
         str(sid) for sid in existing_source_ids if sid != source_dataset_id
     ]
 
-    await lock_dataset_rows_for_write(db, vrt_dataset, raster_asset_cls=RasterAsset)
-    job, generation = await stage_vrt_regeneration(
-        db, vrt_asset, dataset_id, staged_source_ids, user
+    job, generation = await stage_vrt_change(
+        db, vrt_asset, vrt_dataset, staged_source_ids, user, lock_dataset_rows_for_write
     )
 
     # Dispatch with the orphan guard: a Procrastinate outage would otherwise

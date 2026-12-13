@@ -627,6 +627,16 @@ describe('DEM type icon', () => {
   });
 });
 
+describe('table type icon', () => {
+  it('shows a table glyph, not a polygon swatch', () => {
+    const { container } = render(
+      <StackRow {...defaultProps({ layer: makeLayer({ dataset_record_type: 'table', dataset_geometry_type: null }) })} />,
+    );
+    expect(container.querySelector('.lucide-table-2')).not.toBeNull();
+    expect(container.querySelector('polygon')).toBeNull();
+  });
+});
+
 describe('Add to group sub-flow', () => {
   function makeGroupProps() {
     return {
@@ -1054,6 +1064,22 @@ describe('categorical subtitle (ux #840)', () => {
     const layer = makeLayer({ dataset_geometry_type: 'POINT', paint, style_config: null });
     render(<StackRow {...defaultProps({ layer })} />);
     expect(screen.getByTestId('stack-row-categories')).toHaveTextContent('fall · 2 categories');
+  });
+
+  it('names the colour column, not the size column, of a size classification with a colour rule', () => {
+    const paint = { 'circle-color': ['case', ['>', ['get', 'depth'], 10], '#f59e0b', '#cccccc'], 'circle-radius': 5 };
+    const layer = makeLayer({ dataset_geometry_type: 'POINT', paint, style_config: { mode: 'graduated', target: 'radius', column: 'mag' } });
+    render(<StackRow {...defaultProps({ layer })} />);
+    const subtitle = screen.getByTestId('stack-row-categories');
+    expect(subtitle).toHaveTextContent('depth');
+    expect(subtitle).not.toHaveTextContent('mag');
+  });
+
+  it('renders no subtitle for rules on several columns, which have no one column to name', () => {
+    const paint = { 'circle-color': ['case', ['==', ['get', 'a'], 'x'], '#f59e0b', ['>', ['get', 'b'], 5], '#94a3b8', '#cccccc'] };
+    const layer = makeLayer({ dataset_geometry_type: 'POINT', paint, style_config: null });
+    render(<StackRow {...defaultProps({ layer })} />);
+    expect(screen.queryByTestId('stack-row-categories')).not.toBeInTheDocument();
   });
 
   it('renders no subtitle for categories the paint no longer draws', () => {

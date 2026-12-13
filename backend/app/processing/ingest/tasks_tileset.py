@@ -22,7 +22,7 @@ from app.core.tiles3d import (
     UNPUBLISHED_TILESET_ATTEMPTS_FIELD,
     tileset_attempt_prefix,
 )
-from app.platform.dataset_origin import set_dataset_origin
+from app.platform.dataset_origin import KEEP, SourceBinding, restamp
 from app.platform.jobs import ledger
 from app.platform.jobs.heartbeat import (
     JOB_ERROR_WRITE_TIMEOUT_MS,
@@ -34,6 +34,7 @@ from app.platform.jobs.heartbeat import (
 from app.platform.jobs.models import owned_presigned_staging_key
 from app.platform.storage.reap import delete_prefix
 from app.platform.storage.titiler_url import resolve_current_storage_key
+from app.processing.ingest.manifest_publication import refuse_restricted_public
 from app.processing.ingest.metadata_quality import compute_quality_score
 from app.processing.ingest.publish_followups import (
     note_publish_followups,
@@ -58,7 +59,7 @@ from app.processing.ingest.tasks_staging import (
 )
 from app.processing.ingest.tileset import Tileset, inspect_tileset
 from app.processing.ingest.tileset_content import scan_tileset_archive
-from app.processing.ingest.validation import _member_read_errors
+from app.processing.ingest.validation import member_read_errors
 
 _TASK = "ingest_tileset"
 
@@ -76,7 +77,7 @@ class _MemberReader:
         self._name = name
 
     def read(self, size: int = -1) -> bytes:
-        with _member_read_errors(self._name):
+        with member_read_errors(self._name):
             return self._member.read(size)
 
 
@@ -92,7 +93,7 @@ async def unpack_tileset(path: str, tileset: Tileset, attempt_prefix: str) -> No
     with zipfile.ZipFile(path) as archive:
         for info, relative in tileset.layout.files:
             key = resolve_current_storage_key(f"{attempt_prefix}{relative}")
-            with _member_read_errors(relative):
+            with member_read_errors(relative):
                 member = archive.open(info)
             with member:
                 await storage.put(key, _MemberReader(member, relative))
@@ -145,7 +146,6 @@ async def create_tileset_dataset(
         id=dataset_id,
         record_id=record.id,
         table_name=f"tiles3d_{record.id.hex[:16]}",
-        source_format="3dtiles",
         source_filename=source_filename,
         last_refreshed_at=datetime.now(timezone.utc),
         tileset_version=facts.version,
@@ -156,7 +156,12 @@ async def create_tileset_dataset(
             list(contents.extensions_required) if contents else None
         ),
     )
-    set_dataset_origin(dataset, "upload", filename=source_filename)
+    restamp(
+        dataset,
+        SourceBinding.upload("3dtiles", filename=source_filename),
+        contacted_at=None,
+        refreshed_at=KEEP,
+    )
     session.add(dataset)
     await session.flush()
     session.add(
@@ -330,6 +335,7 @@ async def ingest_tileset(
             dataset.quality_detail = await compute_quality_score(
                 session, dataset.table_name, [], dataset
             )
+            await refuse_restricted_public(session, job, None, user_metadata)
             await note_publish_followups(
                 session, job_uuid, attempt_uuid, _TASK, reaps_staged_upload=True
             )

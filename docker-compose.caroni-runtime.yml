@@ -30,7 +30,7 @@ services:
       TENANT_BASE_DOMAIN: ""
       TILE_DATABASE_URL_OVERRIDE: ""
       TILE_SIGNING_SECRET: ""
-    image: geolens-caroni-api:1.30.0-20261108
+    image: geolens-caroni-api:1.37.0-20261213
   worker:
     environment:
       ANTHROPIC_API_KEY: ""
@@ -54,16 +54,16 @@ services:
       S3_SECRET_ACCESS_KEY: ""
       TENANT_BASE_DOMAIN: ""
       TILE_DATABASE_URL_OVERRIDE: ""
-    image: geolens-caroni-worker:1.30.0-20261108
+    image: geolens-caroni-worker:1.37.0-20261213
   migrate:
     environment:
       DATABASE_SSL_CA_CERT: ""
       GEOLENS_EDITION: ""
       TENANT_BASE_DOMAIN: ""
       TILE_DATABASE_URL_OVERRIDE: ""
-    image: geolens-caroni-api:1.30.0-20261108
+    image: geolens-caroni-api:1.37.0-20261213
   frontend:
-    image: geolens-caroni-dev:1.30.0-20261108
+    image: geolens-caroni-dev:1.37.0-20261213
   valkey:
     profiles: !reset []
     ports: !reset []
@@ -78,4 +78,4 @@ services:
     healthcheck: {"test": ["CMD", "valkey-cli", "ping"], "timeout": "5s", "interval": "10s", "retries": 3, "start_period": "5s"}
     logging: {"driver": "json-file", "options": {"max-file": "3", "max-size": "50m"}}
   titiler:
-    image: "ghcr.io/developmentseed/titiler:2.2.1"
+    image: "ghcr.io/developmentseed/titiler:2.5.1"

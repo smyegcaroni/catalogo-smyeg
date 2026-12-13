@@ -101,6 +101,10 @@ class PreviewResponse(BaseModel):
     crs: int | None = Field(
         description="Detected coordinate reference system EPSG code, or null if undetermined."
     )
+    crs_unresolved: bool = Field(
+        default=False,
+        description="True when the file declares a CRS that could not be resolved to an EPSG code, such as a link that was not followed or a name that is not known. crs is then null, and the import needs srid_override.",
+    )
     geometry_type: str | None = Field(
         description="Detected geometry type (Point, LineString, Polygon, MultiPolygon, etc.), or null for non-spatial data."
     )
@@ -589,6 +593,58 @@ UNDECLARED_SRID_CODE = "source_srid_undeclared"
 # refresh that finds one fails its run with the same code.
 UNUSABLE_GID_CODE = "source_gid_unusable"
 
+# Registration's refusal for a view whose gid repeats or is missing on a row.
+REPEATED_GID_CODE = "source_gid_repeated"
+
+# Registration's other refusals. Each has a sentence under `register.failure` in
+# the frontend's import bundle, and `REGISTRATION_REFUSAL_CODES` lists them all.
+INVALID_TABLE_NAME_CODE = "source_table_name_invalid"
+STAGING_TABLE_CODE = "source_table_staging"
+PREVIOUS_VERSION_TABLE_CODE = "source_table_previous_version"
+ANALYSIS_OUTPUT_TABLE_CODE = "source_table_analysis_output"
+MISSING_TABLE_CODE = "source_table_missing"
+UNPOPULATED_MATVIEW_CODE = "source_matview_unpopulated"
+ALREADY_REGISTERED_CODE = "source_table_registered"
+RETIRED_TABLE_NAME_CODE = "source_table_name_retired"
+MISNAMED_GEOMETRY_CODE = "source_geometry_misnamed"
+VIEW_GEOM_4326_MISSING_CODE = "source_view_geom_4326_missing"
+VIEW_GID_MISSING_CODE = "source_view_gid_missing"
+CURVED_GEOM_4326_CODE = "source_geom_4326_curved"
+VIEW_GID_UNUSABLE_CODE = "source_view_gid_unusable"
+VIEW_SRID_UNDECLARED_CODE = "source_view_srid_undeclared"
+REGISTER_STEP_FAILED_CODE = "source_prepare_failed"
+
+REGISTRATION_REFUSAL_CODES = frozenset(
+    {
+        INVALID_TABLE_NAME_CODE,
+        STAGING_TABLE_CODE,
+        PREVIOUS_VERSION_TABLE_CODE,
+        ANALYSIS_OUTPUT_TABLE_CODE,
+        MISSING_TABLE_CODE,
+        UNPOPULATED_MATVIEW_CODE,
+        ALREADY_REGISTERED_CODE,
+        RETIRED_TABLE_NAME_CODE,
+        MISNAMED_GEOMETRY_CODE,
+        UNDECLARED_SRID_CODE,
+        VIEW_GEOM_4326_MISSING_CODE,
+        VIEW_GID_MISSING_CODE,
+        CURVED_GEOM_4326_CODE,
+        VIEW_GID_UNUSABLE_CODE,
+        VIEW_SRID_UNDECLARED_CODE,
+        UNUSABLE_GID_CODE,
+        REPEATED_GID_CODE,
+        REGISTER_STEP_FAILED_CODE,
+    }
+)
+
+
+class RegistrationRefusal(ValueError):
+    """A registration refusal that carries the stable ``code`` clients translate."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
 
 class DiscoveredTable(BaseModel):
     table_name: str = Field(description="PostgreSQL table name in the `data` schema.")
@@ -599,13 +655,21 @@ class DiscoveredTable(BaseModel):
         description="Coordinate reference system EPSG code, if defined."
     )
     estimated_rows: int | None = Field(
-        description="PostgreSQL row count estimate from `pg_class.reltuples`."
+        description="PostgreSQL row count estimate from `pg_class.reltuples`; null for a view."
+    )
+    kind: Literal["table", "view", "materialized_view", "foreign_table"] = Field(
+        default="table",
+        description="Whether the relation is a table, a view, a materialized view or a foreign table.",
     )
     refusal_reason: str | None = Field(
         default=None,
         description=(
             "Why registration would refuse this table, as one of a fixed set "
-            f"of GeoLens codes: {UNDECLARED_SRID_CODE}, {UNUSABLE_GID_CODE}. "
+            f"of GeoLens codes: {UNDECLARED_SRID_CODE}, {UNUSABLE_GID_CODE}, "
+            f"{VIEW_SRID_UNDECLARED_CODE}, {VIEW_GEOM_4326_MISSING_CODE}, "
+            f"{VIEW_GID_MISSING_CODE}, {VIEW_GID_UNUSABLE_CODE}, "
+            f"{UNPOPULATED_MATVIEW_CODE}, {RETIRED_TABLE_NAME_CODE}, "
+            f"{MISNAMED_GEOMETRY_CODE}. "
             "Null when discovery finds none, though registration can still "
             "refuse a table for a reason discovery does not check."
         ),
@@ -650,6 +714,14 @@ class BulkRegisterResult(BaseModel):
         default=None, description="Title of the created dataset on success."
     )
     error: str | None = Field(default=None, description="Error message on failure.")
+    refusal_code: str | None = Field(
+        default=None,
+        description=(
+            "Stable code for a known refusal, beside its English message: one of "
+            f"{', '.join(sorted(REGISTRATION_REFUSAL_CODES))}. Null for any "
+            "other outcome."
+        ),
+    )
 
 
 class BulkRegisterResponse(BaseModel):
@@ -727,7 +799,8 @@ class UploadConfigResponse(BaseModel):
         description=(
             "Datasets the caller may still create before hitting the per-user "
             "count cap, or null when no count cap is configured (unlimited). "
-            "Advisory UX hint only — the cap is enforced server-side at upload."
+            "Advisory UX hint only — the cap is enforced server-side when a "
+            "dataset is created."
         ),
     )
 

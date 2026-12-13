@@ -19,14 +19,87 @@ subsequent requests.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, NamedTuple, Protocol, runtime_checkable
 
 from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.identity import Identity
+
+# An apply_manifest_maps result key: ``{"token": <raw share token>, "title":
+# <map name>}`` for the map whose share link the apply minted. The raw token
+# exists nowhere else, so this result is its only way to the caller.
+MINTED_SHARE_KEY = "minted_share"
+_SHARE_LINKS_WITHHELD = "geolens.manifest_share_links_withheld"
+
+
+@contextmanager
+def withholding_share_links(session: AsyncSession, withheld: bool) -> Iterator[None]:
+    """With ``withheld``, tell an apply_manifest_maps run in the block that a
+    share link it mints could not be returned, so it must mint none."""
+    if not withheld:
+        yield
+        return
+    session.info[_SHARE_LINKS_WITHHELD] = True
+    try:
+        yield
+    finally:
+        session.info.pop(_SHARE_LINKS_WITHHELD, None)
+
+
+def share_links_withheld(session: AsyncSession) -> bool:
+    """Whether a share link minted on ``session`` now could not be returned."""
+    return bool(session.info.get(_SHARE_LINKS_WITHHELD))
+
+
+@dataclass(frozen=True)
+class ManifestGroupsPlan:
+    """The groups a manifest entry shares its dataset with.
+
+    ``group_ids`` and ``names`` are the groups it ends with. ``left_off`` are
+    wanted groups that don't exist or that the caller may not add, by id
+    only, since their names aren't the caller's to see. ``held_back`` names
+    the groups the dataset may not gain without reaching more people, and
+    ``held_back_ids`` holds their ids. ``added`` says whether it gains any
+    group. ``unchanged`` means the dataset keeps its groups as they are,
+    since the share was held back, and ``role_granted`` that a role grant
+    keeps it restricted without groups. ``refused`` is, for a job's plan,
+    the sentence the share's write would be refused with because it strands
+    one of the owner's shared maps, None when it wouldn't be.
+    """
+
+    group_ids: list[uuid.UUID]
+    names: list[str]
+    left_off: list[uuid.UUID]
+    held_back: list[str]
+    added: bool
+    unchanged: bool = False
+    role_granted: bool = False
+    held_back_ids: list[uuid.UUID] = field(default_factory=list)
+    # The dataset's groups when planned.
+    granted: list[uuid.UUID] = field(default_factory=list)
+    refused: str | None = None
+
+
+class PendingManifestDataset(NamedTuple):
+    """What one of a request's manifest dataset entries publishes, for the
+    maps of the same request to be judged on.
+
+    ``visibility`` None keeps the dataset's. ``group_ids`` are the groups the
+    entry shares the dataset with, held-back and left-off ones removed; None
+    keeps the dataset's groups. ``role_granted`` says a role grant keeps the
+    dataset restricted without groups.
+    """
+
+    visibility: str | None
+    record_status: str
+    title: str
+    group_ids: Sequence[uuid.UUID] | None = None
+    role_granted: bool = False
 
 
 @runtime_checkable
@@ -169,12 +242,16 @@ class ProcessingPort(Protocol):
         self, session: AsyncSession, record_id: uuid.UUID
     ) -> RecordProtocol | None: ...
 
+    # ``embedding`` (EXTENSION_API_VERSION 29 -> 30) is the query's resolved
+    # embedding, or None for a lexical search; left out, the search resolves it.
     async def search_datasets(
         self,
         session: AsyncSession,
         user: Identity | None,
         user_roles: set[str],
         filters: Any,  # SearchFilters — typed Any; concrete type in app.modules.*
+        *,
+        embedding: Any = ...,
     ) -> tuple[list[DatasetProtocol], int]: ...
 
     def apply_visibility_filter(
@@ -209,6 +286,34 @@ class ProcessingPort(Protocol):
     async def get_user_roles(
         self, session: AsyncSession, user: Identity
     ) -> set[str]: ...
+
+    # REQUIRED (EXTENSION_API_VERSION 29 -> 30): re-read the caller's roles
+    # and standing on ``session`` and return the roles; 401 when the caller's
+    # account, session or API key stopped being valid.
+    async def refresh_caller(
+        self, session: AsyncSession, user: Identity | None
+    ) -> set[str]: ...
+
+    # REQUIRED (EXTENSION_API_VERSION 30 -> 31): judge ``user`` again on
+    # ``session``, as a new request would be, once the write holds every row
+    # it waits on, with everything the catalog guards recorded for them.
+    # ``dataset_reads`` are datasets the write relies on ``user`` reading, and
+    # ``references_caller`` says it inserts a row that references their
+    # account. Raises the refusal a new request would get: 401 when the
+    # account, session or API key ended, 403 or 404 otherwise. A dataset read
+    # that was withdrawn answers 403 naming it, as a map layer on it does, or
+    # 404 ``Dataset not found`` with ``unreadable_is_missing``, for a route
+    # whose own check answers that. Returns the caller's standing as
+    # committed, typed Any since core/ may not import platform/.
+    async def recheck_after_locks(
+        self,
+        session: AsyncSession,
+        user: Identity,
+        *,
+        dataset_reads: Sequence[uuid.UUID] = (),
+        references_caller: bool = False,
+        unreadable_is_missing: bool = False,
+    ) -> Any: ...
 
     # A VRT serves its members' pixels to its own audience, which the tile path
     # and the build tasks compare against each member's. ``vrt`` is a
@@ -450,7 +555,8 @@ class ProcessingPort(Protocol):
     # ``credential`` is the ``ServiceCredential`` a credentialed
     # refresh claimed for this attempt, and ``catalog_origin`` the catalog
     # address it was given for; a read steered elsewhere is made anonymously.
-    # ``repair_nodata`` asks the resolver for a nodata-only backfill.
+    # ``repair_nodata`` asks the resolver to read an unmoved asset's nodata,
+    # band count and data type, for whichever the caller has not stored.
     async def resolve_stac_binding(
         self,
         *,
@@ -468,3 +574,125 @@ class ProcessingPort(Protocol):
     async def get_dataset_with_attributes(
         self, session: AsyncSession, dataset_id: uuid.UUID
     ) -> DatasetProtocol | None: ...
+
+    # Publish manifest v2. Collection refusals come back as the warning code
+    # "A033" rather than raising, and a collection row that stays locked as
+    # "collection_busy"; ``user`` is an Identity, ``ref`` is ``{"id": ...}``
+    # or ``{"name": ...}``. ``may_create=False`` writes nothing and answers a
+    # name the caller could create with ``(None, None)``.
+    async def resolve_manifest_collection(
+        self,
+        session: AsyncSession,
+        ref: Any,
+        user: Identity,
+        *,
+        may_create: bool,
+    ) -> tuple[uuid.UUID | None, str | None]: ...
+
+    async def add_dataset_to_manifest_collection(
+        self,
+        session: AsyncSession,
+        collection_id: uuid.UUID,
+        dataset_id: uuid.UUID,
+        user: Identity,
+    ) -> str | None: ...
+
+    # The groups a manifest entry would share its dataset with, None for one
+    # it creates, once the entry writes ``level`` (None keeps the dataset's),
+    # as the caller's roles and a publish key allow. With ``planned_from``
+    # and ``granted_at_plan``, the dataset's visibility and groups when a job
+    # still to publish planned the share, the answer is what that job would
+    # share now, as ``apply_manifest_groups`` judges it, including whether
+    # its write would strand a shared map (``refused``) once the dataset is at
+    # ``level`` and ``record_status`` (None keeps its own). Writes nothing.
+    async def plan_manifest_groups(
+        self,
+        session: AsyncSession,
+        dataset_id: uuid.UUID | None,
+        group_ids: Sequence[uuid.UUID],
+        user: Identity,
+        *,
+        level: str | None,
+        planned_from: str | None = None,
+        granted_at_plan: Sequence[uuid.UUID] | None = None,
+        record_status: str | None = None,
+    ) -> ManifestGroupsPlan: ...
+
+    # Shares a dataset a manifest job publishes with the groups it may, in the
+    # publish transaction. ``audience_before`` is its visibility before the
+    # publish, None when the job created it, ``planned_from`` its visibility
+    # and ``granted_at_plan`` its groups when the apply planned the share.
+    # Returns the plan and, when the share was refused, the refusal as a
+    # sentence to show, else None. A refused share leaves the groups as they
+    # were, as a held-back one does, and fails nothing here.
+    async def apply_manifest_groups(
+        self,
+        session: AsyncSession,
+        dataset_id: uuid.UUID,
+        group_ids: Sequence[uuid.UUID],
+        user: Identity,
+        *,
+        audience_before: str | None,
+        planned_from: str | None,
+        granted_at_plan: Sequence[uuid.UUID] | None,
+    ) -> tuple[ManifestGroupsPlan, str | None]: ...
+
+    # The sentence a manifest job's publication of ``visibility`` and
+    # ``record_status`` (None keeps the dataset's) is refused with for
+    # stranding one of the owner's shared maps while the dataset's group
+    # grants are ``group_ids`` (None keeps the stored ones), as the metadata
+    # edit the job makes judges it; None when it isn't. Writes nothing.
+    async def manifest_publication_refusal(
+        self,
+        session: AsyncSession,
+        dataset_id: uuid.UUID,
+        *,
+        visibility: str | None,
+        record_status: str | None,
+        group_ids: Sequence[uuid.UUID] | None,
+    ) -> str | None: ...
+
+    # The names of a dataset's groups, None when ``user`` may not see them.
+    async def manifest_dataset_group_names(
+        self, session: AsyncSession, dataset_id: uuid.UUID, user: Identity
+    ) -> list[str] | None: ...
+
+    # Returns the ``source_name`` of every entry that matched no column.
+    async def apply_manifest_attributes(
+        self,
+        session: AsyncSession,
+        dataset_id: uuid.UUID,
+        attributes: Sequence[Any],
+        *,
+        actor_id: uuid.UUID,
+    ) -> list[str]: ...
+
+    # ``maps`` are the request's ``ManifestMap`` entries and
+    # ``dataset_ids_by_key`` the dataset each layer ``dataset_key`` names,
+    # resolved by the caller; a key it couldn't resolve is absent.
+    # ``pending_datasets`` are the request's own dataset entries that change
+    # their dataset, by key and by dataset id, each with the visibility,
+    # record status, title and groups it publishes; a dry run judges a map on
+    # them. ``unsettled_dataset_ids`` are datasets a job is still
+    # replacing, which a layer may not use yet. ``public_fallback`` and
+    # ``client`` are the request's. Outside a dry run each map that checks
+    # clean is written and committed on its own. Returns one
+    # ``ManifestMapResult``-shaped dict per map, in order. A map whose apply
+    # minted its share link may also carry ``MINTED_SHARE_KEY``, which the
+    # caller removes before the result reaches a response model. Under
+    # ``withholding_share_links`` a map that would mint one mints none and
+    # answers info A074 instead.
+    async def apply_manifest_maps(
+        self,
+        session: AsyncSession,
+        maps: Sequence[Any],
+        user: Identity,
+        *,
+        dry_run: bool,
+        dataset_ids_by_key: Mapping[str, uuid.UUID],
+        pending_datasets: Mapping[str | uuid.UUID, PendingManifestDataset],
+        unsettled_dataset_ids: Collection[uuid.UUID],
+        public_fallback: str | None,
+        client: Any,
+        ip_address: str | None,
+    ) -> list[dict[str, Any]]: ...

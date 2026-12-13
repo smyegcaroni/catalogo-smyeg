@@ -1,10 +1,9 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { Outlet, useMatch, useLocation, useNavigationType } from 'react-router';
 import { Navbar } from './Navbar';
 import { AppFooter } from './AppFooter';
 import { SiteBanner } from './SiteBanner';
-import { useEdition } from '@/hooks/use-edition';
-import { useBranding } from '@/hooks/use-settings';
+import { NewVersionBanner } from './NewVersionBanner';
 import { SkipToContent } from './SkipToContent';
 import { cn } from '@/lib/utils';
 
@@ -23,9 +22,24 @@ export function AppLayout() {
     if (isMapRoute || navType === 'POP') return;
     window.scrollTo(0, 0);
   }, [pathname, isMapRoute, navType]);
-  const { isEnterprise } = useEdition();
-  const { data: branding } = useBranding();
-  const showFooterBranding = !isEnterprise || branding?.show_badge !== false;
+
+  // The clicked link unmounts with the old page and focus falls to <body>, so
+  // a keyboard or screen reader user restarts from the top. Child effects run
+  // first: a page that focused its own control keeps it. POP keeps the browser's
+  // behaviour and map pages manage their own focus. Redirects on first load
+  // are REPLACEs, so nothing moves until the first PUSH.
+  const previousPathname = useRef(pathname);
+  const hasPushed = useRef(false);
+  useEffect(() => {
+    if (previousPathname.current === pathname) return;
+    previousPathname.current = pathname;
+    if (navType === 'PUSH') hasPushed.current = true;
+    if (isMapRoute || navType === 'POP') return;
+    if (navType === 'REPLACE' && !hasPushed.current) return;
+    const main = document.getElementById('main-content');
+    if (!main || main.contains(document.activeElement)) return;
+    main.focus({ preventScroll: true });
+  }, [pathname, isMapRoute, navType]);
 
   return (
     // The navbar is fixed, so its height (h-14 + safe-area) is reserved as top
@@ -42,6 +56,7 @@ export function AppLayout() {
       {/* Inside the flex shell so h-dvh map routes lose height to the banner
           instead of overflowing the viewport */}
       <SiteBanner />
+      <NewVersionBanner />
       <Navbar />
       <main
         id="main-content"
@@ -59,7 +74,7 @@ export function AppLayout() {
         <Outlet />
       </main>
       {/* The map route carries its own GeoLens credit in the attribution control. */}
-      {!isMapRoute && <AppFooter showBranding={showFooterBranding} />}
+      {!isMapRoute && <AppFooter />}
     </div>
   );
 }

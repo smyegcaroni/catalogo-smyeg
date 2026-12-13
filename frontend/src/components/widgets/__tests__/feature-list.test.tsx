@@ -111,6 +111,12 @@ describe('feature list request', () => {
 });
 
 describe('feature list renderer', () => {
+  it('shows a blank title as no value', () => {
+    const blank = rowsResult([{ gid: 1, values: { name: '', kind: 'park' }, bbox: null }]);
+    render(<FeatureListRenderer config={config} data={blank} onZoomTo={vi.fn()} onLoadMore={vi.fn()} />);
+    expect(screen.getByText('(no value)')).toBeInTheDocument();
+  });
+
   it('lists titles with subtitles and says more is available', () => {
     render(<FeatureListRenderer config={config} data={mapped} onZoomTo={vi.fn()} onLoadMore={vi.fn()} />);
     expect(screen.getByRole('list', { name: 'Features' })).toBeInTheDocument();
@@ -119,6 +125,15 @@ describe('feature list renderer', () => {
     expect(screen.getAllByText('park')).toHaveLength(2);
     expect(screen.getByText('(no value)')).toBeInTheDocument();
     expect(screen.getByText('3 features shown, more available')).toBeInTheDocument();
+  });
+
+  it('prints numeric titles as stored, without the rounding aggregates get', () => {
+    const numeric = rowsResult([
+      { gid: 1, values: { name: 1234.5, kind: 1235 }, bbox: null },
+    ]);
+    render(<FeatureListRenderer config={config} data={numeric} onZoomTo={vi.fn()} />);
+    expect(screen.getByText('1,234.5')).toBeInTheDocument();
+    expect(screen.getByText('1,235')).toBeInTheDocument();
   });
 
   it('zooms to a feature with its id and bounds when its row is clicked', async () => {
@@ -302,5 +317,31 @@ describe('feature list editor', () => {
     for (const [name, type] of [['tags', 'ARRAY'], ['extra', 'jsonb'], ['geom', 'text'], ['Name', 'text'], ['x', null]] as const) {
       expect(isSortableColumn(name, type)).toBe(false);
     }
+  });
+});
+
+describe('feature list value labels', () => {
+  const coded = rowsResult([{ gid: 1, values: { name: 'Elm', kind: 1 }, bbox: null }]);
+  const valueLabel = (column: string, value: unknown) =>
+    column === 'kind' && value === 1 ? 'City' : undefined;
+
+  it('shows the label of a coded subtitle, with its code in the text alternative', () => {
+    const { unmount } = render(<FeatureListRenderer config={config} data={coded} valueLabel={valueLabel} />);
+    expect(screen.getByText('City')).toBeInTheDocument();
+    unmount();
+    render(<FeatureListFallback config={config} data={coded} valueLabel={valueLabel} />);
+    expect(screen.getByText('City (1)')).toBeInTheDocument();
+  });
+
+  it('labels the title column too', () => {
+    const titled = rowsResult([{ gid: 1, values: { name: 1, kind: 'x' }, bbox: null }]);
+    render(
+      <FeatureListRenderer
+        config={config}
+        data={titled}
+        valueLabel={(column, value) => (column === 'name' && value === 1 ? 'City' : undefined)}
+      />,
+    );
+    expect(screen.getByText('City')).toBeInTheDocument();
   });
 });

@@ -22,6 +22,7 @@ from app.modules.catalog.datasets.api.router_reupload import _new_reupload_metad
 from app.platform.jobs.models import ADMITTED_CAPABILITY_METADATA_KEY
 from app.processing.ingest.manifest_service import apply_manifest
 from app.processing.ingest.publication import WriteAccessRevoked
+from tests.write_recheck_races import leaves_no_users  # noqa: F401 - fixture
 from tests.test_manifest_run_admission import (
     _admin,
     _applied_dataset,
@@ -74,6 +75,7 @@ async def test_a_manifest_update_records_upload(test_db_session, clean_tables) -
     assert job.user_metadata[ADMITTED_CAPABILITY_METADATA_KEY] == "upload"
 
 
+@pytest.mark.usefixtures("clean_tables", "leaves_no_users")
 async def test_a_restore_rechecks_the_capability_its_door_recorded(
     client: AsyncClient,
     test_db_session,
@@ -130,6 +132,7 @@ async def test_a_restore_rechecks_the_capability_its_door_recorded(
         await _cleanup(session, dataset)
 
 
+@pytest.mark.usefixtures("clean_tables", "leaves_no_users")
 async def test_the_vrt_add_source_door_commits_upload_on_its_job(
     client: AsyncClient, test_db_session, admin_auth_header
 ) -> None:
@@ -178,6 +181,8 @@ async def test_a_public_manifest_update_records_its_admin_admission(
     class _Restricted:
         async def get(self, _db):
             return True
+
+        get_uncached = get
 
     monkeypatch.setattr(persistent_config, "RESTRICT_PUBLIC_VISIBILITY", _Restricted())
     _stage_fixture()
@@ -231,7 +236,7 @@ async def test_a_manifest_update_over_http_hands_an_overlay_a_full_identity(
     with _reupload_task() as task:
         resp = await client.post(
             "/ingest/manifest/apply",
-            json=_update("http-identity").model_dump(mode="json"),
+            json=_update("http-identity").model_dump(mode="json", exclude_none=True),
             headers=admin_auth_header,
         )
 

@@ -6,6 +6,7 @@ import { resolveHeatmapColor } from '@/components/builder/layer-adapters/heatmap
 import { resolveLinePaint } from '@/components/builder/layer-adapters/line-adapter';
 import { resolveMixedFillPaint, resolveMixedOutline } from '@/components/builder/layer-adapters/mixed-adapter';
 import {
+  classifyGeometry,
   getBuilderStyleConfig,
   getFeatureOpacity,
   resolveAdapterType,
@@ -18,7 +19,7 @@ import { isNumericColumn } from '@/lib/column-utils';
 import { effectiveDemRenderMode } from '@/lib/dem-render-mode';
 import { fillPatternFromPaint, fillPatternTint } from '@/lib/fill-pattern-preview';
 import { inferGeometryType } from '@/lib/geo-utils';
-import { isFolderGroupLayer } from '@/lib/layer-capabilities';
+import { isFolderGroupLayer, isTableLayer } from '@/lib/layer-capabilities';
 import { MAP_COLORS } from '@/lib/map-colors';
 import { expressionReadsColumn } from '@/lib/maplibre-expressions';
 import { parseStepOrInterpolate } from '@/lib/normalize-style-config';
@@ -44,6 +45,7 @@ interface LegendLayer {
   /** The viewer shape's column types. */
   column_info?: { name: string; type: string }[] | null;
   paint?: Record<string, unknown> | null;
+  layout?: Record<string, unknown> | null;
   /** The saved filter, which can keep every value from a `match`'s fallback colour. */
   filter?: unknown;
   opacity?: number | null;
@@ -60,6 +62,8 @@ export interface LegendSwatch {
   opacity: number;
   stroke: { color: string; width: number } | null;
   pattern: { id: string; tint: string | null } | null;
+  /** A line's dash pattern, in line widths as MapLibre reads it; null for a solid line. */
+  dash?: number[] | null;
 }
 
 /** One classification the map draws, as the legend lists it. */
@@ -75,6 +79,11 @@ export interface LegendClasses {
   items: { color: string; size?: number; label?: string; other?: boolean }[];
   /** Graduated class breaks; empty for categories. */
   breaks: number[];
+  /**
+   * For sizes that scale continuously with a column, the value each item's size
+   * is drawn at, in place of class breaks.
+   */
+  stops?: number[];
 }
 
 /** A heatmap's colours from low to high density, where each sits on the ramp, and how they blend. */
@@ -212,6 +221,16 @@ function patternOf(
   return id ? { id, tint: fillPatternTint(paint, builder) ?? null } : null;
 }
 
+/** The dash pattern the map draws for a line; legacy maps kept it in layout. */
+function lineDash(layer: LegendLayer): number[] | null {
+  const raw = layer.paint?.['line-dasharray'] ?? layer.layout?.['line-dasharray'];
+  // Imported styles wrap a constant array as ["literal", [...]].
+  const dash = Array.isArray(raw) && raw[0] === 'literal' ? raw[1] : raw;
+  return Array.isArray(dash) && dash.length > 0 && dash.every((v) => typeof v === 'number' && v >= 0)
+    ? (dash as number[])
+    : null;
+}
+
 function swatchFor(layer: LegendLayer, kind: LayerAdapter['type']): LegendSwatch | null {
   const paint = layer.paint ?? {};
   const opacity = layer.opacity ?? 1;
@@ -235,14 +254,17 @@ function swatchFor(layer: LegendLayer, kind: LayerAdapter['type']): LegendSwatch
         stroke: resolveMixedOutline(),
         pattern: patternOf(paint, builder),
       };
-    case 'line':
+    case 'line': {
+      const dash = lineDash(layer);
       return {
         fill: stringOrNull(resolveLinePaint(paint)['line-color']),
         fillOpacity: featureOpacity(paint, 'line'),
         opacity,
         stroke: null,
         pattern: null,
+        ...(dash ? { dash } : {}),
       };
+    }
     // A cluster's unclustered points and a symbol layer's swatch follow the circle rules.
     case 'circle':
     case 'cluster':
@@ -362,6 +384,8 @@ interface MatchClasses {
   fallback: string;
   /** Whether a null guard sends null features to the fallback before the match reads them. */
   guarded: boolean;
+  /** Whether arms compare values type-strictly, as a `case` of `==` tests does. */
+  strict: boolean;
 }
 
 /** The values one `match` arm lists, one label or an array of them; null for anything else. */
@@ -388,7 +412,165 @@ function matchClasses(value: unknown): MatchClasses | null {
     if (values === null || typeof color !== 'string') return null;
     arms.push({ values, color });
   }
-  return { column, input: match[1], arms, fallback, guarded: match !== value };
+  return { column, input: match[1], arms, fallback, guarded: match !== value, strict: false };
+}
+
+/** The column and literal an `==` condition compares, either way round; null for any other condition. */
+function equalityTest(condition: unknown): { column: string; value: string | number } | null {
+  if (!Array.isArray(condition) || condition.length !== 3 || condition[0] !== '==') return null;
+  const [, left, right] = condition;
+  const column = getColumn(left) ?? getColumn(right);
+  const value = getColumn(left) !== null ? right : left;
+  return column !== null && (typeof value === 'string' || typeof value === 'number') ? { column, value } : null;
+}
+
+/**
+ * A colour `case` whose every condition tests one column for equality with a
+ * literal, listed as a match lists it; null for any other value. The first
+ * condition for a value wins, so a later one for the same value draws nothing.
+ */
+function caseClasses(value: unknown): MatchClasses | null {
+  if (!Array.isArray(value) || value[0] !== 'case' || value.length < 4 || value.length % 2 === 1) return null;
+  const fallback = value[value.length - 1];
+  if (typeof fallback !== 'string') return null;
+  let column: string | null = null;
+  const arms: MatchClasses['arms'] = [];
+  for (let i = 1; i < value.length - 1; i += 2) {
+    const test = equalityTest(value[i]);
+    const color = value[i + 1];
+    if (test === null || typeof color !== 'string' || (column !== null && test.column !== column)) return null;
+    column = test.column;
+    if (!arms.some((arm) => arm.values.includes(test.value))) arms.push({ values: [test.value], color });
+  }
+  return column === null ? null : { column, input: ['get', column], arms, fallback, guarded: false, strict: true };
+}
+
+/** Colour categories from a `match` or from a `case` of equality tests on one column. */
+function colorCategories(value: unknown): MatchClasses | null {
+  return matchClasses(value) ?? caseClasses(value);
+}
+
+const FLIPPED: Record<string, string> = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '==': '==', '!=': '!=' };
+
+interface RuleTerm {
+  column: string;
+  op: string;
+  value: string | number | (string | number)[];
+}
+
+/**
+ * The tests a rule condition makes, from a comparison of a column with a literal
+ * (either way round), a literal `in`, or an `all` of them. Null guards drop out,
+ * since the legend names a class by the values it holds; null for any other condition.
+ */
+function ruleTerms(condition: unknown): RuleTerm[] | null {
+  if (!Array.isArray(condition)) return null;
+  const [op, left, right] = condition;
+  if (op === 'all') {
+    const terms: RuleTerm[] = [];
+    for (const part of condition.slice(1)) {
+      const inner = ruleTerms(part);
+      if (inner === null) return null;
+      terms.push(...inner);
+    }
+    return terms;
+  }
+  if (condition.length !== 3) return null;
+  // The column an `!= null` test reads: `null` against a column, or "null" against its `typeof`.
+  const guardedColumn = (side: unknown, other: unknown): string | null => {
+    if (side === null) return plainColumn(other);
+    return side === 'null' && Array.isArray(other) && other[0] === 'typeof' ? plainColumn(other[1]) : null;
+  };
+  const guarded = op === '!=' ? guardedColumn(right, left) ?? guardedColumn(left, right) : null;
+  if (guarded !== null) return [{ column: guarded, op: 'notnull', value: '' }];
+  if (op === 'in' && Array.isArray(right) && right[0] === 'literal' && Array.isArray(right[1])) {
+    const column = plainColumn(left);
+    return column !== null && right[1].length > 0 && right[1].every((v: unknown) => typeof v === 'string' || typeof v === 'number')
+      ? [{ column, op, value: right[1] }]
+      : null;
+  }
+  if (!(op in FLIPPED)) return null;
+  const forward = plainColumn(left);
+  const column = forward ?? plainColumn(right);
+  const value = forward !== null ? right : left;
+  if (column === null || (typeof value !== 'string' && typeof value !== 'number')) return null;
+  return [{ column, op: forward !== null ? op : FLIPPED[op], value }];
+}
+
+/** A rule's literal as text; float noise from a computed bound is rounded away. */
+function shown(value: unknown): string {
+  if (typeof value !== 'number') return String(value);
+  return Number.isInteger(value) ? String(value) : String(Number(value.toPrecision(15)));
+}
+
+/** What one column's tests in a rule say, as a class label; null when they don't pin down a readable one. */
+function columnLabel(terms: RuleTerm[]): string | null {
+  const only = (ops: string[]) => terms.filter((term) => ops.includes(term.op));
+  const [lower, upper, equal, unequal, listed] = [['>=', '>'], ['<', '<='], ['=='], ['!='], ['in']].map(only);
+  const exact = equal.length + unequal.length + listed.length;
+  if (terms.every((term) => term.op === 'notnull')) return '≠ null';
+  if (lower.length > 1 || upper.length > 1 || exact > 1 || (exact === 1 && lower.length + upper.length > 0)) return null;
+  if (equal.length) return shown(equal[0].value);
+  if (unequal.length) return `≠ ${shown(unequal[0].value)}`;
+  if (listed.length) return (listed[0].value as unknown[]).map(shown).join(', ');
+  if (lower.length && upper.length) return `${shown(lower[0].value)} – ${shown(upper[0].value)}`;
+  if (lower.length) return `${lower[0].op === '>=' ? '≥' : '>'} ${shown(lower[0].value)}`;
+  return upper.length ? `${upper[0].op === '<=' ? '≤' : '<'} ${shown(upper[0].value)}` : null;
+}
+
+/**
+ * A colour `case` of rules, one class per arm in arm order and then the fallback,
+ * each named from its condition ("10 – 20", "≥ 50", "type: park"). Null when an
+ * arm's colour isn't a plain colour or its condition isn't a comparison the legend can word.
+ * The fallback is left out when the layer's filter keeps only the features an arm matches.
+ */
+function ruleClasses(value: unknown, layer: LegendLayer, config: StyleConfig): LegendClasses | null {
+  if (!Array.isArray(value) || value[0] !== 'case' || value.length < 4 || value.length % 2 === 1) return null;
+  const fallback = value[value.length - 1];
+  if (typeof fallback !== 'string') return null;
+  const arms: { terms: RuleTerm[]; color: string; condition: unknown }[] = [];
+  const seen = new Set<string>();
+  for (let i = 1; i < value.length - 1; i += 2) {
+    const all = ruleTerms(value[i]);
+    const color = value[i + 1];
+    if (all === null || all.length === 0 || typeof color !== 'string') return null;
+    // A null guard says something only on a column the rule tests no other way.
+    const tested = new Set(all.filter((term) => term.op !== 'notnull').map((term) => term.column));
+    const terms = all.filter((term) => term.op !== 'notnull' || !tested.has(term.column));
+    // The first arm for a condition wins, so a later one draws nothing.
+    const key = JSON.stringify(value[i]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    arms.push({ terms, color, condition: value[i] });
+  }
+  const columns = [...new Set(arms.flatMap((arm) => arm.terms.map((term) => term.column)))];
+  const items: LegendClasses['items'] = [];
+  for (const { terms, color } of arms) {
+    const parts: string[] = [];
+    for (const column of [...new Set(terms.map((term) => term.column))]) {
+      const text = columnLabel(terms.filter((term) => term.column === column));
+      if (text === null) return null;
+      parts.push(columns.length === 1 ? text : `${displayColumn(column)}: ${text}`);
+    }
+    items.push({ color, label: parts.join(' & ') });
+  }
+  const conditions = new Set(arms.map((arm) => JSON.stringify(arm.condition)));
+  // Whether every feature a filter admits matches an arm: an `any` needs all its branches to, an `all` one of its conjuncts.
+  const onlyRules = (filter: unknown): boolean => {
+    if (filter == null) return false;
+    if (conditions.has(JSON.stringify(filter))) return true;
+    if (!Array.isArray(filter)) return false;
+    if (filter[0] === 'any') return filter.length > 1 && filter.slice(1).every(onlyRules);
+    return filter[0] === 'all' && filter.slice(1).some(onlyRules);
+  };
+  if (!onlyRules(layer.filter) && !isTransparentColor(fallback)) items.push({ color: fallback, other: true });
+  return {
+    mode: 'categorical',
+    target: 'color',
+    title: columns.length === 1 ? colorTitle(config, columns[0]) : '',
+    items,
+    breaks: [],
+  };
 }
 
 /**
@@ -430,8 +612,9 @@ function isNumberAccessor(value: unknown, column: string): boolean {
 }
 
 /**
- * The values a layer filter lets through on `column`, from an `==` or a literal
- * `in` on it, alone or inside `all`; null when the filter names none.
+ * The values a layer filter lets through on `column`, from an `==` (either way
+ * round) or a literal `in` on it, alone or inside `all` or `any`; null when the
+ * filter names none.
  */
 function filteredValues(
   filter: unknown,
@@ -449,11 +632,18 @@ function filteredValues(
       .filter((limit): limit is unknown[] => limit !== null);
     return limits.length > 0 ? limits.reduce((kept, limit) => kept.filter((value) => limit.includes(value))) : null;
   }
+  if (op === 'any') {
+    // Each branch must name its values, or a branch that names none lets every value through.
+    const limits = filter.slice(1).map((entry) => filteredValues(entry, column, numeric, excludesNull));
+    return limits.length > 0 && limits.every((limit) => limit !== null) ? [...new Set(limits.flat())] : null;
+  }
   if (filter.length !== 3) return null;
   if (numeric && op === '==' && typeof operand === 'number' && isNumberAccessor(input, column)) {
     // MapLibre turns a null into 0 before any fallback, so a zero comparison admits null.
     return operand === 0 && !excludesNull ? [0, null] : [operand];
   }
+  const test = equalityTest(filter);
+  if (test !== null && test.column === column) return [test.value];
   if (getColumn(input) !== column) return null;
   if (op === '==' && isLiteral(operand)) return [operand];
   if (op === 'in' && Array.isArray(operand) && operand[0] === 'literal' && Array.isArray(operand[1])) return operand[1];
@@ -467,6 +657,20 @@ function columnIsNumeric(layer: LegendLayer, column: string): boolean {
 }
 
 /**
+ * The stored category for each of a `case`'s values, in arm order. `==` tells 1
+ * from "1", but a client may store every value as a string, so a category of
+ * the same type wins, then one that reads the same, and each labels one arm.
+ */
+function strictLabels(stored: NonNullable<StyleConfig['categories']>) {
+  const unused = [...stored];
+  return (value: string | number) => {
+    const exact = unused.findIndex((category) => category.value === value);
+    const index = exact >= 0 ? exact : unused.findIndex((category) => String(category.value) === String(value));
+    return index >= 0 ? unused.splice(index, 1)[0] : undefined;
+  };
+}
+
+/**
  * Categories from a colour `match`: each arm, then its fallback when a value the
  * filter lets through reaches it. Stored categories on its column lend their
  * labels, and one that no arm lists, in the fallback's colour, names the fallback.
@@ -475,9 +679,10 @@ function categoricalClasses(match: MatchClasses, config: StyleConfig, layer: Leg
   const stored = config.column === match.column && Array.isArray(config.categories) ? config.categories : [];
   // A paint that coerces its input matches a stored value of another type.
   const isListed = (value: unknown) => match.arms.some((arm) => arm.values.some((armValue) => String(armValue) === String(value)));
+  const labelOf = match.strict ? strictLabels(stored) : (value: string | number) => stored.find((category) => String(category.value) === String(value));
   const items: LegendClasses['items'] = match.arms.map(({ values, color }) => ({
     color,
-    label: values.map((value) => stored.find((category) => String(category.value) === String(value))?.label ?? String(value)).join(', '),
+    label: values.map((value) => labelOf(value)?.label ?? String(value)).join(', '),
   }));
   const allowed = filteredValues(layer.filter, match.column, columnIsNumeric(layer, match.column));
   const reachesFallback = allowed === null || allowed.some((value) => {
@@ -504,6 +709,17 @@ function sizeSteps(value: unknown): { sizes: number[]; breaks: number[]; column:
   return { sizes: parsed.values as number[], breaks: parsed.breaks, column };
 }
 
+/** The sizes at the stops of a size `interpolate` on a column the legend can name, null guard or not. */
+function sizeStops(value: unknown): { sizes: number[]; stops: number[]; column: string } | null {
+  const ramp = unwrapNullGuard(value);
+  if (!Array.isArray(ramp) || ramp[0] !== 'interpolate' || ramp.length < 7 || ramp.length % 2 === 0) return null;
+  const column = plainColumn(ramp[2]);
+  const stops = ramp.filter((_, i) => i >= 3 && i % 2 === 1);
+  const sizes = ramp.filter((_, i) => i >= 4 && i % 2 === 0);
+  const numeric = (values: unknown[]): values is number[] => values.every((v) => typeof v === 'number');
+  return column !== null && numeric(stops) && numeric(sizes) ? { sizes, stops, column } : null;
+}
+
 /** The size property, and its class target, of each kind that can size features by data. */
 const SIZE_PAINT: Partial<Record<LayerAdapter['type'], { property: string; target: 'radius' | 'width' }>> = {
   circle: { property: 'circle-radius', target: 'radius' },
@@ -516,6 +732,8 @@ interface SizeClasses {
   column: string;
   sizes: number[];
   breaks: number[];
+  /** The column values a continuous size draws its sizes at; absent for classes. */
+  stops?: number[];
   /** The size paint the classes come from, or stand in for. */
   expression: unknown;
   /** False for stored classes the paint reads in a way the legend can't list. */
@@ -529,6 +747,8 @@ function sizeClassesFor(kind: LayerAdapter['type'], paint: Record<string, unknow
   const expression = paint[size.property];
   const steps = sizeSteps(expression);
   if (steps) return { target: size.target, ...steps, expression, painted: true };
+  const ramp = sizeStops(expression);
+  if (ramp) return { target: size.target, ...ramp, breaks: [], expression, painted: true };
   // Sizes that also scale with zoom have no one size per class, so the stored
   // classes stand in, unchecked, while the paint reads their column.
   const { column, sizes } = config;
@@ -547,12 +767,34 @@ function lineColor(linePaint: Record<string, unknown>): unknown {
   return linePaint['line-gradient'] ?? linePaint['line-color'];
 }
 
-/** The colour a layer's features draw with; for a mixed layer, the one its fills, lines and points share, if any. */
-function drawnColor(paint: Record<string, unknown>, kind: LayerAdapter['type'], geometry: string | null): unknown {
+/**
+ * The branch `['case', ['==', ['geometry-type'], type], branch, otherwise]` takes
+ * for every feature of a layer whose stored geometry is of another family than
+ * `type`; any other value as it is, including when no geometry is stored.
+ */
+function unwrapGeometryTest(value: unknown, geometry: string | null): unknown {
+  if (!Array.isArray(value) || value[0] !== 'case' || value.length !== 4) return value;
+  const [, test, , otherwise] = value;
+  const family = classifyGeometry(geometry);
+  const testsOtherFamily = Array.isArray(test) && test.length === 3 && test[0] === '=='
+    && isExpression(test[1], 'geometry-type') && typeof test[2] === 'string'
+    && family !== 'other' && classifyGeometry(test[2]) !== family;
+  return testsOtherFamily ? otherwise : value;
+}
+
+/**
+ * The colour a layer's features draw with; for a mixed layer, the one its fills,
+ * lines and points share, if any. A geometry inferred from the paint alone can't
+ * rule out features of another family, so only a stored one settles a geometry test.
+ */
+function drawnColor(layer: LegendLayer, kind: LayerAdapter['type']): unknown {
+  const paint = layer.paint ?? {};
+  const stored = layer.dataset_geometry_type ?? layer.geometry_type ?? null;
+  const geometry = inferGeometryType(paint, stored);
   if (kind !== 'mixed') {
     const property = getColorProperty(geometry);
-    if (property === 'line-color') return lineColor(paint);
-    return property === 'fill-color' ? fillColor(paint) : paint[property];
+    if (property === 'line-color') return unwrapGeometryTest(lineColor(paint), stored);
+    return unwrapGeometryTest(property === 'fill-color' ? fillColor(paint) : paint[property], stored);
   }
   const [fill, ...others] = [
     fillColor(resolveMixedFillPaint(paint)),
@@ -562,12 +804,17 @@ function drawnColor(paint: Record<string, unknown>, kind: LayerAdapter['type'], 
   return others.every((color) => JSON.stringify(color) === JSON.stringify(fill)) ? fill : undefined;
 }
 
-/** A colour classification's title: the stored colour label for it, else the stored column's size label, else the column. */
+/**
+ * A colour classification's title: the stored colour label for it, else the size
+ * label of a size classification on the same column, else the column.
+ */
 function colorTitle(config: StyleConfig, column: string): string {
   const storedColumn = config.column === column;
+  const sizeClassified = config.target === 'radius' || config.target === 'width';
   // A size classification's colour label names its colours whichever column they read.
-  if (config.colorLabel && (storedColumn || config.target === 'radius' || config.target === 'width')) return config.colorLabel;
-  return (storedColumn ? config.sizeLabel : undefined) ?? displayColumn(column);
+  if (config.colorLabel && (storedColumn || sizeClassified)) return config.colorLabel;
+  // A colour classification's size label names its sizes, which may read another column.
+  return (storedColumn && sizeClassified ? config.sizeLabel : undefined) ?? displayColumn(column);
 }
 
 // Symbol icons, heatmaps and rasters draw none of the vector colour or size classes.
@@ -585,20 +832,21 @@ function classesFor(
   if (!CLASSED_KINDS.has(kind)) return null;
   const config = layer.style_config ?? {};
   const paint = layer.paint ?? {};
-  const color = drawnColor(paint, kind, inferGeometryType(paint, layer.dataset_geometry_type ?? layer.geometry_type));
-  const match = matchClasses(color);
+  const color = drawnColor(layer, kind);
+  const match = colorCategories(color);
   const steps = match ? null : colorSteps(color);
   // Colour steps on zoom or a transformed input have no column, and list nothing.
   const listed = steps?.column ? { ...steps, column: steps.column } : null;
+  const rules = match || listed ? null : ruleClasses(color, layer, config);
   const colors: LegendClasses | null = match
     ? categoricalClasses(match, config, layer, colorTitle(config, match.column))
-    : listed && {
+    : rules ?? (listed && {
       mode: 'graduated',
       target: 'color',
       title: colorTitle(config, listed.column),
       items: listed.colors.map((stepColor) => ({ color: stepColor })),
       breaks: listed.breaks,
-    };
+    });
   const sized = sizeClassesFor(kind, paint, config);
   if (!sized) return colors && [colors];
   // A colour step on the size column at the size breaks, over sizes that step there
@@ -608,12 +856,15 @@ function classesFor(
     && (sized.painted || sizeStepsMatch(sized.expression, sized.column, sized.breaks));
   // A ramp's first colour stands in for the sizes; one category's colour would claim them all.
   const sizeColor = listed?.colors[0] ?? swatch?.fill ?? MAP_COLORS.fallback;
+  // A colour classification's size label names its sizes whichever column they read.
+  const sizeLabelled = sized.column === config.column || (config.target !== 'radius' && config.target !== 'width');
   const sizes: LegendClasses = {
     mode: 'graduated',
     target: sized.target,
-    title: (sized.column === config.column ? config.sizeLabel : undefined) ?? displayColumn(sized.column),
+    title: (sizeLabelled ? config.sizeLabel : undefined) ?? displayColumn(sized.column),
     items: sized.sizes.map((size, i) => ({ color: (colorsEachSize ? listed.colors[i] : undefined) ?? sizeColor, size })),
     breaks: sized.breaks,
+    ...(sized.stops ? { stops: sized.stops } : {}),
   };
   return colors && !colorsEachSize ? [sizes, colors] : [sizes];
 }
@@ -750,14 +1001,15 @@ function clusterFor(layer: LegendLayer, kind: LayerAdapter['type']): LegendFacts
 /**
  * The colour the map's categorical paint gives each value of its column, read
  * from the paint itself; null when the layer isn't coloured by a `match` on a
- * column. A value no arm lists takes the fallback colour, as the map draws it.
+ * column or a `case` of equality tests on one. A value no arm lists takes the
+ * fallback colour, as the map draws it. A table layer keeps its colours, which
+ * its charts use although the map draws nothing for it.
  */
 export function categoryColors(layer: LegendLayer): { column: string; colorOf: (value: unknown) => string | undefined } | null {
-  if (!legendFacts(layer)) return null;
+  if (isFolderGroupLayer(layer) || isDemTerrainVisualSuppressed(layer)) return null;
   const kind = drawsAs(layer);
   if (!CLASSED_KINDS.has(kind)) return null;
-  const paint = layer.paint ?? {};
-  const match = matchClasses(drawnColor(paint, kind, inferGeometryType(paint, layer.dataset_geometry_type ?? layer.geometry_type)));
+  const match = colorCategories(drawnColor(layer, kind));
   if (!match) return null;
   return {
     column: match.column,
@@ -774,12 +1026,13 @@ export function categoryColors(layer: LegendLayer): { column: string; colorOf: (
 
 /**
  * Legend facts for one saved layer, or null when the map draws nothing for it.
- * Folder rows copy their first child's fields but render nothing, and a DEM in
- * terrain mode shapes the terrain mesh instead of drawing a layer. `drawn` is
+ * Folder rows copy their first child's fields but render nothing, a table has no
+ * geometry, and a DEM in terrain mode shapes the terrain mesh instead of drawing
+ * a layer. `drawn` is
  * what the map drew the layer as; without it the facts follow the saved style.
  */
 export function legendFacts(layer: LegendLayer, drawn?: DrawnLayer): LegendFacts | null {
-  if (isFolderGroupLayer(layer) || isDemTerrainVisualSuppressed(layer)) return null;
+  if (isFolderGroupLayer(layer) || isTableLayer(layer) || isDemTerrainVisualSuppressed(layer)) return null;
   const kind = drawn?.drawsAs ?? drawsAs(layer);
   const swatch = swatchFor(layer, kind);
   return {

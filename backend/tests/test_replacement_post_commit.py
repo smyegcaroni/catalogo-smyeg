@@ -24,9 +24,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.modules.catalog.datasets.domain.models import Dataset, Record
 from app.platform.dataset_origin import (
+    KEEP,
+    SourceBinding,
     build_origin_ref,
-    set_dataset_origin,
-    set_postgis_origin,
+    restamp,
 )
 from app.platform.jobs.models import PUBLISH_FOLLOWUPS_FIELD, IngestJob
 from app.platform.refresh.models import DatasetRefreshRun
@@ -296,13 +297,16 @@ async def _service_replacement(
         source_filename="parcels",
         column_info=[{"name": "name", "type": "text"}],
     )
-    set_dataset_origin(
+    restamp(
         dataset,
-        "service",
-        uri=f"{_WFS_BASE}/topp:parcels",
-        service_type="wfs",
-        url=_WFS_BASE,
-        layer_id="topp:parcels",
+        SourceBinding.service(
+            "wfs",
+            url=_WFS_BASE,
+            layer_id="topp:parcels",
+            enriched_uri=f"{_WFS_BASE}/topp:parcels",
+        ),
+        contacted_at=None,
+        refreshed_at=KEEP,
     )
     await _create_point_table(session, table, "before")
     job = await _seed_job_and_run(
@@ -509,7 +513,12 @@ async def _postgis_replacement(
         source_format=None,
         source_filename=None,
     )
-    set_postgis_origin(dataset, table, schema="data")
+    restamp(
+        dataset,
+        SourceBinding.postgis(table, schema="data"),
+        contacted_at=None,
+        refreshed_at=KEEP,
+    )
     await session.commit()
     job = await _seed_job_and_run(
         session, dataset_id=dataset.id, created_by=admin_id, origin_kind="postgis"
@@ -687,7 +696,7 @@ def storage(tmp_path, monkeypatch) -> LocalStorageProvider:
     provider = LocalStorageProvider(str(tmp_path / "objects"))
     for target in (
         "app.platform.storage.get_storage",
-        "app.processing.ingest.tasks_common.get_storage",
+        "app.processing.ingest.tasks_quicklook.get_storage",
         "app.processing.ingest.tasks_staging.get_storage",
     ):
         monkeypatch.setattr(target, lambda: provider, raising=True)
@@ -1594,6 +1603,7 @@ async def test_a_cancel_after_the_publishing_commit_keeps_the_publication(
 
     async def _stall(*args, **kwargs):
         purging.set()
+        # test-wait: stands in for a stalled post-commit step; the test cancels it
         await asyncio.sleep(30)
 
     with (
@@ -1630,3 +1640,63 @@ async def test_a_vector_replacement_purges_its_tiles_after_the_commit(
         await replacement.run()
 
     assert seen == [(replacement.live_table, "complete")]
+
+
+@pytest.mark.parametrize("kind", ["file", "service"])
+async def test_a_replacement_clears_the_feature_id_flag(replace, kind: str) -> None:
+    """Publishing a replacement table clears the feature id flag the replaced relation carried."""
+    import app.core.db as db_module
+
+    replacement = await replace(kind)
+    async with db_module.async_session() as session:
+        await session.execute(
+            update(Dataset)
+            .where(Dataset.id == replacement.dataset_id)
+            .values(feature_id_issue="feature_ids_repeat")
+        )
+        await session.commit()
+
+    with _quiet_embedding():
+        await replacement.run()
+
+    await _assert_settled_published(replacement)
+    assert (
+        await _fresh_scalar(
+            select(Dataset.feature_id_issue).where(Dataset.id == replacement.dataset_id)
+        )
+        is None
+    )
+
+
+async def test_a_replacement_clears_a_flag_written_while_it_staged(replace) -> None:
+    """A feature id flag committed after the publication loaded the dataset is still cleared."""
+    import app.core.db as db_module
+    from app.processing.ingest import publication
+
+    replacement = await replace("file")
+    take = publication._take_catalog_rows
+
+    async def _flag_then_take(session, strategy, dataset):
+        async with db_module.async_session() as other:
+            await other.execute(text("SET LOCAL lock_timeout = '5s'"))
+            await other.execute(
+                update(Dataset)
+                .where(Dataset.id == replacement.dataset_id)
+                .values(feature_id_issue="feature_ids_repeat")
+            )
+            await other.commit()
+        await take(session, strategy, dataset)
+
+    with (
+        _quiet_embedding(),
+        patch.object(publication, "_take_catalog_rows", _flag_then_take),
+    ):
+        await replacement.run()
+
+    await _assert_settled_published(replacement)
+    assert (
+        await _fresh_scalar(
+            select(Dataset.feature_id_issue).where(Dataset.id == replacement.dataset_id)
+        )
+        is None
+    )

@@ -15,6 +15,10 @@ export const INTERNAL_FAILURE_REASON = 'internal_error';
 const FIXED_FAILURE_CODE_KEYS: Record<string, `errors.${string}`> = {
   abandoned: 'errors.jobFailureRefreshAbandoned',
   analysis_worker_shutdown: 'errors.jobFailureAnalysisWorkerShutdown',
+  arcgis_layer_too_large: 'errors.jobFailureArcgisLayerTooLarge',
+  arcgis_wfs_count_unavailable: 'errors.jobFailureArcgisWfsCountUnavailable',
+  arcgis_wfs_repeated: 'errors.jobFailureArcgisWfsRepeated',
+  arcgis_wfs_short: 'errors.jobFailureArcgisWfsShort',
   backfill_failed: 'errors.jobFailureBackfillFailed',
   backfill_not_queued: 'errors.jobFailureBackfillNotQueued',
   backfill_settle_failed: 'errors.jobFailureBackfillSettleFailed',
@@ -23,28 +27,129 @@ const FIXED_FAILURE_CODE_KEYS: Record<string, `errors.${string}`> = {
   credential_over_http: 'errors.jobFailureCredentialOverHttp',
   dataset_deleted: 'errors.jobFailureDatasetDeleted',
   dispatch_interrupted: 'errors.jobFailureDispatchInterrupted',
+  duplicate_source: 'errors.jobFailureDuplicateSource',
+  geometry_columns_missing: 'errors.reuploadGeometryColumnsMissing',
+  geometry_columns_not_found: 'errors.jobFailureGeometryColumnsNotFound',
+  geometry_wkt_invalid: 'errors.jobFailureGeometryWktInvalid',
+  geometry_wkt_invalid_wgs84: 'errors.jobFailureGeometryWktInvalidWgs84',
+  geometry_wkt_malformed: 'errors.jobFailureGeometryWktMalformed',
+  geometry_wkt_mixed_dimensions: 'errors.jobFailureGeometryWktMixedDimensions',
+  geometry_xy_not_finite: 'errors.jobFailureGeometryXyNotFinite',
+  geometry_xy_not_numeric: 'errors.jobFailureGeometryXyNotNumeric',
+  geometry_xy_outside_wgs84: 'errors.jobFailureGeometryXyOutsideWgs84',
   missing_crs: 'errors.jobFailureMissingCrs',
+  missing_crs_database: 'errors.jobFailureMissingCrsDatabase',
   missing_crs_raster: 'errors.jobFailureMissingCrsRaster',
   missing_crs_reupload: 'errors.jobFailureMissingCrsReupload',
+  mixed_srid_database: 'errors.jobFailureMixedSridDatabase',
   pointcloud_decode_failed: 'errors.uploadPointCloudDecodeFailed',
   pointcloud_invalid: 'errors.uploadPointCloudInvalid',
   pointcloud_no_crs: 'errors.uploadPointCloudNoCrs',
   pointcloud_not_copc: 'errors.uploadPointCloudNotCopc',
+  public_visibility_restricted: 'errors.jobFailurePublicVisibilityRestricted',
+  raster_multiple_images: 'errors.jobFailureRasterMultipleImages',
+  raster_too_large: 'errors.uploadRasterTooLarge',
+  refresh_origin_unsupported: 'errors.jobFailureRefreshOriginUnsupported',
+  registered_table_reupload_unsupported: 'errors.reuploadRegisteredTableUnsupported',
   review_required: 'errors.jobFailureReviewRequired',
   scheduled_claim_expired: 'errors.jobFailureScheduledClaimExpired',
   scheduled_execution_timeout: 'errors.jobFailureScheduledExecutionTimeout',
   scheduled_job_missing: 'errors.jobFailureScheduledJobMissing',
+  service_auth_refused: 'errors.serviceAuthRefused',
+  service_empty_page: 'errors.serviceEmptyPage',
+  service_error: 'errors.serviceAnsweredError',
+  source_count_mismatch: 'errors.jobFailureSourceCountMismatch',
   stale_never_committed: 'errors.jobFailureStaleNeverCommitted',
   stale_never_queued: 'errors.jobFailureStaleNeverQueued',
   upload_abandoned: 'errors.jobFailureUploadAbandoned',
   user_cancelled: 'errors.jobFailureUserCancelled',
+  vrt_member_band_count_differs: 'errors.jobFailureVrtMemberBandCountDiffers',
+  vrt_member_below_one_pixel: 'errors.jobFailureVrtMemberBelowOnePixel',
+  vrt_member_color_interpretation_differs: 'errors.jobFailureVrtMemberColorInterpretationDiffers',
+  vrt_member_color_table_differs: 'errors.jobFailureVrtMemberColorTableDiffers',
+  vrt_member_crs_differs: 'errors.jobFailureVrtMemberCrsDiffers',
+  vrt_member_data_type_differs: 'errors.jobFailureVrtMemberDataTypeDiffers',
+  vrt_member_not_north_up: 'errors.jobFailureVrtMemberNotNorthUp',
+  vrt_member_rejected: 'errors.jobFailureVrtMemberRejected',
+  vrt_member_unreadable: 'errors.jobFailureVrtMemberUnreadable',
+  wfs_short: 'errors.jobFailureWfsShort',
   worker_lost: 'errors.jobFailureWorkerLost',
 };
 
-/** A fixed reason's sentence in the reader's language, or undefined for any other code. */
-export function fixedFailureReason(code: string | null | undefined): string | undefined {
+/**
+ * The server's sentences that carry values (`GEOMETRY_BUILD_SENTENCES` in
+ * backend/app/core/geometry_build_errors.py and the `FixedReason` templates the
+ * backend fills in, `{name}` there, `{{name}}` here), so the values can be read
+ * back out of a stored reason.
+ */
+const FIXED_FAILURE_SENTENCES: Record<string, string> = {
+  geometry_columns_missing:
+    "The replacement lacks the columns this dataset's geometry is built from ({{columns}}), so nothing was changed. Add them to the file, or import the file as a new dataset instead.",
+  geometry_columns_not_found:
+    "The file has no column named {{columns}}, so no geometry was built. Choose columns the file has.",
+  geometry_xy_not_numeric: "{{rows}} row(s) contain X/Y values that are not numbers",
+  geometry_xy_outside_wgs84: "{{rows}} row(s) contain X/Y coordinates outside EPSG:4326 ranges",
+  geometry_xy_not_finite: "{{rows}} row(s) contain X/Y coordinates outside finite values",
+  geometry_wkt_invalid_wgs84:
+    "{{rows}} row(s) contain invalid WKT geometry or coordinates outside EPSG:4326 ranges",
+  geometry_wkt_invalid: "{{rows}} row(s) contain invalid WKT geometry or coordinates outside finite values",
+  geometry_wkt_mixed_dimensions:
+    "The WKT column mixes coordinate dimensions ({{dimensions}}), so no geometry was built. Give every row the same dimensions.",
+  arcgis_layer_too_large:
+    "The ArcGIS layer reports {{count}} features, more than an import can hold ({{limit}}).",
+  raster_multiple_images:
+    "The file holds {{images}} images (TIFF pages, a thumbnail page included, or subdatasets), so it was not imported: save each image you need as its own file and upload it on its own.",
+  raster_too_large:
+    "The raster is {{size_mb}} MB uncompressed, from its declared width, height, bands and data type, which is more than the {{limit_mb}} MB this server accepts, so it was not imported.",
+  vrt_member_band_count_differs:
+    "The VRT was not built: member {{first}} has a different number of bands from member(s) {{members}}.",
+  vrt_member_below_one_pixel:
+    "The VRT was not built: member(s) {{members}} would be left out of it, as a member smaller than one pixel at the chosen resolution is.",
+  vrt_member_color_interpretation_differs:
+    "The VRT was not built: member {{first}} has a different band color interpretation from member(s) {{members}}.",
+  vrt_member_color_table_differs:
+    "The VRT was not built: member {{first}} has a different color table from member(s) {{members}}.",
+  vrt_member_crs_differs:
+    "The VRT was not built: member {{first}} has a different coordinate reference system from member(s) {{members}}.",
+  vrt_member_data_type_differs:
+    "The VRT was not built: member {{first}} has a different band data type from member(s) {{members}}.",
+  vrt_member_not_north_up:
+    "The VRT was not built: member(s) {{members}} are not georeferenced north-up without rotation, as every member of a mosaic must be.",
+  vrt_member_rejected:
+    "The VRT was not built: member(s) {{members}} can't be combined with member {{first}}.",
+  vrt_member_unreadable:
+    "The VRT was not built: member(s) {{members}} could not be opened.",
+};
+
+/** The values ``template`` names, read out of ``reason``, or undefined when it doesn't match. */
+function readSentenceValues(template: string, reason: string): Record<string, string> | undefined {
+  const names: string[] = [];
+  const pattern = template
+    .split(/\{\{(\w+)\}\}/)
+    .map((part, index) => {
+      if (index % 2 === 0) return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      names.push(part);
+      return '([\\s\\S]*)';
+    })
+    .join('');
+  const match = new RegExp(`^${pattern}$`).exec(reason);
+  return match ? Object.fromEntries(names.map((name, index) => [name, match[index + 1]])) : undefined;
+}
+
+/**
+ * A fixed reason's sentence in the reader's language, or undefined for any
+ * other code and for a sentence whose values can't be read from ``reason``.
+ */
+export function fixedFailureReason(
+  code: string | null | undefined,
+  reason?: string,
+): string | undefined {
   const key = code ? FIXED_FAILURE_CODE_KEYS[code] : undefined;
-  return key ? (i18n.t(key, { ns: 'common' }) as string) : undefined;
+  if (!key || !code) return undefined;
+  const template = FIXED_FAILURE_SENTENCES[code];
+  if (!template) return i18n.t(key, { ns: 'common' }) as string;
+  const values = reason === undefined ? undefined : readSentenceValues(template, reason);
+  return values ? (i18n.t(key, { ns: 'common', ...values }) as string) : undefined;
 }
 
 /**
@@ -58,6 +163,7 @@ export function describeFailureReason(
   code?: string | null,
 ): string {
   return (
-    fixedFailureReason(code) ?? (reason === INTERNAL_FAILURE_REASON ? localizedFallback : reason)
+    fixedFailureReason(code, reason) ??
+    (reason === INTERNAL_FAILURE_REASON ? localizedFallback : reason)
   );
 }

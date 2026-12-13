@@ -37,9 +37,10 @@ from app.modules.catalog.maps.service import (
     validate_public_visibility,
     with_attribute_display,
 )
-from app.modules.catalog.maps.sharing import can_read_every_map_dataset
+from app.modules.catalog.maps.sharing import StoredImage, readable_stored_images
 from app.modules.catalog.maps.dashboard import render_dashboard
 from app.modules.catalog.maps.style_json import project_terrain_config
+from app.modules.catalog.write_recheck import expect_dataset_read
 from app.platform.extensions import get_permission_extension
 from app.platform.extensions.reader_theme import current_reader_theme
 from app.platform.http.ranges import stored_object_response
@@ -267,19 +268,21 @@ async def _reject_non_public_datasets(
 
 
 async def _stored_image_cache_control(
-    db: AsyncSession, map_obj: Map, user: Identity | None
+    db: AsyncSession, map_obj: Map, user: Identity | None, image: StoredImage
 ) -> str | None:
     """Cache-Control for a map's stored thumbnail or OG image; None withholds it.
 
     A stored image can't leave out a layer the way live map responses do, so
-    it goes only to a caller who can read every dataset the map draws. It is
-    publicly cacheable only when an anonymous caller could read them all too,
-    and every use is revalidated, since narrowing a dataset withholds it.
+    it goes only to a caller who can read every dataset the map draws, and
+    only while the map draws the set that image was captured from. It is
+    publicly cacheable only when an anonymous caller could read it too, and
+    every use is revalidated, since narrowing a dataset or changing layers
+    withholds it.
     """
-    if not await can_read_every_map_dataset(db, map_obj, user):
+    if image not in await readable_stored_images(db, map_obj, user):
         return None
     if map_obj.visibility in ANONYMOUS_MAP_VISIBILITIES and (
-        user is None or await can_read_every_map_dataset(db, map_obj, None)
+        user is None or image in await readable_stored_images(db, map_obj, None)
     ):
         return "public, no-cache"
     return "private, no-cache"
@@ -287,11 +290,11 @@ async def _stored_image_cache_control(
 
 async def _stored_images_readable(
     db: AsyncSession, map_obj: Map, user: Identity | None
-) -> bool:
-    """Whether the image routes would serve ``user`` the map's stored images."""
+) -> frozenset[str]:
+    """The stored images, by column, the image routes would serve ``user``."""
     if not (map_obj.thumbnail_uri or map_obj.og_image_uri):
-        return False
-    return await can_read_every_map_dataset(db, map_obj, user)
+        return frozenset()
+    return await readable_stored_images(db, map_obj, user)
 
 
 async def _stored_image_response(
@@ -342,14 +345,14 @@ def _build_map_response(
     *,
     include_notes: bool,
     terrain_dataset_ids: set[str] | None = None,
-    stored_images_readable: bool = False,
+    stored_images_readable: frozenset[str] = frozenset(),
 ) -> MapResponse:
     """Build the map response.
 
     Notes are private to the map's owner and administrators, so pass
     ``include_notes`` only for one of them.
 
-    The thumbnail and OG image URLs are set only with
+    The thumbnail and OG image URLs are set only for the columns in
     ``stored_images_readable`` (see ``_stored_images_readable``).
 
     ``terrain_dataset_ids`` is for reads filtered by what the caller may see:
@@ -361,11 +364,10 @@ def _build_map_response(
     if terrain_dataset_ids is not None:
         terrain_config = project_terrain_config(terrain_config, terrain_dataset_ids)
     thumbnail_url = og_image_url = None
-    if stored_images_readable:
-        if map_obj.thumbnail_uri:
-            thumbnail_url = f"/maps/{map_obj.id}/thumbnail/"
-        if map_obj.og_image_uri:
-            og_image_url = f"/maps/{map_obj.id}/og-image/"
+    if "thumbnail_uri" in stored_images_readable:
+        thumbnail_url = f"/maps/{map_obj.id}/thumbnail/"
+    if "og_image_uri" in stored_images_readable:
+        og_image_url = f"/maps/{map_obj.id}/og-image/"
     return MapResponse(
         id=map_obj.id,
         name=map_obj.name,
@@ -384,6 +386,7 @@ def _build_map_response(
         dashboard_config=render_dashboard(
             map_obj.dashboard_config, [layer.id for layer in layers]
         ),
+        bookmarks=map_obj.bookmarks or [],
         visibility=map_obj.visibility,
         thumbnail_url=thumbnail_url,
         og_image_url=og_image_url,
@@ -463,6 +466,10 @@ async def _readable_terrain(
     Otherwise this answers 403, or returns None with ``refuse=False``. A DEM
     that doesn't exist is treated the same way, so the answer doesn't tell the
     caller whether a dataset it can't read exists.
+
+    The DEM's row is not held. A refusing caller's write is judged on it
+    again once it has waited on the rows it changes; a caller that passes
+    ``refuse=False`` calls this after that wait instead.
     """
     if isinstance(terrain_config, dict):
         dem_id = terrain_config.get("source_dataset_id")
@@ -478,10 +485,16 @@ async def _readable_terrain(
     if parsed is not None and parsed in await bulk_check_dataset_access(
         db, [parsed], user, await get_user_roles(db, user)
     ):
+        if refuse:
+            expect_dataset_read(db, user, [parsed], _terrain_refusal)
         return terrain_config
     if not refuse:
         return None
-    raise HTTPException(
+    raise _terrain_refusal({parsed} if parsed is not None else set())
+
+
+def _terrain_refusal(dataset_ids: set[uuid.UUID]) -> Exception:
+    return HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Cannot access the terrain dataset",
     )

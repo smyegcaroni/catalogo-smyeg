@@ -18,12 +18,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.geo import seam_extent_wkt_for_table
+from app.platform.relation_columns import relation_columns
 from app.platform.timestamptz_text import utc_timestamptz_text
-from app.processing.ingest.metadata_sql import (
-    _qtable,
-    _sql_quote_ident,
-    _validate_table_name,
-)
+from app.platform.sql_text import quote_ident_for_text
+from app.processing.ingest.metadata_sql import _qtable, _validate_table_name
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -420,25 +418,18 @@ async def get_column_info(
     """
     _validate_table_name(table_name)
     _validate_table_name(schema)
-    result = await session.execute(
-        text(
-            "SELECT column_name, data_type, ordinal_position, "
-            "       (is_nullable = 'YES') AS is_nullable "
-            "FROM information_schema.columns "
-            "WHERE table_schema = :schema AND table_name = :table_name "
-            "ORDER BY ordinal_position"
-        ).bindparams(schema=schema, table_name=table_name)
-    )
     excluded = {"gid", "geom", "geom_4326"}
     return [
         {
-            "name": row[0],
-            "type": row[1],
-            "ordinal_position": row[2],
-            "is_nullable": row[3],
+            "name": name,
+            "type": data_type,
+            "ordinal_position": ordinal_position,
+            "is_nullable": is_nullable,
         }
-        for row in result.all()
-        if row[0] not in excluded
+        for name, data_type, _, ordinal_position, is_nullable in await relation_columns(
+            session, schema, table_name
+        )
+        if name not in excluded
     ]
 
 
@@ -470,13 +461,7 @@ async def get_sample_values(
     # column_info from the upstream API schema, which may not match the
     # landed table name-for-name (e.g. case laundering), and a missing
     # column would error the whole batched query.
-    live_result = await session.execute(
-        text(
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_schema = :schema AND table_name = :t"
-        ).bindparams(schema=schema, t=table_name)
-    )
-    live_columns = {row[0] for row in live_result.all()}
+    live_columns = await relation_column_names(session, table_name, schema=schema)
     if not live_columns:
         return {}
 
@@ -490,7 +475,7 @@ async def get_sample_values(
             continue
         if col_name not in live_columns:
             continue
-        quoted = _sql_quote_ident(col_name)
+        quoted = quote_ident_for_text(col_name)
         if col_type.lower() == "timestamp with time zone":
             sample_expr = utc_timestamptz_text(quoted)
         else:
@@ -514,23 +499,41 @@ async def get_sample_values(
     union_sql = " UNION ALL ".join(union_branches)
     # BERNOULLI(10) for representative sampling on large tables; small
     # tables (<500 rows) may return 0 rows from it, so fall back to LIMIT.
+    # PostgreSQL refuses TABLESAMPLE on a view or foreign table, which gets
+    # the first rows instead.
     tbl = _qtable(table_name, schema=schema)
+    relkind = await session.scalar(
+        text(
+            "SELECT relkind::text FROM pg_class WHERE oid = to_regclass("
+            "format('%I.%I', CAST(:schema AS text), CAST(:t AS text)))"
+        ),
+        {"schema": schema, "t": table_name},
+    )
+    samplable = relkind in ("r", "p", "m")
+    tablesample = (
+        "  TABLESAMPLE BERNOULLI ("
+        "    CASE WHEN (SELECT c.reltuples FROM pg_class c "
+        "      JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "      WHERE c.relname = :t AND n.nspname = :schema) > 500"
+        "         THEN 10 ELSE 100 END"
+        "  )"
+        if samplable
+        else ""
+    )
     query = (
         f"WITH sampled AS ("
         f"  SELECT {select_cols} FROM {tbl}"
-        f"  TABLESAMPLE BERNOULLI ("
-        f"    CASE WHEN (SELECT c.reltuples FROM pg_class c "
-        f"      JOIN pg_namespace n ON n.oid = c.relnamespace "
-        f"      WHERE c.relname = :t AND n.nspname = :schema) > 500"
-        f"         THEN 10 ELSE 100 END"
-        f"  ) LIMIT :sample_size"
+        f"{tablesample} LIMIT :sample_size"
         f") "
         f"{union_sql}"
     )
+    binds = {"sample_size": sample_size}
+    if samplable:
+        binds.update(t=table_name, schema=schema)
 
     rows = await session.execute(
-        # codeql[py/sql-injection] table via _qtable, columns via _sql_quote_ident (metadata_sql.py)
-        text(query).bindparams(sample_size=sample_size, t=table_name, schema=schema)
+        # codeql[py/sql-injection] table via _qtable, columns via quote_ident_for_text (metadata_sql.py)
+        text(query).bindparams(**binds)
     )
 
     result: dict[str, list[str]] = {}
@@ -544,6 +547,28 @@ async def get_sample_values(
     return result
 
 
+async def relation_column_names(
+    session: AsyncSession, table_name: str, *, schema: str = "data"
+) -> set[str]:
+    """The names of the relation's columns the session's role can see.
+
+    Read from ``pg_attribute`` with ``information_schema.columns``'s privilege
+    test, because that view omits materialized views.
+    """
+    result = await session.execute(
+        text(
+            "SELECT a.attname FROM pg_attribute a "
+            "JOIN pg_class c ON c.oid = a.attrelid "
+            "WHERE c.oid = to_regclass("
+            "format('%I.%I', CAST(:schema AS text), CAST(:t AS text))) "
+            "AND a.attnum > 0 AND NOT a.attisdropped "
+            "AND (pg_has_role(c.relowner, 'USAGE') OR has_column_privilege("
+            "c.oid, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES'))"
+        ).bindparams(schema=schema, t=table_name)
+    )
+    return set(result.scalars())
+
+
 async def _table_has_geometry(
     session: AsyncSession, table_name: str, schema: str = "data"
 ) -> bool:
@@ -554,14 +579,7 @@ async def _table_has_geometry(
     """
     _validate_table_name(table_name)
     _validate_table_name(schema)
-    result = await session.execute(
-        text(
-            "SELECT EXISTS(SELECT 1 FROM information_schema.columns "
-            "WHERE table_schema=:schema AND table_name=:table_name "
-            "AND column_name='geom')"
-        ).bindparams(schema=schema, table_name=table_name)
-    )
-    return result.scalar_one()
+    return "geom" in await relation_column_names(session, table_name, schema=schema)
 
 
 async def extract_metadata(

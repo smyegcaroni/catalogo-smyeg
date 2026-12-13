@@ -268,7 +268,8 @@
       "solid": "Sólido",
       "dashed": "Discontinuo",
       "dotted": "Punteado",
-      "dashDot": "Guión-punto"
+      "dashDot": "Guión-punto",
+      "custom": "Personalizado"
     },
     "advancedJson": "JSON avanzado",
     "paintJson": "Paint",
@@ -407,7 +408,8 @@
     "title": "Filtros",
     "layerTitle": "Filtro de capa",
     "clearAll": "Borrar todo",
-    "toggle": "Mostrar u ocultar filtros activos",
+    "summary_one": "Filtros, {{count}} activo",
+    "summary_other": "Filtros, {{count}} activos",
     "thisLayer": "esta capa",
     "scopeHelp": "Se aplica solo a {{layer}}. Las capas duplicadas del mismo dataset conservan filtros separados y la salida pública sigue el filtro de capa guardado.",
     "noColumns": "Esta capa no tiene columnas filtrables.",
@@ -432,7 +434,7 @@
       "exists": "existe"
     },
     "removeCondition": "Eliminar condición",
-    "clear": "Borrar filtro",
+    "clearLayer": "Borrar el filtro de {{layer}}",
     "combinator": "Condición de coincidencia"
   },
   "labels": {
@@ -497,7 +499,8 @@
     "noNumericColumns": "Sin columnas numéricas",
     "noTextColumnsHelp": "Los estilos categóricos necesitan una columna de texto o entera. Cambie a modo graduado o añada un atributo de texto.",
     "noNumericColumnsHelp": "Los estilos graduados necesitan una columna numérica. Cambie a modo categórico o añada un atributo numérico.",
-    "numericColumnsAvailable": "{{count}} columnas numéricas disponibles en modo graduado.",
+    "numericColumnsAvailable_one": "{{count}} columna numérica disponible en modo graduado.",
+    "numericColumnsAvailable_other": "{{count}} columnas numéricas disponibles en modo graduado.",
     "switchToGraduated": "Cambiar a modo graduado",
     "missingColumnHelp": "La columna \"{{column}}\" ya no está disponible. Elija otra columna o borre el estilo basado en datos.",
     "statsUnavailableHelp": "Las estadísticas aún no están disponibles para esta columna. Elija otra columna numérica o inténtelo después de procesar el dataset.",
@@ -914,9 +917,9 @@
   },
   "toasts": {
     "mapSaved": "Mapa guardado",
-    "mapSavedFullResync": "Mapa guardado, pero requirió una resincronización completa. Verifique el estilo de las capas.",
     "mapSavedAfterRemoteChange": "Guardado. Algunas capas ya habían cambiado en otra sesión, por lo que esas ediciones se omitieron.",
     "saveConflictReload": "Este mapa cambió en otra sesión. Vuelva a cargar el mapa para obtener la última versión y guarde de nuevo.",
+    "layerChangeConflictReload": "Este mapa cambió en otra sesión. Vuelva a cargar el mapa para obtener la última versión e inténtelo de nuevo.",
     "saveFailed": "Error al guardar el mapa",
     "saveFailedWithDetail": "Error al guardar el mapa: {{detail}}",
     "layerRemoved": "Capa eliminada",
@@ -964,6 +967,8 @@
     "bulkUngrouped": "{{count}} grupos desagrupados",
     "dashboardWidgetInvalid": "No se puede guardar: un widget del panel lee «{{column}}», una columna que su capa no tiene o que no es numérica. Corrígelo en Panel.",
     "dashboardViewWithoutGeometry": "No se puede guardar: un widget del panel sigue la vista del mapa en una capa sin geometría. En Panel, haz que abarque toda la capa.",
+    "dashboardWidgetFilterUnsupported": "No se puede guardar: un widget del panel tiene un filtro que no se puede aplicar a sus cifras. Corrígelo en Panel.",
+    "dashboardWidgetFilterTooLarge": "No se puede guardar: el filtro de un widget del panel contiene más valores o texto de los que un widget puede enviar. Acórtalo en Panel.",
     "dashboardChangedElsewhere": "El panel de este mapa se cambió en otro lugar. Tus cambios sin guardar se conservan y, al guardar, reemplazan ese cambio."
   },
   "builderMap": {
@@ -1199,6 +1204,8 @@
     "poweredBy": "Desarrollado por GeoLens",
     "moreCredits_one": "+{{count}} crédito más",
     "moreCredits_other": "+{{count}} créditos más",
+    "moreClasses_one": "+{{count}} clase más",
+    "moreClasses_other": "+{{count}} clases más",
     "imageCredit": "(crédito de imagen)",
     "imageCreditFrom": "(crédito de imagen: {{host}})"
   },
@@ -1223,7 +1230,8 @@
     "notes": "Notas",
     "notesPlaceholder": "Agregar notas sobre este mapa...",
     "dashboard": "Panel",
-    "dashboardDescription": "Widgets que los lectores ven junto al mapa"
+    "dashboardDescription": "Widgets que los lectores ven junto al mapa",
+    "bookmarks": "Marcadores"
   },
   "leaveWarning": {
     "title": "Cambios sin guardar",
@@ -1249,6 +1257,7 @@
       "pan": "Herramienta de desplazamiento",
       "measure": "Herramienta de medición",
       "legend": "Mostrar/ocultar leyenda",
+      "mapTools": "Moverse entre las herramientas del mapa (columna de herramientas enfocada)",
       "showSheet": "Mostrar este diálogo",
       "reorderToggle": "Alternar modo de reordenación (asa de arrastre enfocada)",
       "reorderMove": "Mover capa arriba / abajo (modo de reordenación)",
@@ -1371,7 +1380,9 @@
     "closePanel": "Cerrar panel",
     "notesButtonWithNotes": "Notas (el mapa tiene notas)",
     "dashboardButtonWithWidgets_one": "Panel ({{count}} widget)",
-    "dashboardButtonWithWidgets_other": "Panel ({{count}} widgets)"
+    "dashboardButtonWithWidgets_other": "Panel ({{count}} widgets)",
+    "bookmarksButtonWithCount_one": "Marcadores ({{count}} vista guardada)",
+    "bookmarksButtonWithCount_other": "Marcadores ({{count}} vistas guardadas)"
   },
   "stackRow": {
     "dragHandle": "Arrastrar para reordenar {{name}}",
@@ -1490,6 +1501,8 @@
     "close": "Cerrar editor de capa",
     "tabsLabel": "Pestañas del editor de capa",
     "openAttributeTable": "Abrir tabla de atributos",
+    "attributeTableShort": "Tabla",
+    "tableLayer": "Esta tabla no tiene geometría, así que el mapa no dibuja nada para ella. Sus filas están disponibles en la tabla de atributos y en los widgets del panel.",
     "section": {
       "renderAs": "Renderizar como",
       "appearance": "Apariencia",
@@ -1583,8 +1596,11 @@
     "mapMessage": "Error de mapa — recarga la página para restaurar el acceso a los tiles."
   },
   "toolbar": {
+    "table": "Tabla",
+    "tableUnavailable": "Ninguna capa de este mapa tiene tabla de atributos",
     "pan": "Desplazar",
-    "styleJson": "JSON de estilo"
+    "styleJson": "JSON de estilo",
+    "label": "Herramientas del mapa"
   },
   "cluster": {
     "popupTitle_one": "Grupo: {{countLabel}} entidad",
@@ -1593,5 +1609,19 @@
     "sourceBoundedGeojson": "Grupo GeoJSON acotado",
     "sourceFallback": "Grupo alternativo"
   },
-  "mobileNotice": "El editor de mapas funciona mejor en una pantalla más grande. Algunos controles están limitados aquí."
+  "mobileNotice": "El editor de mapas funciona mejor en una pantalla más grande. Algunos controles están limitados aquí.",
+  "bookmarks": {
+    "description": "Vistas guardadas a las que los lectores pueden saltar",
+    "add": "Añadir vista actual",
+    "addNoMap": "El mapa aún no está listo.",
+    "limitReached": "Un mapa puede tener hasta {{count}} marcadores.",
+    "empty": "Los marcadores guardan una vista del mapa para que los lectores puedan volver a ella.",
+    "listLabel": "Marcadores",
+    "defaultName": "Marcador {{number}}",
+    "nameLabel": "Nombre del marcador {{number}}",
+    "goTo": "Ir a {{name}}",
+    "moveUp": "Subir {{name}}",
+    "moveDown": "Bajar {{name}}",
+    "delete": "Eliminar {{name}}"
+  }
 }

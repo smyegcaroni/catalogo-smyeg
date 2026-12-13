@@ -268,7 +268,8 @@
       "solid": "实线",
       "dashed": "虚线",
       "dotted": "点线",
-      "dashDot": "点划线"
+      "dashDot": "点划线",
+      "custom": "自定义"
     },
     "advancedJson": "高级 JSON",
     "paintJson": "绘制属性",
@@ -407,8 +408,9 @@
     "title": "筛选器",
     "layerTitle": "图层筛选器",
     "clearAll": "全部清除",
-    "toggle": "显示或隐藏活动筛选器",
-    "clear": "清除筛选器",
+    "summary_one": "筛选器，{{count}} 个已启用",
+    "summary_other": "筛选器，{{count}} 个已启用",
+    "clearLayer": "清除 {{layer}} 的筛选器",
     "combinator": "匹配条件",
     "thisLayer": "此图层",
     "scopeHelp": "仅应用于 {{layer}}。来自同一数据集的重复图层保留各自独立的筛选器，公开输出遵循已保存的图层筛选器。",
@@ -497,7 +499,8 @@
     "noNumericColumns": "无数值列",
     "noTextColumnsHelp": "分类样式需要文本列或整数列。请切换到分级模式或添加文本属性。",
     "noNumericColumnsHelp": "分级样式需要数值列。请切换到分类模式或添加数值属性。",
-    "numericColumnsAvailable": "分级模式下有 {{count}} 个可用数值列。",
+    "numericColumnsAvailable_one": "分级模式下有 {{count}} 个可用数值列。",
+    "numericColumnsAvailable_other": "分级模式下有 {{count}} 个可用数值列。",
     "switchToGraduated": "切换到分级模式",
     "missingColumnHelp": "列“{{column}}”已不可用。请选择其他列或清除数据驱动样式。",
     "statsUnavailableHelp": "此列的统计数据尚不可用。请选择其他数值列，或等待数据集处理完成后再试。",
@@ -914,9 +917,9 @@
   },
   "toasts": {
     "mapSaved": "地图已保存",
-    "mapSavedFullResync": "地图已保存，但执行了一次完整的重新同步。请仔细检查图层样式。",
     "mapSavedAfterRemoteChange": "已保存。部分图层已在其他会话中更改，因此这些编辑被跳过。",
     "saveConflictReload": "此地图已在其他会话中更改。请重新加载地图以获取最新版本，然后再次保存。",
+    "layerChangeConflictReload": "此地图已在其他会话中更改。请重新加载地图以获取最新版本，然后重试。",
     "saveFailed": "保存地图失败",
     "saveFailedWithDetail": "保存地图失败：{{detail}}",
     "layerRemoved": "图层已移除",
@@ -964,6 +967,8 @@
     "bulkUngrouped": "已取消 {{count}} 个分组",
     "dashboardWidgetInvalid": "无法保存：某个仪表板小组件读取的“{{column}}”列在其图层中不存在或不是数值列。请在仪表板面板中修正。",
     "dashboardViewWithoutGeometry": "无法保存：某个仪表板小组件在没有几何的图层上跟随地图视图。请在仪表板面板中将其设为统计整个图层。",
+    "dashboardWidgetFilterUnsupported": "无法保存：某个仪表板小组件的筛选条件无法应用于其数字。请在仪表板面板中修正。",
+    "dashboardWidgetFilterTooLarge": "无法保存：某个仪表板小组件的筛选条件包含的值或文本超出了小组件可发送的上限。请在仪表板面板中缩短它。",
     "dashboardChangedElsewhere": "此地图的仪表板已在别处更改。您未保存的仪表板编辑会保留，保存时将替换该更改。"
   },
   "builderMap": {
@@ -1195,14 +1200,19 @@
     "export": "导出"
   },
   "toolbar": {
+    "table": "表格",
+    "tableUnavailable": "此地图上没有图层带有属性表",
     "pan": "平移",
-    "styleJson": "样式 JSON"
+    "styleJson": "样式 JSON",
+    "label": "地图工具"
   },
   "export": {
     "legendHeader": "图例",
     "poweredBy": "由 GeoLens 提供支持",
     "moreCredits_one": "+{{count}} 项其他署名",
     "moreCredits_other": "+{{count}} 项其他署名",
+    "moreClasses_one": "+{{count}} 个其他类别",
+    "moreClasses_other": "+{{count}} 个其他类别",
     "imageCredit": "（图片署名）",
     "imageCreditFrom": "（图片署名：{{host}}）"
   },
@@ -1227,7 +1237,8 @@
     "notes": "备注",
     "notesPlaceholder": "添加关于此地图的备注...",
     "dashboard": "仪表板",
-    "dashboardDescription": "读者在地图旁看到的小组件"
+    "dashboardDescription": "读者在地图旁看到的小组件",
+    "bookmarks": "书签"
   },
   "leaveWarning": {
     "title": "未保存的更改",
@@ -1253,6 +1264,7 @@
       "pan": "平移工具",
       "measure": "测量工具",
       "legend": "切换图例",
+      "mapTools": "在地图工具之间切换（工具栏聚焦时）",
       "showSheet": "显示此对话框",
       "reorderToggle": "切换重排模式（聚焦拖拽手柄）",
       "reorderMove": "上移/下移图层（重排模式）",
@@ -1375,7 +1387,9 @@
     "aiConfigureSettings": "在设置中配置",
     "notesButtonWithNotes": "备注（地图有备注）",
     "dashboardButtonWithWidgets_one": "仪表板（{{count}} 个组件）",
-    "dashboardButtonWithWidgets_other": "仪表板（{{count}} 个组件）"
+    "dashboardButtonWithWidgets_other": "仪表板（{{count}} 个组件）",
+    "bookmarksButtonWithCount_one": "书签（{{count}} 个已保存视图）",
+    "bookmarksButtonWithCount_other": "书签（{{count}} 个已保存视图）"
   },
   "stackRow": {
     "dragHandle": "拖拽以重新排序 {{name}}",
@@ -1498,6 +1512,8 @@
     "deleteLayerConfirmCancel": "保留图层",
     "tabsLabel": "图层编辑器标签页",
     "openAttributeTable": "打开属性表",
+    "attributeTableShort": "属性表",
+    "tableLayer": "此表格没有几何，因此地图不会绘制它。其中的行可在属性表和仪表板小组件中使用。",
     "section": {
       "renderAs": "渲染方式",
       "appearance": "外观",
@@ -1593,5 +1609,19 @@
     "sourceBoundedGeojson": "有界 GeoJSON 聚合",
     "sourceFallback": "聚合备用方案"
   },
-  "mobileNotice": "地图构建器在较大的屏幕上使用效果最佳。此处的部分控件受到限制。"
+  "mobileNotice": "地图构建器在较大的屏幕上使用效果最佳。此处的部分控件受到限制。",
+  "bookmarks": {
+    "description": "读者可以跳转的已保存视图",
+    "add": "添加当前视图",
+    "addNoMap": "地图尚未就绪。",
+    "limitReached": "一张地图最多可有 {{count}} 个书签。",
+    "empty": "书签会保存地图视图，方便读者跳回该视图。",
+    "listLabel": "书签",
+    "defaultName": "书签 {{number}}",
+    "nameLabel": "书签 {{number}} 的名称",
+    "goTo": "转到 {{name}}",
+    "moveUp": "上移 {{name}}",
+    "moveDown": "下移 {{name}}",
+    "delete": "删除 {{name}}"
+  }
 }

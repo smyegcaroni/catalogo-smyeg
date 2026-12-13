@@ -268,7 +268,8 @@
       "solid": "Plein",
       "dashed": "Tirets",
       "dotted": "Pointillés",
-      "dashDot": "Tiret-point"
+      "dashDot": "Tiret-point",
+      "custom": "Personnalisé"
     },
     "advancedJson": "JSON avancé",
     "paintJson": "Paint",
@@ -407,7 +408,8 @@
     "title": "Filtres",
     "layerTitle": "Filtre de couche",
     "clearAll": "Tout effacer",
-    "toggle": "Afficher ou masquer les filtres actifs",
+    "summary_one": "Filtres, {{count}} actif",
+    "summary_other": "Filtres, {{count}} actifs",
     "thisLayer": "cette couche",
     "scopeHelp": "S'applique uniquement à {{layer}}. Les couches dupliquées du même jeu de données conservent des filtres séparés et la sortie publique suit le filtre de couche enregistré.",
     "noColumns": "Cette couche n'a pas de colonnes filtrables.",
@@ -432,7 +434,7 @@
       "exists": "existe"
     },
     "removeCondition": "Supprimer la condition",
-    "clear": "Effacer le filtre",
+    "clearLayer": "Effacer le filtre de {{layer}}",
     "combinator": "Condition de correspondance"
   },
   "labels": {
@@ -497,7 +499,8 @@
     "noNumericColumns": "Aucune colonne numérique",
     "noTextColumnsHelp": "Les styles catégoriels nécessitent une colonne de texte ou entière. Passez au mode gradué ou ajoutez un attribut texte.",
     "noNumericColumnsHelp": "Les styles gradués nécessitent une colonne numérique. Passez au mode catégoriel ou ajoutez un attribut numérique.",
-    "numericColumnsAvailable": "{{count}} colonnes numériques disponibles en mode gradué.",
+    "numericColumnsAvailable_one": "{{count}} colonne numérique disponible en mode gradué.",
+    "numericColumnsAvailable_other": "{{count}} colonnes numériques disponibles en mode gradué.",
     "switchToGraduated": "Passer en mode gradué",
     "missingColumnHelp": "La colonne \"{{column}}\" n'est plus disponible. Choisissez une autre colonne ou effacez le style piloté par les données.",
     "statsUnavailableHelp": "Les statistiques ne sont pas encore disponibles pour cette colonne. Choisissez une autre colonne numérique ou réessayez après le traitement du jeu de données.",
@@ -914,9 +917,9 @@
   },
   "toasts": {
     "mapSaved": "Carte enregistrée",
-    "mapSavedFullResync": "Carte enregistrée, mais une resynchronisation complète a été nécessaire. Vérifiez le style des couches.",
     "mapSavedAfterRemoteChange": "Enregistré. Certaines couches avaient déjà changé dans une autre session, ces modifications ont donc été ignorées.",
     "saveConflictReload": "Cette carte a changé dans une autre session. Rechargez la carte pour obtenir la dernière version, puis enregistrez à nouveau.",
+    "layerChangeConflictReload": "Cette carte a changé dans une autre session. Rechargez la carte pour obtenir la dernière version, puis réessayez.",
     "saveFailed": "Échec de l'enregistrement de la carte",
     "saveFailedWithDetail": "Échec de l'enregistrement de la carte : {{detail}}",
     "layerRemoved": "Couche supprimée",
@@ -964,6 +967,8 @@
     "bulkUngrouped": "{{count}} groupes dissociés",
     "dashboardWidgetInvalid": "Impossible d'enregistrer : un widget du tableau de bord lit « {{column}} », une colonne absente de sa couche ou non numérique. Corrigez-le dans le panneau Tableau de bord.",
     "dashboardViewWithoutGeometry": "Impossible d'enregistrer : un widget du tableau de bord suit la vue de la carte sur une couche sans géométrie. Faites-le porter sur toute la couche dans le panneau Tableau de bord.",
+    "dashboardWidgetFilterUnsupported": "Impossible d'enregistrer : un widget du tableau de bord a un filtre qui ne peut pas s'appliquer à ses chiffres. Corrigez-le dans le panneau Tableau de bord.",
+    "dashboardWidgetFilterTooLarge": "Impossible d'enregistrer : le filtre d'un widget du tableau de bord contient plus de valeurs ou de texte qu'un widget ne peut en envoyer. Raccourcissez-le dans le panneau Tableau de bord.",
     "dashboardChangedElsewhere": "Le tableau de bord de cette carte a été modifié ailleurs. Vos modifications non enregistrées sont conservées, et l'enregistrement remplacera ce changement."
   },
   "builderMap": {
@@ -1199,6 +1204,8 @@
     "poweredBy": "Propulsé par GeoLens",
     "moreCredits_one": "+{{count}} crédit supplémentaire",
     "moreCredits_other": "+{{count}} crédits supplémentaires",
+    "moreClasses_one": "+{{count}} classe supplémentaire",
+    "moreClasses_other": "+{{count}} classes supplémentaires",
     "imageCredit": "(crédit image)",
     "imageCreditFrom": "(crédit image : {{host}})"
   },
@@ -1223,7 +1230,8 @@
     "notes": "Notes",
     "notesPlaceholder": "Ajouter des notes sur cette carte...",
     "dashboard": "Tableau de bord",
-    "dashboardDescription": "Widgets que les lecteurs voient à côté de la carte"
+    "dashboardDescription": "Widgets que les lecteurs voient à côté de la carte",
+    "bookmarks": "Signets"
   },
   "leaveWarning": {
     "title": "Modifications non enregistrées",
@@ -1249,6 +1257,7 @@
       "pan": "Outil panoramique",
       "measure": "Outil de mesure",
       "legend": "Afficher/masquer la légende",
+      "mapTools": "Passer d'un outil de carte à l'autre (colonne d'outils active)",
       "showSheet": "Afficher cette boîte de dialogue",
       "reorderToggle": "Basculer le mode de réorganisation (poignée de déplacement active)",
       "reorderMove": "Déplacer la couche vers le haut / bas (mode réorganisation)",
@@ -1371,7 +1380,9 @@
     "closePanel": "Fermer le panneau",
     "notesButtonWithNotes": "Notes (la carte a des notes)",
     "dashboardButtonWithWidgets_one": "Tableau de bord ({{count}} widget)",
-    "dashboardButtonWithWidgets_other": "Tableau de bord ({{count}} widgets)"
+    "dashboardButtonWithWidgets_other": "Tableau de bord ({{count}} widgets)",
+    "bookmarksButtonWithCount_one": "Signets ({{count}} vue enregistrée)",
+    "bookmarksButtonWithCount_other": "Signets ({{count}} vues enregistrées)"
   },
   "stackRow": {
     "dragHandle": "Glisser pour réorganiser {{name}}",
@@ -1490,6 +1501,8 @@
     "close": "Fermer l'éditeur de couche",
     "tabsLabel": "Onglets de l'éditeur de couche",
     "openAttributeTable": "Ouvrir la table attributaire",
+    "attributeTableShort": "Table",
+    "tableLayer": "Cette table n'a pas de géométrie : la carte n'affiche rien pour elle. Ses lignes sont disponibles dans la table attributaire et dans les widgets du tableau de bord.",
     "section": {
       "renderAs": "Afficher comme",
       "appearance": "Apparence",
@@ -1583,8 +1596,11 @@
     "mapMessage": "Erreur de carte — rechargez la page pour restaurer l'accès aux tuiles."
   },
   "toolbar": {
+    "table": "Table",
+    "tableUnavailable": "Aucune couche de cette carte n'a de table attributaire",
     "pan": "Déplacer",
-    "styleJson": "JSON de style"
+    "styleJson": "JSON de style",
+    "label": "Outils de carte"
   },
   "cluster": {
     "popupTitle_one": "Groupe : {{countLabel}} entité",
@@ -1593,5 +1609,19 @@
     "sourceBoundedGeojson": "Groupe GeoJSON borné",
     "sourceFallback": "Groupe de repli"
   },
-  "mobileNotice": "L'éditeur de carte fonctionne mieux sur un grand écran. Certains contrôles sont limités ici."
+  "mobileNotice": "L'éditeur de carte fonctionne mieux sur un grand écran. Certains contrôles sont limités ici.",
+  "bookmarks": {
+    "description": "Vues enregistrées que les lecteurs peuvent rejoindre",
+    "add": "Ajouter la vue actuelle",
+    "addNoMap": "La carte n'est pas encore prête.",
+    "limitReached": "Une carte peut avoir jusqu'à {{count}} signets.",
+    "empty": "Les signets enregistrent une vue de la carte pour que les lecteurs puissent y revenir.",
+    "listLabel": "Signets",
+    "defaultName": "Signet {{number}}",
+    "nameLabel": "Nom du signet {{number}}",
+    "goTo": "Aller à {{name}}",
+    "moveUp": "Monter {{name}}",
+    "moveDown": "Descendre {{name}}",
+    "delete": "Supprimer {{name}}"
+  }
 }

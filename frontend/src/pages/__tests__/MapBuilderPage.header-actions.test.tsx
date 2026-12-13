@@ -7,6 +7,7 @@ import { MapBuilderPage } from '@/pages/MapBuilderPage';
 import { AnalysisJobWatcher } from '@/components/analysis/AnalysisJobWatcher';
 import { useJobStatus } from '@/components/import/hooks/use-ingest';
 import { ApiError } from '@/api/client';
+import { useDocumentTitle } from '@/hooks/use-document-title';
 import type { Map as MaplibreMap } from 'maplibre-gl';
 import { useDatasetRows } from '@/components/dataset/hooks/use-dataset';
 import { useUpdateFeature } from '@/hooks/use-features';
@@ -61,6 +62,7 @@ let mockPageMap: FakeMap | null = null;
 let mockBuilderMapThrows = false;
 
 const builderMapMounts = vi.hoisted(() => ({ count: 0 }));
+const saveStateSpy = vi.hoisted(() => vi.fn());
 
 vi.mock('@/components/builder/BuilderMap', async () => {
   const { useEffect } = await import('react');
@@ -77,6 +79,11 @@ vi.mock('@/components/builder/BuilderMap', async () => {
     },
   };
 });
+
+vi.mock('@/components/builder/StyleJsonDialog', () => ({
+  StyleJsonDialog: ({ open }: { open: boolean }) =>
+    open ? <div role="dialog" aria-label="style-json-dialog" /> : null,
+}));
 
 vi.mock('@/components/dataset/hooks/use-dataset', () => ({
   useDatasetRows: vi.fn(),
@@ -166,6 +173,7 @@ const loadedMapQuery = {
 };
 let mockMapQuery: { data?: unknown; isLoading: boolean; error: unknown } = loadedMapQuery;
 let mockLayersMapId: string | null = 'map-1';
+const mockSavedFieldsRef: { current: { plugins?: string[] | null } } = { current: {} };
 
 vi.mock('@/hooks/use-maps', () => ({
   useMap: () => mockMapQuery,
@@ -216,9 +224,11 @@ const mockChatAddDataset = vi.fn();
 vi.mock('@/components/builder/hooks/use-builder-layers', () => ({
   useBuilderLayers: () => ({
     dashboard: { panel: 'right', widgets: [] },
+    bookmarks: [],
     localLayers: mockLocalLayers,
     savedLayerBaseline: mockLocalLayers,
     layersMapId: mockLayersMapId,
+    savedFieldsRef: mockSavedFieldsRef,
     localName: 'Operations Map',
     setLocalName: vi.fn(),
     localDescription: 'Map description',
@@ -285,7 +295,9 @@ vi.mock('@/components/builder/hooks/use-builder-layers', () => ({
 }));
 
 vi.mock('@/components/builder/hooks/use-builder-save', () => ({
-  useBuilderSave: () => ({
+  useBuilderSave: (state: unknown) => {
+    saveStateSpy(state);
+    return {
     handleSave: vi.fn(),
     isSaving: false,
     handleExportPNG: vi.fn(),
@@ -295,7 +307,8 @@ vi.mock('@/components/builder/hooks/use-builder-save', () => ({
     isSaveRetryable: false,
     maybeAutoCaptureThumbnail: vi.fn(),
     blocker: { state: 'unblocked', reset: vi.fn(), proceed: vi.fn() },
-  }),
+    };
+  },
 }));
 
 vi.mock('sonner', async (importOriginal) => ({
@@ -346,6 +359,38 @@ describe('MapBuilderPage header actions', () => {
     await waitFor(() => expect(builderMapMounts.count).toBeGreaterThan(mountsOnOpen));
   });
 
+  it('tells the save hook which of the thumbnail and preview image the map has', () => {
+    mockMapQuery = {
+      ...loadedMapQuery,
+      data: { ...loadedMapQuery.data, thumbnail_url: '/t.jpg', og_image_url: null },
+    };
+
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+
+    expect(saveStateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ hasThumbnail: true, hasOgImage: false }),
+    );
+  });
+
+  it('compares the plugins a save sends with the stored ones a refetch last restored', () => {
+    mockSavedFieldsRef.current = { plugins: ['measurement'] };
+    mockMapQuery = { ...loadedMapQuery, data: { ...loadedMapQuery.data, plugins: ['measurement'] } };
+    const { rerender } = render(<MapBuilderPage />, { route: '/maps/map-1' });
+
+    mockMapQuery = { ...loadedMapQuery, data: { ...loadedMapQuery.data, plugins: ['legend'] } };
+    rerender(<MapBuilderPage />);
+
+    expect(mockSavedFieldsRef.current.plugins).toEqual(['legend']);
+  });
+
+  it('titles a map-detail 404 as not found even when the map is cached', () => {
+    mockMapQuery = { ...loadedMapQuery, error: new ApiError('Not Found', 404) };
+
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+
+    expect(vi.mocked(useDocumentTitle)).toHaveBeenLastCalledWith('common:pageTitle.mapNotFound');
+  });
+
   it('surfaces share as a primary desktop action for existing maps', async () => {
     const user = userEvent.setup();
 
@@ -357,6 +402,28 @@ describe('MapBuilderPage header actions', () => {
     await user.click(shareButton);
 
     expect(dialogsState.setShowShare).toHaveBeenCalledWith(true);
+  });
+
+  it('opens the style JSON and the keyboard shortcuts from More actions, not from the map', async () => {
+    const user = userEvent.setup();
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+
+    const tools = screen.getByRole('toolbar', { name: 'toolbar.label' });
+    expect(within(tools).queryByRole('button', { name: 'toolbar.styleJson' })).toBeNull();
+    expect(within(tools).queryByRole('button', { name: 'a11y.shortcuts.title' })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'tooltips.moreActions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'toolbar.styleJson' }));
+    expect(await screen.findByRole('dialog', { name: 'style-json-dialog' })).toBeInTheDocument();
+  });
+
+  it('opens the keyboard shortcuts from More actions', async () => {
+    const user = userEvent.setup();
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+
+    await user.click(screen.getByRole('button', { name: 'tooltips.moreActions' }));
+    await user.click(await screen.findByRole('menuitem', { name: /a11y\.shortcuts\.title/ }));
+    expect(await screen.findByRole('dialog', { name: 'a11y.shortcuts.title' })).toBeInTheDocument();
   });
 
   it('renders SidebarRail in column 1 and 44px rail buttons when isEditorHidden=true', () => {
@@ -403,7 +470,7 @@ describe('MapBuilderPage header actions', () => {
 
     // The builder body grid should include the 64px rail column class
     const builderBody = sidebar.parentElement;
-    expect(builderBody?.className).toContain('grid-cols-[64px_1fr]');
+    expect((builderBody as HTMLElement).style.gridTemplateColumns).toBe('64px 1fr');
   });
 
   it('clicking the settings cog calls handleToggleExpand with "settings"', async () => {
@@ -800,6 +867,8 @@ describe('MapBuilderPage docked attribute table (round 4)', () => {
     mockExpandedLayerId = 'l-trails';
     render(<MapBuilderPage />, { route: '/maps/map-1' });
     const opener = screen.getByTestId('layer-editor-open-attribute-table');
+    // The button names itself visibly, not only through its icon and title.
+    expect(opener).toHaveTextContent('layerEditor.attributeTableShort');
     fireEvent.click(opener);
 
     // Toggle: activating the entry point again closes the table.
@@ -810,6 +879,79 @@ describe('MapBuilderPage docked attribute table (round 4)', () => {
     fireEvent.click(screen.getByTestId('layer-editor-open-attribute-table'));
     fireEvent.click(screen.getByRole('button', { name: 'attributeTableDrawer.close' }));
     expect(document.activeElement).toBe(opener);
+  });
+
+  it('toolbar Table tool opens the selected layer, and a second press closes it and keeps focus on the tool', () => {
+    mockExpandedLayerId = 'l-parcels';
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+    const tool = screen.getByTestId('toolbar-attribute-table');
+    fireEvent.click(tool);
+    expectDockedStructure('Parcels');
+
+    fireEvent.click(screen.getByTestId('toolbar-attribute-table'));
+    expect(screen.queryByRole('region', { name: 'Parcels' })).toBeNull();
+
+    fireEvent.click(screen.getByTestId('toolbar-attribute-table'));
+    fireEvent.click(screen.getByRole('button', { name: 'attributeTableDrawer.close' }));
+    expect(document.activeElement).toBe(tool);
+  });
+
+  it('toolbar Table tool reflects a table opened elsewhere and closing it returns focus to the tool', () => {
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+    const tool = screen.getByTestId('toolbar-attribute-table');
+    expect(tool).toHaveAttribute('aria-pressed', 'false');
+
+    openTableViaKebab('l-trails');
+    expect(screen.getByTestId('toolbar-attribute-table')).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.click(screen.getByTestId('toolbar-attribute-table'));
+    expect(screen.queryByRole('region', { name: 'Trails' })).toBeNull();
+    expect(screen.getByTestId('toolbar-attribute-table')).toHaveAttribute('aria-pressed', 'false');
+    expect(document.activeElement).toBe(tool);
+  });
+
+  it('below 800px the toolbar Table tool closes the layer editor sheet before opening the table without focusing its row', () => {
+    mockIsEditorHidden = true;
+    mockExpandedLayerId = 'l-trails';
+    mockHandleToggleExpand.mockClear();
+    // Frames run after the click, as in a browser, so a focus move scheduled by
+    // the editor's close lands after the table sheet has taken focus.
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => frames.push(cb));
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+    expect(document.getElementById('stack-row-l-trails')).not.toBeNull();
+    const tool = screen.getByTestId('toolbar-attribute-table');
+    tool.focus();
+    fireEvent.click(tool);
+    frames.splice(0).forEach((cb) => cb(performance.now()));
+
+    expect(mockHandleToggleExpand).toHaveBeenCalledWith('');
+    expect(sheetContent()).not.toBeNull();
+    // Closing the editor must not pull focus to the layer's row.
+    expect(document.activeElement).not.toBe(document.getElementById('stack-row-l-trails'));
+  });
+
+  it('toolbar Table tool falls back to the first layer that can open a table', () => {
+    mockLocalLayers = [
+      makeLayer({ id: 'l-dem', display_name: 'Elevation', is_dem: true }),
+      makeLayer({ id: 'l-trails', display_name: 'Trails' }),
+    ];
+    mockExpandedLayerId = 'l-dem';
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+    fireEvent.click(screen.getByTestId('toolbar-attribute-table'));
+
+    expectDockedStructure('Trails');
+  });
+
+  it('toolbar Table tool is disabled with a reason when no layer can open a table', () => {
+    mockLocalLayers = [makeLayer({ id: 'l-dem', display_name: 'Elevation', is_dem: true })];
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+    const tool = screen.getByTestId('toolbar-attribute-table');
+    expect(tool).toHaveAttribute('aria-disabled', 'true');
+    expect(tool).toHaveAccessibleDescription('toolbar.tableUnavailable');
+
+    fireEvent.click(tool);
+    expect(screen.queryByRole('region', { name: 'Elevation' })).toBeNull();
   });
 
   it('deleting the open layer returns focus to the first stack row', () => {
@@ -1092,7 +1234,7 @@ describe('MapBuilderPage round 5: the map error boundary wraps BuilderMap alone'
     expect(screen.queryByTestId('builder-map')).toBeNull();
     // The overlays that used to sit inside the boundary stay mounted.
     expect(screen.getByRole('button', { name: 'toolbar.pan' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'filters.toggle' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'filters.summary' })).toBeInTheDocument();
     expect(screen.getByTestId('plugin-host')).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Trails' })).toBeInTheDocument();
   });
@@ -1204,7 +1346,7 @@ describe('MapBuilderPage round 5: the map error boundary wraps BuilderMap alone'
     expect(wrap).toContainElement(mapEl);
     expect(wrap).toContainElement(screen.getByTestId('plugin-host'));
     expect(wrap).toContainElement(screen.getByRole('button', { name: 'toolbar.pan' }));
-    expect(wrap).toContainElement(screen.getByRole('button', { name: 'filters.toggle' }));
+    expect(wrap).toContainElement(screen.getByRole('button', { name: 'filters.summary' }));
 
     const column = mapEl.closest<HTMLElement>('.relative.min-h-0.min-w-0');
     expect(column).not.toBeNull();

@@ -1,5 +1,5 @@
 """Map share, embed token and layer-removal writes re-check the caller under
-the map row lock, before any cache denial no rollback can undo.
+the map row lock, before their first write.
 
 Each test lets the handler's guard pass, commits a change to the caller's
 standing from a second session straight after it, and lets the request run on.
@@ -35,7 +35,10 @@ from tests.write_recheck_races import (  # noqa: F401 - people is a fixture
     people,
 )
 
-pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("_init_tile_pool_for_tests")]
+pytestmark = [
+    pytest.mark.anyio,
+    pytest.mark.usefixtures("_init_tile_pool_for_tests", "clean_tables"),
+]
 
 
 async def _denied_in_cache(token_hash: str) -> bool:
@@ -134,7 +137,7 @@ async def test_share_revoke_is_refused_after_a_deactivation(
     )
     resp = await client.delete(f"/maps/{map_id}/share/", headers=owner_headers)
 
-    assert resp.status_code == 403, resp.text
+    assert resp.status_code == 401, resp.text
     active_shares = await test_db_session.scalar(
         select(func.count())
         .select_from(MapShareToken)

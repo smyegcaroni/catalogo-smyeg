@@ -13,7 +13,12 @@ import {
 import { OriginBadge, datasetOrigin } from '@/components/dataset/OriginBadge';
 import { REFRESHABLE_ORIGINS } from '@/components/dataset/SourceRefreshAction';
 import { SourceSyncPanel } from '@/components/dataset/SourceSyncPanel';
-import { useVrtGenerations, useVrtSources, useVrtStatus } from '@/components/import/hooks/use-vrt';
+import {
+  useRegenerateVrt,
+  useVrtGenerations,
+  useVrtSources,
+  useVrtStatus,
+} from '@/components/import/hooks/use-vrt';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -34,6 +39,9 @@ import {
   semanticBadgeColors,
   vrtGenerationColors,
 } from '@/lib/status-colors';
+import { isDatasetBusy } from '@/api/vrt';
+import { formatMutationError } from '@/lib/error-map';
+import { useCanMutate } from '@/hooks/use-can-mutate';
 import { useAuthStore } from '@/stores/auth-store';
 import { useDrawingStore } from '@/stores/drawing-store';
 import type {
@@ -72,7 +80,7 @@ export interface BlockedRunToAccept {
 }
 
 type PointerField = {
-  label: 'filename' | 'fingerprint' | 'table' | 'serviceType' | 'layer' | 'endpoint' | 'collection' | 'asset' | 'item';
+  label: 'filename' | 'fingerprint' | 'table' | 'connection' | 'sourceTable' | 'serviceType' | 'layer' | 'endpoint' | 'collection' | 'asset' | 'item';
   value: string;
 };
 
@@ -180,6 +188,18 @@ function matchesCurrentServiceBinding(
     && sameServiceUrl(safeHttpPointer(binding.url), currentUrl);
 }
 
+function matchesCurrentDatabaseBinding(
+  dataset: DatasetResponse,
+  binding: Record<string, unknown>,
+): boolean {
+  if ((dataset.origin ?? datasetOrigin(dataset)) !== 'database') return false;
+  const ref = trustedRef(dataset, 'database');
+  return ['connection', 'schema', 'table'].every((key) => {
+    const current = refString(ref, key);
+    return current !== null && binding[key] === current;
+  });
+}
+
 // canonical_service_source_binding_fingerprint ignores a trailing slash too.
 function sameServiceUrl(a: string | null, b: string | null): boolean {
   return (a && stripTrailingSlashes(a)) === (b && stripTrailingSlashes(b));
@@ -219,6 +239,16 @@ function pointerFields(dataset: DatasetResponse, origin: DatasetOrigin | null): 
   if (origin === 'postgis') {
     const table = refString(ref, 'table_name');
     return table ? [{ label: 'table', value: table }] : [];
+  }
+
+  if (origin === 'database') {
+    const connection = refString(ref, 'connection');
+    const schema = refString(ref, 'schema');
+    const table = refString(ref, 'table');
+    return [
+      ...(connection ? [{ label: 'connection' as const, value: connection }] : []),
+      ...(schema && table ? [{ label: 'sourceTable' as const, value: `${schema}.${table}` }] : []),
+    ];
   }
 
   if (origin === 'service') {
@@ -581,7 +611,8 @@ function RefreshRunHistory({
                     && canEdit
                     && run.verification
                     && (run.origin_kind === 'upload'
-                      || matchesCurrentServiceBinding(dataset, run.verification.source_binding))
+                      || matchesCurrentServiceBinding(dataset, run.verification.source_binding)
+                      || matchesCurrentDatabaseBinding(dataset, run.verification.source_binding))
                     && run.verification.review_fingerprint
                     && !run.verification.acceptance_consumed_by_run_id
                     && !heldUploadSuperseded(run, runs)
@@ -644,26 +675,58 @@ function VrtMemberHealth({ status }: { status: VrtSourceHealth['status'] | undef
   );
 }
 
-function VrtSection({ dataset, isAuthenticated }: { dataset: DatasetResponse; isAuthenticated: boolean }) {
+function VrtSection({
+  dataset,
+  isAuthenticated,
+}: {
+  dataset: DatasetResponse;
+  isAuthenticated: boolean;
+}) {
   const { t, i18n } = useTranslation('dataset');
   const isRegenerating = dataset.raster?.status === 'regenerating';
   const queryId = isAuthenticated ? dataset.id : '';
   const { data: sourcesData, isLoading, isError } = useVrtSources(queryId);
   const { data: statusData } = useVrtStatus(queryId, isRegenerating);
   const { data: generationsData } = useVrtGenerations(queryId);
+  const regenerate = useRegenerateVrt(dataset.id);
+  // The route is owner-or-admin whatever the owner's role, so this is not `canEdit`.
+  const canRegenerate = useCanMutate(dataset);
   const sources = sourcesData?.sources ?? [];
   const healthById = new Map<string, VrtSourceHealth['status']>();
   statusData?.source_health.forEach((health) => healthById.set(health.dataset_id, health.status));
 
   return (
     <section aria-labelledby="vrt-members-heading" className="space-y-4">
-      <div>
-        <h2 id="vrt-members-heading" className="text-base font-semibold">
-          {t('sourcePanel.vrt.title')}
-        </h2>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {t('sourcePanel.vrt.description')}
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 id="vrt-members-heading" className="text-base font-semibold">
+            {t('sourcePanel.vrt.title')}
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t('sourcePanel.vrt.description')}
+          </p>
+        </div>
+        {canRegenerate && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={isRegenerating || regenerate.isPending}
+            onClick={() =>
+              regenerate.mutate(undefined, {
+                onSuccess: () => toast.success(t('vrt.regenerateStarted')),
+                onError: (err) => {
+                  toast.error(
+                    isDatasetBusy(err)
+                      ? t('vrt.regenerateConflict')
+                      : formatMutationError('common:errors.requestFailed', err),
+                  );
+                },
+              })
+            }
+          >
+            {t('vrt.regenerate')}
+          </Button>
+        )}
       </div>
 
       {isRegenerating && (

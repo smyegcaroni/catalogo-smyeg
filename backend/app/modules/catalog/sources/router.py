@@ -14,19 +14,18 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import ValidationError
 from slowapi.util import get_remote_address
-from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.url_redaction import (
+    credential_free_url,
+    http_failure_summary,
     has_url_credentials,
-    redact_exception_text,
     redact_url_credentials,
 )
 from app.modules.audit.service import AuditEvent, audit_emit
 from app.core.crs_uri import parse_crs_uri
-from app.core.identity import Identity
-from app.modules.auth.dependencies import require_permission
-from app.modules.catalog.datasets.domain.models import Dataset, Record
+from app.core.identity import Identity, IdentitySnapshot
+from app.modules.auth.dependencies import hold_preview_slot, require_permission
 from app.core.dependencies import get_db
 from app.platform.jobs import ledger
 from app.platform.jobs.models import IngestJob
@@ -53,6 +52,7 @@ from app.modules.catalog.sources.arcgis_signin import (
     portal_host,
 )
 from app.modules.catalog.sources.preview import build_gdal_source, run_service_preview
+from app.modules.catalog.sources.preview import ServicePreviewTimeoutError
 from app.modules.catalog.sources.signin_guard import (
     _signin_audit,
     _signin_refusal,
@@ -91,7 +91,7 @@ from app.platform.service_auth import (
 from app.platform.probe_bounds import bounded_probe_read
 from app.platform.service_endpoints import (
     DEFAULT_CHECK_TIMEOUT,
-    OGC_JSON_ACCEPT,
+    OGC_DOCUMENT_ACCEPT,
     CrossOriginEndpointError,
     EndpointCheckFailedError,
     HrefTooLongError,
@@ -103,12 +103,18 @@ from app.platform.security import (
     make_safe_client,
     validate_url_for_ssrf,
 )
-from app.platform.dataset_origin import service_layer_identity
+from app.platform.source_copies import (
+    importing_copy,
+    published_copy,
+    service_identity,
+    visible_conflict,
+)
 from app.platform.portal_link import (
     PortalLink,
     resolve_portal_link,
 )
 from app.standards.ogc.errors import (
+    BAD_GATEWAY_RESPONSE,
     ERROR_RESPONSES_WRITE,
     PROBLEM_RESPONSE,
     RATE_LIMIT_RESPONSE,
@@ -592,7 +598,7 @@ async def _fetch_ogcapi_collection_srid(
                 credential_header=custom_credential_header_name(credential),
             ) as client:
                 body, _ = await bounded_probe_read(
-                    client, collection_url, headers=headers, accept=OGC_JSON_ACCEPT
+                    client, collection_url, headers=headers, accept=OGC_DOCUMENT_ACCEPT
                 )
                 data = json.loads(body)
     except (
@@ -612,8 +618,8 @@ async def _fetch_ogcapi_collection_srid(
         # ``service_endpoints.py::_parsed_json``.
         logger.debug(
             "OGC API collection CRS fallback fetch failed",
-            url=collection_url,
-            error=redact_exception_text(exc),
+            url=credential_free_url(collection_url),
+            error=http_failure_summary(exc),
         )
         return None
 
@@ -638,20 +644,27 @@ async def _fetch_ogcapi_collection_srid(
 
 
 async def _fail_preview(
-    db: AsyncSession, user_id: uuid.UUID, url: str, layer: str
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    url: str,
+    layer: str,
+    timeout: ServicePreviewTimeoutError | None = None,
 ) -> NoReturn:
-    """Log audit and raise 502 for a failed service preview."""
+    """Log audit and raise 502 for a failed service preview, coded for a slow one."""
     safe_url = redact_url_credentials(url)
+    result = "ogrinfo_failed" if timeout is None else "ogrinfo_timeout"
     await audit_emit(
         db,
         AuditEvent(
             user_id=user_id,
             action="preview_service_layer",
             resource_type="service_url",
-            details={"url": safe_url, "layer": layer, "result": "ogrinfo_failed"},
+            details={"url": safe_url, "layer": layer, "result": result},
         ),
     )
     await db.commit()
+    if timeout is not None:
+        raise timeout.http_error() from None
     raise HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,
         detail="Failed to preview remote layer. The service may be unavailable or the layer format is unsupported.",
@@ -733,9 +746,10 @@ async def _refuse_preview(
     if http_exc is None:
         return
     safe_url = redact_url_credentials(url)
+    log_url = credential_free_url(url)
     logger.warning(
         "Preview refused",
-        url=safe_url,
+        url=log_url,
         layer=layer,
         reason_class=type(exc).__name__,
     )
@@ -769,8 +783,10 @@ async def _run_service_preview_or_refuse(
 ) -> dict:
     """`run_service_preview`, with every typed refusal mapped before it escapes.
 
-    `IngestionError` and `HTTPException` pass through unchanged:
-    `IngestionError` triggers the WFS namespace retry, and `HTTPException`
+    A timeout answers its coded 502 with no namespace retry, which can't
+    help a layer that was found. Any other `IngestionError` and
+    `HTTPException` pass through unchanged: `IngestionError` triggers the
+    WFS namespace retry, and `HTTPException`
     (the header-token charset refusal `run_service_preview` itself raises)
     is already a finished answer. Anything else matched by
     `_preview_refusal_response` is audited and raised as the coded
@@ -779,6 +795,8 @@ async def _run_service_preview_or_refuse(
     """
     try:
         return await run_service_preview(gdal_source, layer_arg, credential=credential)
+    except ServicePreviewTimeoutError as exc:
+        await _fail_preview(db, user_id, url, layer, exc)
     except (IngestionError, HTTPException):
         raise
     except Exception as exc:  # broad: classifies every refusal so none falls through
@@ -809,6 +827,7 @@ async def _create_preview_job(
     effective_url = source_url if source_url is not None else request.url
     effective_layer_id = layer_id if layer_id is not None else request.layer_id
     safe_request_url = redact_url_credentials(request.url)
+    log_url = credential_free_url(request.url)
     job = ledger.create(
         db,
         created_by=user_id,
@@ -827,7 +846,7 @@ async def _create_preview_job(
 
     logger.info(
         "Service preview success",
-        url=safe_request_url,
+        url=log_url,
         layer=request.layer_name,
         job_id=str(job.id),
     )
@@ -921,6 +940,9 @@ async def probe_service_url(
     )
     credential_over_http_or_422(request.url, service_credential)
     safe_url = redact_url_credentials(request.url)
+    # Logs drop the whole query, which can carry a credential under a name
+    # the redactor doesn't list; the audit row keeps the redacted URL.
+    log_url = credential_free_url(request.url)
     # Read off `user` before the release below expires it.
     user_id = user.id
     # Released ABOVE the SSRF check, not below: it awaits `getaddrinfo` in a
@@ -931,7 +953,7 @@ async def probe_service_url(
     try:
         await validate_url_for_ssrf(request.url)
     except SSRFError as exc:
-        logger.warning("SSRF blocked", url=safe_url, reason=str(exc))
+        logger.warning("SSRF blocked", url=log_url, reason=str(exc))
         await _probe_audit_fail(
             db,
             user_id,
@@ -979,7 +1001,7 @@ async def probe_service_url(
         # `origin` (cross-origin half only) carries any part of the credential.
         logger.warning(
             "Probe endpoint check refused",
-            url=safe_url,
+            url=log_url,
             code=exc.code,
             origin=getattr(exc, "origin", None),
         )
@@ -996,7 +1018,7 @@ async def probe_service_url(
         # Raised only once every adapter has had its turn and none claimed
         # the URL. Same code/policy-only message the preview and commit doors
         # return, which the client already maps.
-        logger.warning("Probe credential unusable", url=safe_url, code=exc.code)
+        logger.warning("Probe credential unusable", url=log_url, code=exc.code)
         await _probe_audit_fail(
             db,
             user_id,
@@ -1019,7 +1041,7 @@ async def probe_service_url(
         # raw text stays only in the log line below, which
         # `_redact_sensitive_fields` covers.
         ssrf_policy_message = "redirect target refused by SSRF policy"
-        logger.warning("SSRF blocked mid-probe", url=safe_url, reason=str(exc))
+        logger.warning("SSRF blocked mid-probe", url=log_url, reason=str(exc))
         await _probe_audit_fail(
             db,
             user_id,
@@ -1031,7 +1053,7 @@ async def probe_service_url(
         )
 
     except httpx.TimeoutException:
-        logger.warning("Probe timeout", url=safe_url)
+        logger.warning("Probe timeout", url=log_url)
         await _probe_audit_fail(
             db,
             user_id,
@@ -1042,7 +1064,7 @@ async def probe_service_url(
         )
 
     except ArcGISTokenError as exc:
-        logger.warning("ArcGIS token error", url=safe_url, error=str(exc))
+        logger.warning("ArcGIS token error", url=log_url, error=str(exc))
         await _probe_audit_fail(
             db,
             user_id,
@@ -1056,7 +1078,7 @@ async def probe_service_url(
     except httpx.HTTPStatusError as exc:
         resp_status = exc.response.status_code
         if resp_status in (401, 403):
-            logger.warning("Probe auth required", url=safe_url, status=resp_status)
+            logger.warning("Probe auth required", url=log_url, status=resp_status)
             await _probe_audit_fail(
                 db,
                 user_id,
@@ -1067,7 +1089,7 @@ async def probe_service_url(
                 status=resp_status,
             )
         else:
-            logger.warning("Probe remote error", url=safe_url, status=resp_status)
+            logger.warning("Probe remote error", url=log_url, status=resp_status)
             await _probe_audit_fail(
                 db,
                 user_id,
@@ -1079,7 +1101,7 @@ async def probe_service_url(
             )
 
     except httpx.TransportError:
-        logger.warning("Probe unreachable", url=safe_url)
+        logger.warning("Probe unreachable", url=log_url)
         await _probe_audit_fail(
             db,
             user_id,
@@ -1090,7 +1112,7 @@ async def probe_service_url(
         )
 
     except ServiceNotRecognized as exc:
-        logger.info("Probe unrecognized", url=safe_url)
+        logger.info("Probe unrecognized", url=log_url)
         await _probe_audit_fail(
             db,
             user_id,
@@ -1102,7 +1124,7 @@ async def probe_service_url(
 
     logger.info(
         "Probe success",
-        url=safe_url,
+        url=log_url,
         service_type=response.service_type,
         layer_count=len(response.layers),
     )
@@ -1135,11 +1157,13 @@ async def probe_service_url(
 @router.post(
     "/preview/",
     response_model=ServicePreviewResponse,
+    responses={502: BAD_GATEWAY_RESPONSE},
     summary="Preview a remote service layer",
 )
 async def preview_service_layer(
     request: ServicePreviewRequest,
     user: Identity = Depends(require_permission("create_layers")),
+    _preview_slot: None = Depends(hold_preview_slot, scope="function"),
     db: AsyncSession = Depends(get_db),
 ) -> ServicePreviewResponse:
     """Preview a selected remote layer via ogrinfo and create a pending IngestJob.
@@ -1162,8 +1186,10 @@ async def preview_service_layer(
     # None here and travel as a header instead.
     service_token = url_query_token(service_credential)
     safe_url = redact_url_credentials(request.url)
+    log_url = credential_free_url(request.url)
     # Read off `user` before either release below expires it.
     user_id = user.id
+    viewer = IdentitySnapshot.of(user)
     # Released ABOVE the SSRF check, not below: it awaits `getaddrinfo` in a
     # thread, so an unresponsive resolver would otherwise pin the connection
     # before any preview work.
@@ -1172,7 +1198,7 @@ async def preview_service_layer(
     try:
         await validate_url_for_ssrf(request.url)
     except SSRFError as exc:
-        logger.warning("SSRF blocked for preview", url=safe_url, reason=str(exc))
+        logger.warning("SSRF blocked for preview", url=log_url, reason=str(exc))
         await audit_emit(
             db,
             AuditEvent(
@@ -1190,82 +1216,26 @@ async def preview_service_layer(
         await db.commit()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    # Duplicate source detection (ArcGIS and WFS only): the stored URL
-    # includes the layer suffix (via enrich_source_url), so reconstruct the
-    # enriched form before querying (source_url, source_format, created_by).
-    try:
-        _, source_format = get_catalog_port().resolve_service_type(request.service_type)
-        try:
-            base_url, url_layer_id = normalize_arcgis_url(request.url)
-        except Exception:  # broad: malformed input; degrade to raw URL
-            base_url, url_layer_id = request.url, None
-        effective_layer_id = (
-            request.layer_id if request.layer_id is not None else url_layer_id
+    identity = service_identity(
+        request.service_type,
+        request.url,
+        layer_id=request.layer_id,
+        layer_name=request.layer_name,
+    )
+    if identity is not None:
+        existing = await published_copy(db, user_id, identity) or await importing_copy(
+            db, user_id, identity
         )
-        enriched_url = (
-            f"{base_url}/{effective_layer_id}"
-            if effective_layer_id is not None
-            else base_url
-        )
-        # Keyed on the structured `origin_ref` (service_type, base_url, layer
-        # identity), not `origin_uri`'s string spelling, which can drift
-        # across writers and miss a duplicate. `source_url` is only a narrow
-        # fallback for rows whose structured identity migration 0036 could
-        # not backfill (a WFS/OGC row whose service backfill populated
-        # `origin_uri` but left `origin_ref` without url/layer_id, having no
-        # typename to recover), gated on the structured identity being
-        # incomplete, not on `origin_uri IS NULL` alone. `source_url` is
-        # reachable through the metadata PATCH, so keying the guard on it
-        # alone would let an owner edit past it.
-        canonical_layer_id = service_layer_identity(
-            source_format, layer_id=effective_layer_id, layer_name=request.layer_name
-        )
-        origin_ref_url = Dataset.origin_ref["url"].astext
-        origin_ref_layer_id = Dataset.origin_ref["layer_id"].astext
-        existing_stmt = (
-            select(Dataset.id, Record.title)
-            .join(Record, Dataset.record_id == Record.id)
-            .where(
-                or_(
-                    and_(
-                        Dataset.origin_ref["service_type"].astext == source_format,
-                        origin_ref_url == base_url,
-                        origin_ref_layer_id.is_(None)
-                        if canonical_layer_id is None
-                        else origin_ref_layer_id == canonical_layer_id,
-                    ),
-                    and_(
-                        or_(origin_ref_url.is_(None), origin_ref_layer_id.is_(None)),
-                        Dataset.source_url == enriched_url,
-                    ),
-                ),
-                Dataset.source_format == source_format,
-                Record.created_by == user_id,
+        if existing is not None:
+            raise await visible_conflict(
+                db,
+                viewer,
+                existing,
+                "A dataset from this source URL is already registered (existing: "
+                "'{title}'). To pull the latest data into it, refresh that "
+                "dataset instead of importing it again; to keep both, register "
+                "a different layer.",
             )
-            .limit(1)
-        )
-        existing = (await db.execute(existing_stmt)).first()
-        if existing:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={
-                    "code": "duplicate_source",
-                    "message": (
-                        f"A dataset from this source URL is already registered "
-                        f"(existing: '{existing.title}'). To pull the latest data "
-                        f"into it, refresh that dataset instead of importing it "
-                        f"again; to keep both, register a different layer."
-                    ),
-                    "existing_dataset_id": str(existing.id),
-                    "existing_title": existing.title,
-                },
-            )
-    except HTTPException:
-        raise
-    except (ValueError, KeyError, IngestionError):
-        # resolve_service_type raises IngestionError for unknown service
-        # types; skip the duplicate check and let build_gdal_source refuse.
-        pass
 
     # Released again, because the duplicate-source query above re-acquired.
     # Every gate has run and nothing is written yet.
@@ -1297,7 +1267,7 @@ async def preview_service_layer(
                     token=service_token,
                 )
         except ArcGISTokenError as exc:
-            logger.warning("ArcGIS preview token error", url=safe_url, error=str(exc))
+            logger.warning("ArcGIS preview token error", url=log_url, error=str(exc))
             await audit_emit(
                 db,
                 AuditEvent(
@@ -1339,9 +1309,9 @@ async def preview_service_layer(
             # all of these degrade the same way.
             logger.warning(
                 "ArcGIS preview failed",
-                url=safe_url,
+                url=log_url,
                 layer=request.layer_name,
-                error=redact_exception_text(exc),
+                error=http_failure_summary(exc),
             )
             await _fail_preview(db, user_id, request.url, request.layer_name)
 
@@ -1370,7 +1340,7 @@ async def preview_service_layer(
     except ValueError as exc:
         logger.warning(
             "Invalid preview request",
-            url=safe_url,
+            url=log_url,
             service_type=request.service_type,
             error=str(exc),
         )
@@ -1432,14 +1402,14 @@ async def preview_service_layer(
             except (IngestionError, ValueError):
                 logger.warning(
                     "Preview failed after namespace retry",
-                    url=safe_url,
+                    url=log_url,
                     layer=request.layer_name,
                 )
                 await _fail_preview(db, user_id, request.url, request.layer_name)
         else:
             logger.warning(
                 "Preview ogrinfo failed",
-                url=safe_url,
+                url=log_url,
                 layer=request.layer_name,
             )
             await _fail_preview(db, user_id, request.url, request.layer_name)
@@ -1452,7 +1422,7 @@ async def preview_service_layer(
     except Exception:  # broad: GDAL/OGR/HTTP pipeline; record failure, don't abort
         logger.exception(
             "Unexpected error during service preview",
-            url=safe_url,
+            url=log_url,
             layer=request.layer_name,
         )
         await audit_emit(
@@ -1483,7 +1453,7 @@ async def preview_service_layer(
             preview_data["srid"] = fallback_srid
             logger.info(
                 "OGC API preview CRS resolved via collection metadata",
-                url=safe_url,
+                url=log_url,
                 layer=request.layer_name,
                 srid=fallback_srid,
             )

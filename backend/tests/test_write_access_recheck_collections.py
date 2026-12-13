@@ -28,7 +28,7 @@ from tests.write_recheck_races import (  # noqa: F401 - people is a fixture
     people,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("clean_tables")]
 
 
 def _transfer_collection(collection_id: uuid.UUID, owner_id: uuid.UUID):
@@ -139,5 +139,5 @@ async def test_removal_is_refused_after_a_deactivation(
         path += f"/datasets/{dataset_id}"
     resp = await client.delete(path, headers=owner_headers)
 
-    assert resp.status_code == 403, resp.text
+    assert resp.status_code == 401, resp.text
     assert await _members(collection_id) == 1

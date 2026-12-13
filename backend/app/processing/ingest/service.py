@@ -33,8 +33,14 @@ from app.core.service_tokens import (
 )
 from app.core.db.tenant_session import defer_async_with_tenant
 from app.platform.request_credential import refuse_publish_key
-from app.platform.dataset_origin import set_postgis_origin
+from app.platform.dataset_origin import KEEP, SourceBinding, restamp
 from app.platform.extensions import get_processing_port
+from app.core.db.feature_ids import (
+    FEATURE_IDS_REPEAT,
+    TABLE_RELKINDS,
+    VIEW_RELKIND_NAMES,
+)
+from app.processing.ingest.gid_uniqueness import feature_id_issue
 from app.processing.ingest.metadata import (
     GID_UNUSABLE_SQL,
     add_4326_column,
@@ -46,10 +52,27 @@ from app.processing.ingest.metadata import (
     get_table_srid,
     grant_reader_access,
     probe_gid,
+    relation_column_names,
 )
 from app.processing.ingest.schemas import (
+    ALREADY_REGISTERED_CODE,
+    ANALYSIS_OUTPUT_TABLE_CODE,
+    INVALID_TABLE_NAME_CODE,
+    MISNAMED_GEOMETRY_CODE,
+    MISSING_TABLE_CODE,
+    PREVIOUS_VERSION_TABLE_CODE,
+    REGISTER_STEP_FAILED_CODE,
+    REPEATED_GID_CODE,
+    RETIRED_TABLE_NAME_CODE,
+    STAGING_TABLE_CODE,
+    RegistrationRefusal,
     UNDECLARED_SRID_CODE,
+    UNPOPULATED_MATVIEW_CODE,
     UNUSABLE_GID_CODE,
+    VIEW_GID_UNUSABLE_CODE,
+    VIEW_GEOM_4326_MISSING_CODE,
+    VIEW_GID_MISSING_CODE,
+    VIEW_SRID_UNDECLARED_CODE,
     DiscoveredTable,
     RegisterRequest,
     VrtCreateRequest,
@@ -61,12 +84,18 @@ from app.platform.jobs.defer_guard import (
 from app.platform.jobs.heartbeat import (
     ATTEMPT_STAGING_NAME_PATTERN,
     PREVIOUS_VERSION_NAME_PATTERN,
+    RECORDED_ANALYSIS_OUTPUT_BINDS,
+    RECORDED_ANALYSIS_OUTPUT_SQL,
     is_attempt_scoped_staging_table,
     is_previous_version_table,
+    recorded_analysis_output,
 )
 from app.platform.jobs import ledger
 from app.platform.jobs.models import (
     COMMIT_ATTEMPTED_METADATA_KEY,
+    PUBLISHED_FOR_METADATA_KEY,
+    DATABASE_SOURCE_METADATA_KEY,
+    MANIFEST_VERSION_METADATA_KEY,
     IngestJob,
     commit_attempted_marker,
 )
@@ -98,6 +127,47 @@ UNUSABLE_GID_REASON = (
 )
 
 
+# Registration can add a column to a table only; these say what the view,
+# materialized view or foreign table must select instead. ``{kind}`` names it.
+VIEW_GEOM_4326_REASON = (
+    "GeoLens draws maps from a geom_4326 column and can add one only to a "
+    "table. Have the {kind} select a geom_4326 column of linear 2D geometry in "
+    "EPSG:4326, such as ST_Force2D(ST_Transform(ST_CurveToLine(geom), 4326)) "
+    "AS geom_4326, then register it."
+)
+
+VIEW_SRID_REASON = (
+    "PostGIS reports no SRID for its geom column, so GeoLens cannot tell where "
+    "its coordinates are. Have the {kind} cast the column to a typed geometry, "
+    "such as geom::geometry(Point, 4326), then register it."
+)
+
+VIEW_GID_UNUSABLE_REASON = (
+    "GeoLens identifies features by a column named gid, which must be an "
+    "integer. Have the {kind} select an integer gid that names one row each "
+    "and does not change, such as the key of its base table, then register it."
+)
+
+VIEW_GID_REASON = (
+    "GeoLens identifies features by a column named gid and can add one only to "
+    "a table. Have the {kind} select an integer gid that names one row each "
+    "and does not change, such as the key of its base table, then register it."
+)
+
+UNPOPULATED_MATVIEW_REASON = (
+    "It is a materialized view that has not been populated, so it has no rows "
+    "to read. Run REFRESH MATERIALIZED VIEW on it, then register it."
+)
+
+
+REPEATED_GID_REASON = (
+    "Some of its rows share a gid or have none, and GeoLens identifies "
+    "features by gid, so it would serve one feature in place of another. Give "
+    "every row a gid of its own that does not change, such as the key of its "
+    "base table or another persistent integer, then register it."
+)
+
+
 async def _await_provider_call_draining(awaitable: Any) -> Any:
     """Await provider I/O without abandoning its background SDK thread."""
     provider_task = asyncio.ensure_future(awaitable)
@@ -121,9 +191,10 @@ async def discover_unregistered_tables(
 ) -> list[DiscoveredTable]:
     """Find tables in the data schema not yet registered in catalog.datasets.
 
-    Excludes staging tables, old tables, and spatial_ref_sys. Bounded by
-    ``limit``. In multi_tenant, searches the per-tenant ``data_t_{tid}``
-    schema so cross-tenant tables are never returned.
+    Excludes staging tables, old tables, analysis outputs and
+    spatial_ref_sys. Bounded by ``limit``. In multi_tenant, searches the
+    per-tenant ``data_t_{tid}`` schema so cross-tenant tables are never
+    returned.
     """
     from app.core.db.tenant_schema import tenant_data_schema
     from app.core.db.tenant_session import current_tenant_var
@@ -138,54 +209,91 @@ async def discover_unregistered_tables(
     # filter must not apply (catalog.datasets may lack a tenant_id column).
     if is_multi_tenant() and tid is not None:
         tenant_join_clause = "AND d.tenant_id = :tenant_id"
+        retired_scope = "AND (rt.tenant_id IS NULL OR rt.tenant_id = :tenant_id)"
         bind_params = dict(schema=schema, limit=limit, tenant_id=tid)
     else:
         tenant_join_clause = ""
+        retired_scope = "AND rt.tenant_id IS NULL"
         bind_params = dict(schema=schema, limit=limit)
     bind_params["attempt_staging_pattern"] = ATTEMPT_STAGING_NAME_PATTERN
     bind_params["previous_version_pattern"] = PREVIOUS_VERSION_NAME_PATTERN
+    bind_params.update(RECORDED_ANALYSIS_OUTPUT_BINDS)
 
     result = await session.execute(
         text(
             f"""
             SELECT
-                t.table_name,
+                c.relname AS table_name,
+                CASE c.relkind
+                    WHEN 'v' THEN 'view'
+                    WHEN 'm' THEN 'materialized_view'
+                    WHEN 'f' THEN 'foreign_table'
+                    ELSE 'table'
+                END AS kind,
                 gc.type AS geometry_type,
                 gc.srid,
-                CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint END
-                    AS estimated_rows,
+                c.relispopulated AS populated,
+                EXISTS (
+                    SELECT 1 FROM catalog.retired_table_names rt
+                    WHERE rt.table_name = c.relname {retired_scope}
+                ) AS retired,
+                (
+                    ag.attnum IS NULL
+                    AND EXISTS (
+                        SELECT 1 FROM geometry_columns gx
+                        WHERE gx.f_table_schema = :schema
+                            AND gx.f_table_name = c.relname
+                    )
+                ) AS geometry_misnamed,
+                a.attnum IS NOT NULL AS has_gid,
+                ag.attnum IS NOT NULL AS has_geom,
+                a4.attnum IS NOT NULL AS has_geom_4326,
+                CASE WHEN c.relkind <> 'v' AND c.reltuples >= 0
+                    THEN c.reltuples::bigint END AS estimated_rows,
                 {GID_UNUSABLE_SQL} AS gid_unusable
-            FROM information_schema.tables t
-            LEFT JOIN catalog.datasets d ON d.table_name = t.table_name
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            LEFT JOIN catalog.datasets d ON d.table_name = c.relname
                 {tenant_join_clause}
             LEFT JOIN geometry_columns gc
                 ON gc.f_table_schema = :schema
-                AND gc.f_table_name = t.table_name
+                AND gc.f_table_name = c.relname
                 AND gc.f_geometry_column = 'geom'
-            LEFT JOIN pg_catalog.pg_class c
-                ON c.relname = t.table_name
-                AND c.relnamespace = (
-                    SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = :schema
-                )
             LEFT JOIN pg_catalog.pg_attribute a
                 ON a.attrelid = c.oid
                 AND a.attname = 'gid'
                 AND NOT a.attisdropped
-            WHERE t.table_schema = :schema
-                AND t.table_type = 'BASE TABLE'
+            LEFT JOIN pg_catalog.pg_attribute ag
+                ON ag.attrelid = c.oid
+                AND ag.attname = 'geom'
+                AND NOT ag.attisdropped
+            LEFT JOIN pg_catalog.pg_attribute a4
+                ON a4.attrelid = c.oid
+                AND a4.attname = 'geom_4326'
+                AND NOT a4.attisdropped
+            WHERE n.nspname = :schema
+                -- information_schema.tables omits materialized views; its
+                -- privilege test is the one registration applies.
+                AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                AND (pg_has_role(c.relowner, 'USAGE')
+                    OR has_table_privilege(c.oid,
+                        'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                    OR has_any_column_privilege(c.oid,
+                        'SELECT, INSERT, UPDATE, REFERENCES'))
                 AND d.table_name IS NULL
-                AND t.table_name NOT LIKE '%\\_staging' ESCAPE '\\'
-                AND t.table_name NOT LIKE '%\\_old' ESCAPE '\\'
+                AND c.relname NOT LIKE '%\\_staging' ESCAPE '\\'
+                AND c.relname NOT LIKE '%\\_old' ESCAPE '\\'
                 -- The two patterns above are the swap's names.
                 -- `attempt_scoped_staging_table` produces
                 -- `<base>_staging_<32 hex>`, which ends in neither, so a
                 -- staging table leaked by a worker that died mid-import would
                 -- be listed here and permanently registerable. Same expression
                 -- the registration refusal uses.
-                AND t.table_name !~ :attempt_staging_pattern
-                AND t.table_name !~ :previous_version_pattern
-                AND t.table_name != 'spatial_ref_sys'
-            ORDER BY t.table_name
+                AND c.relname !~ :attempt_staging_pattern
+                AND c.relname !~ :previous_version_pattern
+                AND NOT {RECORDED_ANALYSIS_OUTPUT_SQL}
+                AND c.relname != 'spatial_ref_sys'
+            ORDER BY c.relname
             LIMIT :limit
             """
         ).bindparams(**bind_params)
@@ -193,6 +301,7 @@ async def discover_unregistered_tables(
     return [
         DiscoveredTable(
             table_name=row["table_name"],
+            kind=row["kind"],
             geometry_type=row["geometry_type"],
             srid=row["srid"],
             estimated_rows=row["estimated_rows"],
@@ -204,10 +313,23 @@ async def discover_unregistered_tables(
 
 def _discovery_refusal(row: Any) -> str | None:
     """The code registration would refuse a discovered table with, if any."""
+    is_table = row["kind"] == "table"
+    if row["kind"] == "materialized_view" and not row["populated"]:
+        return UNPOPULATED_MATVIEW_CODE
+    if row["retired"]:
+        return RETIRED_TABLE_NAME_CODE
+    if row["geometry_misnamed"]:
+        return MISNAMED_GEOMETRY_CODE
     if row["srid"] == 0:
-        return UNDECLARED_SRID_CODE
+        return UNDECLARED_SRID_CODE if is_table else VIEW_SRID_UNDECLARED_CODE
+    if not is_table:
+        # Only a table can be given either column.
+        if row["has_geom"] and not row["has_geom_4326"]:
+            return VIEW_GEOM_4326_MISSING_CODE
+        if not row["has_gid"]:
+            return VIEW_GID_MISSING_CODE
     if row["gid_unusable"]:
-        return UNUSABLE_GID_CODE
+        return UNUSABLE_GID_CODE if is_table else VIEW_GID_UNUSABLE_CODE
     return None
 
 
@@ -247,13 +369,20 @@ async def admit_import_commit(
     db: AsyncSession,
     job: IngestJob,
     attempt_id: uuid.UUID | None,
+    file_path: str | None,
     commit_metadata: dict,
+    publisher: uuid.UUID,
 ) -> None:
     """Commit an import commit's metadata onto its job, or raise 400 when another writer took it.
 
+    ``file_path`` is the path the caller read, and sized any quota check
+    from, before this lock. ``publisher`` is the committing account, which
+    the dataset will belong to.
+
     The row lock orders concurrent commits of one upload, and the dispatch
     marker rides this commit, so a later one finds the job taken. It also
-    refuses when a cancel or retry moved the status or attempt.
+    refuses when a cancel or retry moved the status or attempt, and when the
+    job has no file_path and no source_url yet, leaving it committable.
     """
     await db.refresh(job, with_for_update=True)
     if (
@@ -266,11 +395,23 @@ async def admit_import_commit(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Job already processed",
         )
+    # A presigned upload has no file_path until its completion call. Marking
+    # it committed now would leave nothing to dispatch and refuse every later
+    # commit, and completion takes this same row lock to bind the path. A
+    # path bound after the caller's read was never sized against the quota;
+    # a retry reads and sizes it.
+    if job.file_path != file_path or (not job.file_path and not job.source_url):
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Job has no file_path and no source_url — complete the upload before committing",
+        )
     # Service jobs already carry service_type and layer_id from preview.
     job.user_metadata = {
         **(job.user_metadata or {}),
         **commit_metadata,
         **commit_attempted_marker(),
+        PUBLISHED_FOR_METADATA_KEY: str(publisher),
     }
     await db.commit()
 
@@ -731,38 +872,67 @@ async def create_ingest_job(
     return job
 
 
-def registration_failure_reason(exc: Exception, table_name: str) -> str:
-    """What a failed bulk registration item reports: its refusal or a code."""
+def registration_failure(exc: Exception, table_name: str) -> dict[str, str | None]:
+    """A failed bulk item's ``error`` (its refusal or a code) and ``refusal_code``."""
     if not is_composed_exception(exc):
         logger.error(
             "Unexpected error during bulk table registration",
             table_name=table_name,
             exc_info=exc,
         )
-    return redact_failure_reason(exc)
+    return {
+        "error": redact_failure_reason(exc),
+        "refusal_code": exc.code if isinstance(exc, RegistrationRefusal) else None,
+    }
 
 
-def _step_refusal(message: str, exc: Exception) -> ValueError:
+def _step_refusal(message: str, exc: Exception) -> RegistrationRefusal:
     """``message``, ending with the cause only when this codebase wrote it.
 
     A driver's text can quote the statement or the table's rows, and this
     message reaches the response.
     """
     if is_composed_exception(exc):
-        return ValueError(f"{message}: {redact_failure_reason(exc)}")
+        return RegistrationRefusal(
+            f"{message}: {redact_failure_reason(exc)}", code=REGISTER_STEP_FAILED_CODE
+        )
     logger.warning("register_table_step_failed", step=message, exc_info=exc)
-    return ValueError(f"{message}.")
+    return RegistrationRefusal(f"{message}.", code=REGISTER_STEP_FAILED_CODE)
 
 
 async def _ensure_keyable_gid(
-    session: AsyncSession, table_name: str, *, schema: str
-) -> None:
-    """Refuse a ``gid`` readers cannot key features on; add one where there is none."""
+    session: AsyncSession, table_name: str, *, schema: str, kind: str
+) -> str | None:
+    """Refuse a ``gid`` readers cannot key features on; add one to a table that has none.
+
+    Returns the ``feature_id_issue`` a view's ``gid`` leaves on its dataset.
+    """
     keyable = await probe_gid(session, table_name, schema=schema)
-    if keyable is False:
-        raise ValueError(
-            f"Table '{table_name}' cannot be registered. {UNUSABLE_GID_REASON}"
+    if keyable is None and kind not in TABLE_RELKINDS:
+        raise RegistrationRefusal(
+            f"'{table_name}' cannot be registered. "
+            + VIEW_GID_REASON.format(kind=VIEW_RELKIND_NAMES[kind]),
+            code=VIEW_GID_MISSING_CODE,
         )
+    if keyable is False and kind not in TABLE_RELKINDS:
+        raise RegistrationRefusal(
+            f"'{table_name}' cannot be registered. "
+            + VIEW_GID_UNUSABLE_REASON.format(kind=VIEW_RELKIND_NAMES[kind]),
+            code=VIEW_GID_UNUSABLE_CODE,
+        )
+    if keyable is False:
+        raise RegistrationRefusal(
+            f"Table '{table_name}' cannot be registered. {UNUSABLE_GID_REASON}",
+            code=UNUSABLE_GID_CODE,
+        )
+    if keyable:
+        issue = await feature_id_issue(session, table_name, schema=schema)
+        if issue == FEATURE_IDS_REPEAT:
+            raise RegistrationRefusal(
+                f"'{table_name}' cannot be registered. {REPEATED_GID_REASON}",
+                code=REPEATED_GID_CODE,
+            )
+        return issue
     if keyable is None:
         try:
             async with session.begin_nested():
@@ -770,6 +940,116 @@ async def _ensure_keyable_gid(
         except Exception as exc:  # broad: ALTER TABLE inside savepoint can fail for schema/permission reasons
             raise _step_refusal(
                 f"Failed to add a gid column to '{table_name}'", exc
+            ) from exc
+    return None
+
+
+async def _registrable_kind(
+    session: AsyncSession, table_name: str, *, schema: str
+) -> str:
+    """The relation's ``pg_class.relkind``; refuses a missing one or an unpopulated materialized view.
+
+    pg_class rather than information_schema.tables, which omits materialized
+    views; the privilege test is the one information_schema applies, so a
+    relation the role cannot see still does not exist.
+    """
+    relation = (
+        await session.execute(
+            text(
+                "SELECT c.relkind::text AS kind, c.relispopulated AS populated "
+                "FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = :schema AND c.relname = :table_name "
+                "AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+                "AND (pg_has_role(c.relowner, 'USAGE') "
+                "OR has_table_privilege(c.oid, "
+                "'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') "
+                "OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))"
+            ).bindparams(schema=schema, table_name=table_name)
+        )
+    ).first()
+    if relation is None:
+        raise RegistrationRefusal(
+            f"Table '{schema}.{table_name}' does not exist.", code=MISSING_TABLE_CODE
+        )
+    # Any read of an unpopulated materialized view raises, starting with
+    # registration's gid check.
+    if not relation.populated:
+        raise RegistrationRefusal(
+            f"'{table_name}' cannot be registered. {UNPOPULATED_MATVIEW_REASON}",
+            code=UNPOPULATED_MATVIEW_CODE,
+        )
+    return relation.kind
+
+
+def _refuse_view_without_geom_4326(
+    table_name: str, *, kind: str, has_geom: bool, has_4326: bool
+) -> None:
+    """Refuse a spatial view, materialized view or foreign table with no ``geom_4326``."""
+    if has_geom and not has_4326 and kind not in TABLE_RELKINDS:
+        raise RegistrationRefusal(
+            f"'{table_name}' cannot be registered. "
+            + VIEW_GEOM_4326_REASON.format(kind=VIEW_RELKIND_NAMES[kind]),
+            code=VIEW_GEOM_4326_MISSING_CODE,
+        )
+
+
+async def _ensure_geom_4326(
+    session: AsyncSession, table_name: str, *, schema: str, kind: str, has_4326: bool
+) -> None:
+    """Add a table's ``geom_4326``, or make sure the existing one is linear.
+
+    A view, materialized view or foreign table must bring its own, and is only read.
+    """
+    if kind not in TABLE_RELKINDS:
+        try:
+            async with session.begin_nested():
+                await linearize_existing_4326(
+                    session,
+                    table_name,
+                    schema=schema,
+                    view_kind=VIEW_RELKIND_NAMES[kind],
+                )
+        except Exception as exc:  # broad: the SELECT inside the savepoint can fail for schema/permission reasons
+            if is_composed_exception(exc):
+                raise
+            raise _step_refusal(
+                f"Failed to read geom_4326 on '{table_name}'", exc
+            ) from exc
+    elif not has_4326:
+        srid = await get_table_srid(session, table_name, schema=schema)
+        # Savepoint so a partial failure (column added, index creation
+        # failed) rolls back cleanly instead of a half-indexed table.
+        # A stored generated column: adding it costs one table rewrite
+        # with no dead tuples instead of a full-table UPDATE, and later
+        # out-of-band writes to geom stay visible without a refresh.
+        try:
+            async with session.begin_nested():
+                await add_4326_column(
+                    session,
+                    table_name,
+                    srid or 4326,
+                    schema=schema,
+                    generated=True,
+                )
+        except Exception as exc:  # broad: ALTER TABLE/CREATE INDEX inside savepoint can fail for schema/permission reasons
+            raise _step_refusal(
+                f"Failed to add geom_4326 column to '{table_name}'", exc
+            ) from exc
+    else:
+        # A table registered after migration 0034 is invisible to its
+        # backfill, and readers apply no per-read ST_CurveToLine, so a
+        # pre-existing geom_4326 written by someone else could reach
+        # readers curved. Linearity is enforced here, on the write
+        # boundary.
+        try:
+            async with session.begin_nested():
+                await linearize_existing_4326(session, table_name, schema=schema)
+        except RegistrationRefusal:
+            raise
+        except Exception as exc:  # broad: UPDATE inside savepoint can fail for schema/permission reasons
+            raise _step_refusal(
+                f"Failed to linearize geom_4326 on '{table_name}'", exc
             ) from exc
 
 
@@ -784,7 +1064,9 @@ async def register_existing_table(
 
     Verifies the table exists, checks for duplicate registration,
     ensures the gid and geom_4326 columns and reader access, extracts
-    metadata, and creates a Dataset record.
+    metadata, and creates a Dataset record. A view, materialized view or
+    foreign table must already have both columns, since only a table can be
+    given one, and nothing is written to it.
 
     Registered-table linear-geometry contract: ``geom_4326`` on a registered
     table must stay linear (no CIRCULARSTRING, COMPOUNDCURVE, CURVEPOLYGON,
@@ -793,10 +1075,13 @@ async def register_existing_table(
     registration serves from the live table the owner keeps writing to
     directly. A later curved row degrades tiles/reads/analysis for that
     dataset only. STORED GENERATED ``geom_4326`` columns fall under the same
-    contract. Direct writes can also leave ``geom_4326`` stale or NULL,
-    invisible to every reader that filters on it; ``refresh_postgis``
+    contract. Direct writes can also leave a plain ``geom_4326`` stale or
+    NULL, invisible to every reader that filters on it; ``refresh_postgis``
     re-derives the column, and restores it plus its GiST index and the
     reader grant if the table was dropped and recreated without them.
+    Registration now creates ``geom_4326`` as a stored generated column
+    instead, which re-derives itself on every write, so it never goes
+    stale; a plain column the owner already had keeps the old behaviour.
 
     ``managed`` declares the caller created the table, so deleting the
     dataset may drop it again. Defaults False since the two register
@@ -809,9 +1094,10 @@ async def register_existing_table(
 
     # Validate table name to prevent SQL injection
     if not re.match(r"^[a-z0-9_]+$", table_name):
-        raise ValueError(
+        raise RegistrationRefusal(
             f"Invalid table name: {table_name!r}. "
-            "Must contain only lowercase letters, digits, and underscores."
+            "Must contain only lowercase letters, digits, and underscores.",
+            code=INVALID_TABLE_NAME_CODE,
         )
 
     from app.core.db.tenant_schema import tenant_data_schema
@@ -830,29 +1116,21 @@ async def register_existing_table(
     # attempt-scoped shape is refused; `parcels_staging` and `parcels_old` are
     # names an ordinary title can produce.
     if is_attempt_scoped_staging_table(table_name):
-        raise ValueError(
+        raise RegistrationRefusal(
             f"Table '{table_name}' is an import staging table. It belongs to a "
             "single import attempt and is dropped when that attempt ends, so a "
             "dataset registered against it would lose its rows. Rename the "
-            "table if you mean to keep it."
+            "table if you mean to keep it.",
+            code=STAGING_TABLE_CODE,
         )
     if is_previous_version_table(table_name):
-        raise ValueError(
-            f"Table '{table_name}' holds one of a dataset's kept previous "
-            "versions, which GeoLens drops once the dataset keeps more than its "
-            "limit or is deleted. Rename the table if you mean to keep it."
+        raise RegistrationRefusal(
+            f"Table '{table_name}' is named as a dataset's kept previous version, "
+            "a name GeoLens leaves on a registered table it stopped keeping. "
+            "Rename the table to a new name, then register it again.",
+            code=PREVIOUS_VERSION_TABLE_CODE,
         )
-
-    result = await session.execute(
-        text(
-            "SELECT EXISTS ("
-            "  SELECT 1 FROM information_schema.tables "
-            "  WHERE table_schema = :schema AND table_name = :table_name"
-            ")"
-        ).bindparams(schema=_schema, table_name=table_name)
-    )
-    if not result.scalar():
-        raise ValueError(f"Table '{_schema}.{table_name}' does not exist.")
+    kind = await _registrable_kind(session, table_name, schema=_schema)
 
     Dataset = get_processing_port().get_dataset_orm_class()
 
@@ -860,7 +1138,17 @@ async def register_existing_table(
         select(Dataset).where(Dataset.table_name == table_name)
     )
     if existing.scalar_one_or_none() is not None:
-        raise ValueError(f"Table '{table_name}' is already registered as a dataset.")
+        raise RegistrationRefusal(
+            f"Table '{table_name}' is already registered as a dataset.",
+            code=ALREADY_REGISTERED_CODE,
+        )
+    # After the relation was found, so the job row that records it is seen too.
+    if not managed and await recorded_analysis_output(session, table_name):
+        raise RegistrationRefusal(
+            f"Table '{table_name}' is reserved for an analysis job and can't be "
+            "registered by hand.",
+            code=ANALYSIS_OUTPUT_TABLE_CODE,
+        )
 
     # Registration takes a table name straight from the caller instead of
     # generate_table_name, so the retirement probe has to repeat here or it's
@@ -879,22 +1167,15 @@ async def register_existing_table(
         .limit(1)
     )
     if retired.scalar_one_or_none() is not None:
-        raise ValueError(
+        raise RegistrationRefusal(
             f"Table '{table_name}' carries the name of a deleted dataset and "
-            "cannot be registered. Rename the table and register it again."
+            "cannot be registered. Rename the table and register it again.",
+            code=RETIRED_TABLE_NAME_CODE,
         )
 
-    geom_result = await session.execute(
-        text(
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_schema = :schema AND table_name = :table_name "
-            "AND column_name IN ('geom', 'geom_4326')"
-        ).bindparams(schema=_schema, table_name=table_name)
-    )
-    geom_cols = {row[0] for row in geom_result.all()}
-
-    has_geom = "geom" in geom_cols
-    has_4326 = "geom_4326" in geom_cols
+    columns = await relation_column_names(session, table_name, schema=_schema)
+    has_geom = "geom" in columns
+    has_4326 = "geom_4326" in columns
 
     # A spatial table whose geometry lives under any other name would
     # register silently as non-spatial, since extract_metadata reports
@@ -912,11 +1193,12 @@ async def register_existing_table(
         )
         found = other_geom.scalar_one_or_none()
         if found is not None:
-            raise ValueError(
+            raise RegistrationRefusal(
                 f"Table '{table_name}' stores geometry in a column named "
                 f"'{found}'. GeoLens reads geometry from a column named "
                 "'geom'. Rename the column, or re-export the table with "
-                "`-lco GEOMETRY_NAME=geom`."
+                "`-lco GEOMETRY_NAME=geom`.",
+                code=MISNAMED_GEOMETRY_CODE,
             )
 
     from app.processing.ingest.tasks_common import (
@@ -928,39 +1210,30 @@ async def register_existing_table(
     _grant_role = _current_tenant_role()
 
     if has_geom and await get_declared_srid(session, table_name, schema=_schema) == 0:
-        raise ValueError(
-            f"Table '{table_name}' cannot be registered. {UNDECLARED_SRID_REASON}"
+        if kind in TABLE_RELKINDS:
+            raise RegistrationRefusal(
+                f"Table '{table_name}' cannot be registered. {UNDECLARED_SRID_REASON}",
+                code=UNDECLARED_SRID_CODE,
+            )
+        raise RegistrationRefusal(
+            f"'{table_name}' cannot be registered. "
+            + VIEW_SRID_REASON.format(kind=VIEW_RELKIND_NAMES[kind]),
+            code=VIEW_SRID_UNDECLARED_CODE,
         )
 
-    await _ensure_keyable_gid(session, table_name, schema=_schema)
+    # Ahead of the gid check, which reads every row: this needs only the columns.
+    _refuse_view_without_geom_4326(
+        table_name, kind=kind, has_geom=has_geom, has_4326=has_4326
+    )
+
+    gid_issue = await _ensure_keyable_gid(
+        session, table_name, schema=_schema, kind=kind
+    )
 
     if has_geom:
-        if not has_4326:
-            srid = await get_table_srid(session, table_name, schema=_schema)
-            # Savepoint so a partial failure (column added, index creation
-            # failed) rolls back cleanly instead of a half-indexed table.
-            try:
-                async with session.begin_nested():
-                    await add_4326_column(
-                        session, table_name, srid or 4326, schema=_schema
-                    )
-            except Exception as exc:  # broad: ALTER TABLE/CREATE INDEX inside savepoint can fail for schema/permission reasons
-                raise _step_refusal(
-                    f"Failed to add geom_4326 column to '{table_name}'", exc
-                ) from exc
-        else:
-            # A table registered after migration 0034 is invisible to its
-            # backfill, and readers apply no per-read ST_CurveToLine, so a
-            # pre-existing geom_4326 written by someone else could reach
-            # readers curved. Linearity is enforced here, on the write
-            # boundary.
-            try:
-                async with session.begin_nested():
-                    await linearize_existing_4326(session, table_name, schema=_schema)
-            except Exception as exc:  # broad: UPDATE inside savepoint can fail for schema/permission reasons
-                raise _step_refusal(
-                    f"Failed to linearize geom_4326 on '{table_name}'", exc
-                ) from exc
+        await _ensure_geom_4326(
+            session, table_name, schema=_schema, kind=kind, has_4326=has_4326
+        )
 
     await grant_reader_access(session, table_name, schema=_schema, role=_grant_role)
 
@@ -990,6 +1263,7 @@ async def register_existing_table(
         visibility=request.visibility,
         ingestion=ingestion,
     )
+    dataset.feature_id_issue = gid_issue
 
     # Registration serves from the live table, so the origin is that table:
     # schema-qualified name only, no host/port/DSN/credential.
@@ -998,7 +1272,12 @@ async def register_existing_table(
     # metadata in, not one read from dataset.tenant_id: the INSERT sends
     # tenant_id NULL and a trigger fills it in the database, so the ORM
     # attribute never sees the real value.
-    set_postgis_origin(dataset, table_name, schema=_schema, managed=managed)
+    restamp(
+        dataset,
+        SourceBinding.postgis(table_name, schema=_schema, managed=managed),
+        contacted_at=None,
+        refreshed_at=KEEP,
+    )
 
     return dataset
 
@@ -1266,20 +1545,20 @@ async def claim_fan_out_parent(
 ) -> bool:
     """CAS the parent ``pending -> fanned_out`` BEFORE any child is dispatched.
 
-    Dispatching children first and CASing the terminal state after the loop
-    would let a cancel commit mid-loop while an already-deferred fast child
-    claimed and completed before cleanup: the child CAS refused the terminal
-    row, so a 200 cancel still created that child's dataset. This CAS is the
-    mutex for the whole dispatch. It commits before the first child exists,
-    so only two clean orderings remain: cancel first (zero children ever
-    created, endpoint 409s, nothing to reconcile), or this CAS first (parent
-    terminal, every cancel 409s, each child is its own individually
-    cancellable job). Committed here rather than riding a later flush, since
-    a fence is only a fence once durable.
-
-    Returns whether the claim landed. The caller renders the refusal.
+    The CAS is the mutex for the whole dispatch: committed before the first
+    child exists, it lets a cancel either land first (no child is ever created,
+    the route 409s) or find the parent terminal and 409, leaving each child
+    individually cancellable. A portal link the route merged into ``job`` rides
+    the same fenced write; flushed ahead of it, the link would land on a row the
+    fence refuses. Returns whether the claim landed, for the caller to report.
     """
-    claimed = await ledger.fan_out(session, job.id, parent_attempt_id)
+    from sqlalchemy.orm.attributes import instance_state, set_committed_value
+
+    merged = instance_state(job).attrs.user_metadata.history.added
+    if merged:
+        set_committed_value(job, "user_metadata", merged[0])
+    values = {"user_metadata": merged[0]} if merged else None
+    claimed = await ledger.fan_out(session, job.id, parent_attempt_id, values=values)
     await session.commit()
     return claimed
 
@@ -1372,6 +1651,16 @@ def _assert_commit_credential_dispatchable(
         refuse_without_credential_store(door="import", operation="import")
 
 
+def _local_file_size(file_path: str) -> int:
+    """The size of a local staged file, or 0 for a storage key or an unreadable one."""
+    if not file_path.startswith("/"):
+        return 0
+    try:
+        return os.path.getsize(file_path) if Path(file_path).exists() else 0
+    except OSError:
+        return 0
+
+
 async def queue_ingest_job(
     job: IngestJob,
     user_id: str,
@@ -1382,7 +1671,8 @@ async def queue_ingest_job(
 ) -> None:
     """Route a committed ingest job to the right Procrastinate task.
 
-    Chooses between ``ingest_service`` (source_url set), ``ingest_raster``
+    Chooses between ``ingest_database`` (a ``database_source`` in the job's
+    metadata), ``ingest_service`` (source_url set), ``ingest_raster``
     (file_type=raster), ``ingest_tileset`` (file_type=tiles3d),
     ``ingest_pointcloud`` (file_type=pointcloud) and ``ingest_file`` (default
     vector path), and sends small vector files to the priority queue.
@@ -1406,8 +1696,6 @@ async def queue_ingest_job(
     ArcGIS that means only a username/password or a named API key, since
     that transport has room for a token and nothing else.
     """
-    import os
-
     from app.platform.service_auth import (
         bearer_credential,
         wire_credential,
@@ -1421,12 +1709,37 @@ async def queue_ingest_job(
     )
     from app.processing.ingest.constants import PRIORITY_QUEUE_THRESHOLD_BYTES
     from app.processing.ingest.tasks import (
+        ingest_database,
         ingest_file,
+        ingest_manifest_v2_file,
+        ingest_manifest_v2_raster,
         ingest_pointcloud,
         ingest_raster,
         ingest_service,
         ingest_tileset,
     )
+
+    # A manifest version 2 create, under names earlier workers lack.
+    manifest_v2 = (job.user_metadata or {}).get(MANIFEST_VERSION_METADATA_KEY) == "2"
+
+    database_source = (job.user_metadata or {}).get(DATABASE_SOURCE_METADATA_KEY)
+    if database_source is not None:
+
+        async def _defer_database() -> None:
+            await defer_async_with_tenant(
+                ingest_database,
+                job_id=str(job.id),
+                attempt_id=str(job.attempt_id),
+                user_id=user_id,
+            )
+
+        await defer_with_orphan_guard(
+            _defer_database,
+            rollback=make_ingest_job_failed_rollback(job),
+            db=db,
+            job=job,
+        )
+        return
 
     if job.source_url and not job.file_path:
         # Capture source_url into a local so mypy preserves the ``str``
@@ -1505,7 +1818,7 @@ async def queue_ingest_job(
     file_path = job.file_path
 
     whole_file_task = {
-        "raster": ingest_raster,
+        "raster": ingest_manifest_v2_raster if manifest_v2 else ingest_raster,
         TILESET_FILE_TYPE: ingest_tileset,
         POINTCLOUD_FILE_TYPE: ingest_pointcloud,
     }.get((job.user_metadata or {}).get("file_type"))
@@ -1529,18 +1842,10 @@ async def queue_ingest_job(
         return
 
     # Vector file — route small files to the priority queue.
-    file_size = 0
-    if file_path.startswith("/"):
-        try:
-            if Path(file_path).exists():
-                file_size = os.path.getsize(file_path)
-        except OSError:
-            pass  # If we can't stat, use default queue
-
-    use_priority = 0 < file_size <= PRIORITY_QUEUE_THRESHOLD_BYTES
+    use_priority = 0 < _local_file_size(file_path) <= PRIORITY_QUEUE_THRESHOLD_BYTES
 
     async def _defer_vector() -> None:
-        task = ingest_file
+        task = ingest_manifest_v2_file if manifest_v2 else ingest_file
         if use_priority:
             task = task.configure(queue="priority")
         await defer_async_with_tenant(

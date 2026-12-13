@@ -22,23 +22,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.permissions import EDIT_METADATA
 from app.core.failure_reason import redact_failure_reason
 from app.core.geo import unknown_srid_refusal
+from app.core.geometry_build_errors import columns_missing
+from app.core.missing_crs import check_missing_crs
 from app.core.upload_errors import (
     CodedRefusal,
-    IngestCeilingError,
-    UnsafeUploadError,
     geometry_loss_refusal,
     refusal_detail,
+    registered_table_reupload_refusal,
 )
 from app.core.identity import Identity
 from app.core.async_io import (
     run_in_thread_draining,
     run_in_thread_draining_capture_cancel,
 )
-from app.modules.auth.dependencies import require_permission
+from app.modules.auth.dependencies import hold_preview_slot, require_permission
 from app.modules.catalog.authorization import check_dataset_write_access
 from app.modules.catalog.features.service import lock_catalog_rows_for_write
 from app.core.config import settings
-from app.core.db.tenant_session import defer_async_with_tenant
+from app.core.db.tenant_schema import tenant_data_schema
+from app.core.db.tenant_session import current_tenant_var, defer_async_with_tenant
 from app.modules.catalog.datasets.domain.schemas import (
     ReuploadCommitRequest,
     ReuploadCommitResponse,
@@ -53,6 +55,12 @@ from app.modules.catalog.datasets.domain.service import (
     get_dataset,
 )
 from app.core.dependencies import get_db
+from app.platform.source_geometry_columns import (
+    build_srid,
+    columns_to_build,
+    declared_build_type,
+    recorded_geometry_selection,
+)
 from app.platform.jobs.defer_guard import (
     defer_with_orphan_guard,
     make_ingest_job_failed_rollback,
@@ -75,7 +83,7 @@ from app.platform.refresh import verification as refresh_policy
 from app.platform.refresh.service import DatasetBusyError, create_pending_run
 from app.platform.column_names import stored_column_names
 from app.platform.request_credential import refuse_publish_key
-from app.platform.dataset_origin import classify_origin
+from app.platform.dataset_origin import classify_origin, operator_owns_live_relation
 from app.platform.extensions import get_catalog_port
 from app.core.persistent_config import UPLOAD_MAX_SIZE_MB, get_allowed_extensions_list
 from app.core.record_types import is_table_or_raster_backed
@@ -87,6 +95,7 @@ from app.modules.catalog.sources.adapters.arcgis import (
     normalize_arcgis_url,
 )
 from app.modules.catalog.sources.preview import build_gdal_source, run_service_preview
+from app.modules.catalog.sources.preview import ServicePreviewTimeoutError
 from app.modules.catalog.sources.schemas import service_credential_from_request
 from app.platform.service_auth import (
     credential_or_422,
@@ -95,12 +104,19 @@ from app.platform.service_auth import (
     wire_credential,
 )
 from app.platform.security import SSRFError, make_safe_client, validate_url_for_ssrf
+from app.platform.source_copies import (
+    duplicate_source_conflict,
+    rebound_copy,
+    service_identity,
+    visible_copy,
+)
 from app.platform.storage import get_storage
 from app.platform.storage.titiler_url import resolve_current_storage_key
 from app.platform.upload_filenames import (
     refuse_control_characters,
     safe_upload_basename,
 )
+from app.platform.vector_preview import preview_vector_file
 from app.standards.ogc.errors import (
     BAD_GATEWAY_RESPONSE,
     ERROR_RESPONSES_WRITE,
@@ -301,6 +317,16 @@ def _refuse_publish_key_irreversible_replace(db: AsyncSession, dataset) -> None:
         )
 
 
+async def refuse_registered_table_replace(db: AsyncSession, dataset) -> None:
+    """Raise the coded 409 when a replacement would rename a registered table."""
+    schema = tenant_data_schema(current_tenant_var.get())
+    if await operator_owns_live_relation(db, dataset, schema=schema):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=refusal_detail(registered_table_reupload_refusal()),
+        )
+
+
 def _assert_compatible_record_type(
     dataset,
     filename: str | None,
@@ -426,6 +452,7 @@ async def reupload_dataset(
             detail="Dataset not found",
         )
     await check_dataset_write_access(db, dataset, dataset_id, user)
+    await refuse_registered_table_replace(db, dataset)
     _refuse_publish_key_irreversible_replace(db, dataset)
     _assert_compatible_record_type(dataset, file.filename)
 
@@ -439,10 +466,8 @@ async def reupload_dataset(
         )
 
     # Per-user quota check before any staging or job creation.
-    # The REPLACEMENT variant: the creation-shaped check would refuse at the
-    # dataset-count cap, locking an owner at their limit out of replacing
-    # datasets they already own, and would charge the incoming file on top of
-    # the bytes this dataset already contributes.
+    # The REPLACEMENT variant: the creation-shaped check would charge the
+    # incoming file on top of the bytes this dataset already contributes.
     incoming_bytes = file.size if file.size is not None else 0
     await check_replacement_quota(
         db,
@@ -564,6 +589,7 @@ async def reupload_service_preview(
     dataset_id: uuid.UUID,
     request: ReuploadServicePreviewRequest,
     user: Identity = Depends(require_permission("edit_metadata")),
+    _preview_slot: None = Depends(hold_preview_slot, scope="function"),
     db: AsyncSession = Depends(get_db),
 ) -> ReuploadPreviewResponse:
     """Preview a remote service layer for dataset re-upload."""
@@ -582,10 +608,29 @@ async def reupload_service_preview(
             detail="Dataset not found",
         )
     await check_dataset_write_access(db, dataset, dataset_id, user)
+    await refuse_registered_table_replace(db, dataset)
 
     # Surface cross-record-type swaps as a useful 400 before the
     # pipeline executes (vector→raster or any→VRT explodes deep otherwise).
     _assert_compatible_record_type(dataset, None, service_type=request.service_type)
+    existing = await rebound_copy(
+        db,
+        service_identity(
+            request.service_type,
+            request.url,
+            layer_id=request.layer_id,
+            layer_name=request.layer_name,
+        ),
+        dataset,
+    )
+    if existing is not None:
+        existing = await visible_copy(db, existing, user)
+        raise duplicate_source_conflict(
+            existing,
+            f"This dataset's owner already holds this layer in another dataset "
+            f"(existing: '{existing.title}'). Refresh that dataset instead of "
+            "re-uploading the layer here.",
+        )
 
     # Hand the pooled connection back before DNS, the page fetches and
     # ogrinfo. The rollback expires every ORM instance, so the dataset facts
@@ -643,6 +688,8 @@ async def reupload_service_preview(
             layer_arg,
             credential=credential,
         )
+    except ServicePreviewTimeoutError as exc:
+        raise exc.http_error() from None
     except IngestionError:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -753,6 +800,7 @@ async def reupload_preview(
     # for multi-layer files; single-layer callers may omit the body entirely.
     request: ReuploadPreviewRequest | None = None,
     user: Identity = Depends(require_permission("edit_metadata")),
+    _preview_slot: None = Depends(hold_preview_slot, scope="function"),
     db: AsyncSession = Depends(get_db),
 ) -> ReuploadPreviewResponse:
     """Preview the schema diff between old dataset and new upload.
@@ -790,11 +838,23 @@ async def reupload_preview(
         dataset_id=dataset_id,
         user_id=user.id,
     )
+    await refuse_registered_table_replace(db, dataset)
 
     if job.status != "pending":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Job already processed",
+        )
+
+    # An unassigned EPSG code is refused here as the commit refuses it, so a
+    # typed code is rejected before the person confirms.
+    srid_refusal = await unknown_srid_refusal(
+        db, request.srid_override if request else None
+    )
+    if srid_refusal:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=srid_refusal,
         )
 
     # Hand the pooled connection back before the S3 download and
@@ -809,6 +869,12 @@ async def reupload_preview(
     prior_geometry_type = dataset.geometry_type
     prior_table_name = dataset.table_name
     prior_geometry = (dataset.srid, dataset.is_3d, dataset.n_dims)
+    recorded = await recorded_geometry_selection(
+        db,
+        dataset_id=dataset_id,
+        current_version=dataset.current_version,
+        ref=dataset.origin_ref,
+    )
     await db.rollback()
 
     # Resolve S3 key to local file for ogrinfo
@@ -824,39 +890,13 @@ async def reupload_preview(
     # Thread layer_name from the request body to the ogrinfo helper.
     layer_name = request.layer_name if request else None
 
-    try:
-        info = await get_catalog_port().run_ogrinfo_preview(
-            file_path, layer_name=layer_name
-        )
-    except IngestCeilingError as exc:
-        # The ceiling message the import preview already answers.
-        # The broad handler below reports "malformed or unsupported", which is
-        # wrong for a file that is merely too large, and hides the way out.
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=refusal_detail(exc),
-        ) from exc
-    except UnsafeUploadError as exc:
-        # The same mapping `preview_file` gives it: a content refusal is a
-        # deliberate 4xx with a message that names the fix, not a 500.
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=refusal_detail(exc),
-        ) from exc
-    except Exception as exc:  # broad: GDAL subprocess can raise various errors on unsupported/malformed files
-        # The 422 the import preview answers for the same failure, rather than
-        # a 500 for a malformed file's IngestionError.
-        logger.exception("ogrinfo_preview failed", job_id=str(job_id), error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                "code": "preview_failed",
-                "message": "Unable to preview file. The file may be malformed or unsupported.",
-            },
-        ) from exc
-    finally:
-        if downloaded_preview_path is not None:
-            downloaded_preview_path.unlink(missing_ok=True)
+    info = await preview_vector_file(
+        get_catalog_port().run_ogrinfo_preview,
+        file_path,
+        layer_name,
+        job_id=job_id,
+        downloaded=downloaded_preview_path,
+    )
 
     # Validate that the user-supplied layer_name appears in the file.
     # Also check against info["layer_name"] for single-layer files where
@@ -881,13 +921,57 @@ async def reupload_preview(
                 ),
             )
 
+    # The file builds its geometry from the columns the dataset's was built
+    # from, in their CRS unless overridden, as the worker does.
+    srid_override = request.srid_override if request else None
+    build, missing_columns = columns_to_build(
+        recorded,
+        source_geometry_type=info.get("geometry_type"),
+        source_columns=info["columns"],
+        driver=info.get("driver"),
+    )
+    if build is not None:
+        info = {
+            **info,
+            "geometry_type": declared_build_type(build, info.get("sample_rows") or ()),
+        }
+        srid_override = build_srid(
+            build, srid_override=srid_override, detected=info.get("srid")
+        )
+
+    # A file whose geometry is built from columns takes its CRS from them, as
+    # the worker's gate assumes.
+    crs_required = build is None and bool(
+        check_missing_crs(
+            file_path=file_path or "",
+            has_geometry=info.get("geometry_type") is not None,
+            detected_srid=info.get("srid"),
+            srid_override=None,
+            crs_unresolved=bool(info.get("crs_unresolved")),
+            driver=info.get("driver"),
+        )
+    )
+
     # The diff below reads attribute columns only, so a geometry
     # loss would otherwise look like an unremarkable schema diff.
     geometry_loss = geometry_loss_refusal(
         record_type=prior_record_type,
         dataset_geometry_type=prior_geometry_type,
-        source_has_geometry=info.get("geometry_type") is not None,
+        source_has_geometry=info.get("geometry_type") is not None or build is not None,
     )
+    # A workbook's sheet is chosen from this preview, so the sheet it reads
+    # by default is not the one to hold to the recorded columns.
+    if recorded is not None and all_layers is not None and layer_name is None:
+        missing_columns, geometry_loss = [], None
+    if missing_columns:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "geometry_columns_missing",
+                "message": str(columns_missing(missing_columns)),
+                "columns": ", ".join(missing_columns),
+            },
+        )
     if geometry_loss:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -905,7 +989,7 @@ async def reupload_preview(
         db,
         diff=diff,
         info=info,
-        srid_override=request.srid_override if request else None,
+        srid_override=srid_override,
         live_table=prior_table_name,
         live_geometry=prior_geometry,
     )
@@ -932,6 +1016,8 @@ async def reupload_preview(
         source_filename=job_source_filename,
         columns=info["columns"],
         crs=info["srid"],
+        crs_unresolved=build is None and bool(info.get("crs_unresolved")),
+        crs_required=crs_required,
         geometry_type=info["geometry_type"],
         feature_count=info["feature_count"],
         sample_rows=info["sample_rows"],
@@ -1179,6 +1265,7 @@ async def reupload_commit(
         dataset_id=dataset_id,
         user_id=user.id,
     )
+    await refuse_registered_table_replace(db, dataset)
 
     if job.status != "pending":
         raise HTTPException(
@@ -1258,8 +1345,8 @@ async def reupload_commit(
             detail={
                 "code": "dataset_busy",
                 "message": (
-                    "A refresh is already running for this dataset. "
-                    "Wait for it to finish, then try again."
+                    "A refresh, replacement or restore is running for this "
+                    "dataset. Wait for it to finish, then try again."
                 ),
             },
         ) from exc
@@ -1384,6 +1471,7 @@ async def request_presigned_reupload(
             detail="Dataset not found",
         )
     await check_dataset_write_access(db, dataset, dataset_id, user)
+    await refuse_registered_table_replace(db, dataset)
     _refuse_publish_key_irreversible_replace(db, dataset)
 
     refuse_control_characters(request.filename)
@@ -1586,6 +1674,7 @@ async def complete_presigned_reupload(
             detail="Dataset not found",
         )
     await check_dataset_write_access(db, dataset, dataset_id, user)
+    await refuse_registered_table_replace(db, dataset)
     _refuse_publish_key_irreversible_replace(db, dataset)
     _assert_compatible_record_type(dataset, None)
 
@@ -1679,8 +1768,9 @@ async def complete_presigned_reupload(
             user_id=dataset.record.created_by,
             request=http_request,
             # Completion is the THIRD admission point. A creation-shaped check
-            # would refuse an owner at the dataset-count cap here after they
-            # passed the request-time door and uploaded.
+            # would charge the upload on top of the bytes it replaces, and
+            # refuse an owner near the byte cap here after they passed the
+            # request-time door and uploaded.
             # Naming the dataset makes the finalizer admit this as a
             # replacement, against the owner, like the other two.
             replacing_dataset_id=dataset_id,

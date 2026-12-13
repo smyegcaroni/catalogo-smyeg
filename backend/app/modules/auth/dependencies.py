@@ -1,35 +1,42 @@
 """FastAPI dependencies for JWT authentication and role-based access control."""
 
+import asyncio
 import base64
 import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from time import monotonic
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Annotated, NoReturn
 
 import jwt
 import structlog
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
-from sqlalchemy import select, update
+from sqlalchemy import exc as sa_exc, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
+from app.core.db.read_snapshot import run_when_released, side_session
 from app.core.config import settings
 from app.core.dependencies import get_db
 from app.core.identity import Identity
+from app.core.statement_timeout import hold_if_anonymous_reads_bound
 from app.modules.auth.models import ApiKey, User
 from app.modules.auth.permissions import get_user_roles
 from app.platform.extensions import get_identity_extension, get_permission_extension
+from app.platform.preview_slots import preview_slot
 from app.platform.request_credential import (
     DATASET_KEY_SCOPE_ROUTES,
+    MAP_AUTHOR_KEY_ROUTES,
     ApiKeyCredential,
+    api_key_credential,
     api_key_scope_refusal,
     mark_header_api_key_evaluated,
+    mark_query_api_key,
     record_api_key,
-    refuse_publish_key,
 )
 
 oauth2_scheme_optional = OAuth2PasswordBearer(
@@ -163,6 +170,8 @@ _PUBLISH_KEY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/records/{record_id}/keywords"),
         ("POST", "/catalog/collections/{collection_id}/datasets/"),
         ("POST", "/catalog/collections/{collection_id}/datasets"),
+        ("PUT", "/datasets/{dataset_id}/groups"),
+        ("PUT", "/datasets/{dataset_id}/groups/"),
         ("POST", "/datasets/{dataset_id}/refresh"),
         ("POST", "/datasets/{dataset_id}/previous-version/restore"),
         ("POST", "/datasets/{dataset_id}/reupload"),
@@ -173,6 +182,8 @@ _PUBLISH_KEY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/maps/"),
         ("POST", "/maps"),
         ("POST", "/maps/import"),
+        ("PUT", "/maps/{map_id}/groups/"),
+        ("PUT", "/maps/{map_id}/groups"),
         ("PUT", "/maps/{map_id}/thumbnail/"),
         ("PUT", "/maps/{map_id}/thumbnail"),
         ("PUT", "/maps/{map_id}/og-image/"),
@@ -183,9 +194,8 @@ _PUBLISH_KEY_ROUTES: frozenset[tuple[str, str]] = frozenset(
 )
 
 
-# Admin-only reads outside ``/admin/``, which a publish key is refused like
-# every admin route.
-_PUBLISH_KEY_REFUSED_READS: frozenset[str] = frozenset(
+# Admin-only reads outside ``/admin/``.
+_ADMIN_READS_OUTSIDE_ADMIN: frozenset[str] = frozenset(
     {
         "/settings/all",
         "/settings/all/",
@@ -227,6 +237,42 @@ def _route_template(request: Request) -> str:
     return route_template
 
 
+PASSWORD_CHANGE_REQUIRED = "password_change_required"
+
+# What a user who must change their password may still call, as exact (METHOD,
+# route template) pairs. Refresh and single-session sign-out authenticate with
+# their own credential and never resolve an identity here.
+_PASSWORD_CHANGE_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/auth/me"),
+        ("GET", "/auth/me/"),
+        ("POST", "/auth/change-password"),
+        ("POST", "/auth/change-password/"),
+        ("POST", "/auth/logout"),
+        ("POST", "/auth/logout/"),
+    }
+)
+
+
+def refuse_pending_password_change(request: Request, user: Identity | None) -> None:
+    """403 ``password_change_required`` while ``user`` must change their password.
+
+    Applies to every credential that resolves to the user, API keys included,
+    on every route outside ``_PASSWORD_CHANGE_ROUTES``.
+    """
+    if user is None or not getattr(user, "must_change_password", False):
+        return
+    if (request.method, _route_template(request)) in _PASSWORD_CHANGE_ROUTES:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "code": PASSWORD_CHANGE_REQUIRED,
+            "message": "Change your password before you continue",
+        },
+    )
+
+
 def _read_only_key_may_call(
     method: str,
     route_template: str,
@@ -243,20 +289,45 @@ def _read_only_key_may_call(
     return value.strip().lower() in _FALSEY_QUERY_VALUES
 
 
+def _is_admin_or_key_route(route_template: str) -> bool:
+    """Whether a route is an admin route or an API key route."""
+    return (
+        route_template.startswith("/admin/")
+        or "/api-keys" in route_template
+        or route_template in _ADMIN_READS_OUTSIDE_ADMIN
+    )
+
+
 def _publish_key_may_call(
     method: str,
     route_template: str,
     query_params: Mapping[str, str] | None = None,
 ) -> bool:
-    if (
-        route_template.startswith("/admin/")
-        or "/api-keys" in route_template
-        or route_template in _PUBLISH_KEY_REFUSED_READS
-    ):
+    if _is_admin_or_key_route(route_template):
         return False
     return (method, route_template) in _PUBLISH_KEY_ROUTES or _read_only_key_may_call(
         method, route_template, query_params
     )
+
+
+# The caller's own keys. The MCP server reads this list with its map_author key
+# to confirm the key's scope before it offers map authoring.
+_OWN_KEY_LIST_ROUTES: frozenset[str] = frozenset({"/auth/api-keys", "/auth/api-keys/"})
+
+
+def _map_author_key_may_call(
+    method: str,
+    route_template: str,
+    query_params: Mapping[str, str] | None = None,
+) -> bool:
+    if (method, route_template) in MAP_AUTHOR_KEY_ROUTES:
+        return True
+    if (
+        _is_admin_or_key_route(route_template)
+        and route_template not in _OWN_KEY_LIST_ROUTES
+    ):
+        return False
+    return _read_only_key_may_call(method, route_template, query_params)
 
 
 _PUBLISH_REFUSAL = (
@@ -264,8 +335,9 @@ _PUBLISH_REFUSAL = (
     "update a map, write features or reach admin and key routes"
 )
 # A route needing one of these is an admin route, wherever it is mounted, so a
-# publish key is refused it.
+# key with one of these scopes is refused it.
 _ADMIN_CAPABILITIES = frozenset({"manage_settings", "manage_users", "manage_tenants"})
+_ADMIN_REFUSED_SCOPES = frozenset({"publish", "map_author"})
 
 # Each restricted scope's rule and the ``detail`` its 403 carries. The
 # read-only detail stays the bare string clients already match. A full key may
@@ -277,8 +349,26 @@ _SCOPE_RULES = {
         _publish_key_may_call,
         {"code": "api_key_scope", "message": _PUBLISH_REFUSAL},
     ),
+    "map_author": (
+        _map_author_key_may_call,
+        {
+            "code": "api_key_scope",
+            "message": "This API key has the map_author scope, which can only "
+            "read, create maps and style the maps it created",
+        },
+    ),
 }
 _UNRESTRICTED_SCOPES = frozenset({"full", *DATASET_KEY_SCOPE_ROUTES})
+
+
+def _refuse_key_admin_capability(db: AsyncSession) -> None:
+    """403 with the scope's own detail when its key reaches an admin capability."""
+    credential = api_key_credential(db)
+    if credential is not None and credential.scope in _ADMIN_REFUSED_SCOPES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_SCOPE_RULES[credential.scope][1],
+        )
 
 
 def _dataset_key_may_call(
@@ -428,6 +518,50 @@ def log_permission_denial(
     log.warning("permission_denied", **fields)
 
 
+# A request that writes still holds its pooled connection when it records a
+# key's use, so with every connection held by such requests, waiting the full
+# pool timeout for another would stall them all. Long enough to open a
+# connection on a busy host.
+_KEY_USE_CHECKOUT_SECONDS = 1.0
+
+
+async def _record_api_key_use(
+    api_key_obj: ApiKey, api_key_id: uuid.UUID, now: datetime
+) -> None:
+    """Commit ``now`` as the key's last use on a side session, or skip it when
+    the session gets no database server within ``_KEY_USE_CHECKOUT_SECONDS``.
+
+    A read request runs this after its session closed, when ``api_key_obj``
+    can no longer load its id; hence ``api_key_id``. By then a request that
+    began later may have recorded its own use, which this one leaves in place.
+    """
+    async with side_session() as side:
+        try:
+            # A statement, not just a connection: behind a transaction pooler
+            # the server is only assigned when the first statement runs.
+            await asyncio.wait_for(
+                side.execute(text("SELECT 1")),
+                timeout=_KEY_USE_CHECKOUT_SECONDS,
+            )
+        except (TimeoutError, sa_exc.TimeoutError):
+            log.info("api_key_use_not_recorded", reason="no_free_connection")
+            return
+        await side.execute(
+            update(ApiKey)
+            .where(
+                ApiKey.id == api_key_id,
+                ApiKey.user_id.in_(select(User.id)),
+                or_(ApiKey.last_used_at.is_(None), ApiKey.last_used_at < now),
+            )
+            .values(last_used_at=now)
+        )
+        await side.commit()
+    # Recorded as already committed: a pending change here would be written
+    # again by any later commit on the request's session, maybe over a newer
+    # bump.
+    set_committed_value(api_key_obj, "last_used_at", now)
+
+
 async def _resolve_api_key(request: Request, db: AsyncSession) -> User | None:
     """Try to resolve a user from an API key in a header, Basic login or query.
 
@@ -444,8 +578,13 @@ async def _resolve_api_key(request: Request, db: AsyncSession) -> User | None:
     api_key = _supplied_api_key(request)
     if not api_key:
         return None
+    from_query = not request.headers.get("X-Api-Key") and not _basic_password(
+        request.headers.get("Authorization", "")
+    )
     if request.headers.get("X-Api-Key"):
         mark_header_api_key_evaluated(request.scope)
+    elif from_query:
+        mark_query_api_key(request.scope, resolved=False)
     # codeql[py/weak-sensitive-data-hashing] API keys are server-minted 256-bit random tokens; SHA-256 makes a lookup key, not password storage
     key_hash = hashlib.sha256(api_key.encode()).hexdigest()
     result = await db.execute(
@@ -490,22 +629,11 @@ async def _resolve_api_key(request: Request, db: AsyncSession) -> User | None:
     if api_key_obj.last_used_at is None or (now - api_key_obj.last_used_at) > timedelta(
         seconds=60
     ):
-        from app.core.db import async_session
-
-        api_key_id = api_key_obj.id
-        async with async_session() as side_session:
-            await side_session.execute(
-                update(ApiKey)
-                .where(
-                    ApiKey.id == api_key_id,
-                    ApiKey.user_id.in_(select(User.id)),
-                )
-                .values(last_used_at=now)
-            )
-            await side_session.commit()
-        # Recorded as already committed: a pending change here would be
-        # written again by any later commit on `db`, maybe over a newer bump.
-        set_committed_value(api_key_obj, "last_used_at", now)
+        # A read request's snapshot holds its connection, so the record waits
+        # until the request closes rather than for a second connection.
+        await run_when_released(
+            db, partial(_record_api_key_use, api_key_obj, api_key_obj.id, now)
+        )
     # Least-privilege scope enforced HERE, the one chokepoint every API-key
     # lane passes through (header, deprecated query, every optional-user
     # router). Must RAISE, not return None, or a scope violation falls through
@@ -536,6 +664,8 @@ async def _resolve_api_key(request: Request, db: AsyncSession) -> User | None:
             expires_at=api_key_obj.expires_at,
         ),
     )
+    if from_query:
+        mark_query_api_key(request.scope, resolved=True)
     return user
 
 
@@ -708,6 +838,9 @@ async def get_optional_user(
     """
     user = await _resolve_optional_identity(request, token, db)
     reject_unresolvable_credentials(request, user)
+    refuse_pending_password_change(request, user)
+    if user is None:
+        await hold_if_anonymous_reads_bound(request, db)
     return user
 
 
@@ -740,7 +873,9 @@ async def get_optional_user_fail_open(
     ``tests/test_optional_auth_failure_mode_1518.py`` with its category; that
     test walks the route table and fails on an unlisted one.
     """
-    return await _resolve_optional_identity(request, token, db)
+    user = await _resolve_optional_identity(request, token, db)
+    refuse_pending_password_change(request, user)
+    return user
 
 
 async def get_optional_user_no_security_schema(
@@ -772,10 +907,19 @@ async def get_current_user(
 ) -> Identity:
     """Decode a JWT Bearer token (or API key) and return the corresponding User.
 
-    Raises 401 if credentials are invalid, expired, or the user does not exist.
+    Raises 401 if credentials are invalid, expired, or the user does not exist,
+    and 403 while the user must change their password.
     Uses oauth2_scheme_optional so that X-Api-Key requests without a Bearer
     token are not rejected before the function body runs.
     """
+    user = await _resolve_required_identity(request, token, db)
+    refuse_pending_password_change(request, user)
+    return user
+
+
+async def _resolve_required_identity(
+    request: Request, token: str | None, db: AsyncSession
+) -> Identity:
     user = await _resolve_api_key(request, db)
     if user is not None:
         return user
@@ -860,6 +1004,14 @@ async def get_current_active_user(
     return current_user
 
 
+async def hold_preview_slot(
+    current_user: Annotated[Identity, Depends(get_current_active_user)],
+) -> AsyncIterator[None]:
+    """Hold one of the caller's preview slots around the route; 429 when all are held."""
+    async with preview_slot(current_user.id):
+        yield
+
+
 async def require_session_credential(
     request: Request,
     current_user: Annotated[Identity, Depends(get_current_active_user)],
@@ -929,7 +1081,7 @@ def require_permission(*capabilities: str):
             request.state._effective_permissions = matrix
 
         if _ADMIN_CAPABILITIES.intersection(capabilities):
-            refuse_publish_key(db, _PUBLISH_REFUSAL)
+            _refuse_key_admin_capability(db)
 
         permission_ext = get_permission_extension()
 

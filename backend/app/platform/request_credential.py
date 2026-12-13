@@ -3,15 +3,17 @@
 A request's dependencies and handler share one session, so the record made
 while resolving the caller is visible to the guards and audit events of the
 same request, and to nothing else. Also the routes each dataset-bound key
-scope may call, the refusal a key gets for exceeding its scope, and two marks
-the CORS layer reads: whether a request's header key was looked up, and whether
-a limit refused it before that could happen.
+scope and the map_author scope may call, the refusal a key gets for exceeding its scope, and the marks
+the CORS layer reads: whether a request's header key was looked up, whether its
+query-string key was looked up and resolved, and whether a limit refused it
+before that could happen.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -22,11 +24,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 _SESSION_KEY = "geolens.api_key_credential"
 _HEADER_KEY_EVALUATED = "geolens.header_api_key_evaluated"
 _REFUSED_BEFORE_AUTH = "geolens.refused_before_auth"
+_QUERY_KEY_RESOLVED = "geolens.query_api_key_resolved"
 
 
 def mark_header_api_key_evaluated(scope: MutableMapping[str, Any]) -> None:
     """Record that the auth layer looked up this request's X-Api-Key header."""
     scope.setdefault("state", {})[_HEADER_KEY_EVALUATED] = True
+
+
+def mark_query_api_key(scope: MutableMapping[str, Any], *, resolved: bool) -> None:
+    """Record that the auth layer looked up this request's ``?api_key=``, and whether it authenticated."""
+    scope.setdefault("state", {})[_QUERY_KEY_RESOLVED] = resolved
+
+
+def query_api_key_resolved(scope: Mapping[str, Any]) -> bool | None:
+    """Whether this request's ``?api_key=`` resolved; None if never looked up."""
+    return scope.get("state", {}).get(_QUERY_KEY_RESOLVED)
 
 
 def mark_refused_before_auth(scope: MutableMapping[str, Any]) -> None:
@@ -88,6 +101,21 @@ DATASET_KEY_SCOPE_ROUTES: dict[str, frozenset[tuple[str, str]]] = {
 # Scopes whose keys are bound to the one dataset in ``api_keys.dataset_id``.
 DATASET_KEY_SCOPES: frozenset[str] = frozenset(DATASET_KEY_SCOPE_ROUTES)
 
+# A map_author key may read like a read_only key and write only through these
+# pairs; each handler also limits the fields it may set and the maps it may
+# change to the ones the key created.
+MAP_AUTHOR_KEY_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("POST", "/maps/"),
+        ("POST", "/maps"),
+        ("PUT", "/maps/{map_id}"),
+        ("POST", "/maps/{map_id}/layers"),
+        ("POST", "/maps/{map_id}/layers/"),
+        ("PATCH", "/maps/{map_id}/layers"),
+        ("PATCH", "/maps/{map_id}/layers/"),
+    }
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ApiKeyCredential:
@@ -125,6 +153,54 @@ def is_publish_key(session: AsyncSession) -> bool:
     """Whether a publish-scoped key authenticated this session's request."""
     credential = api_key_credential(session)
     return credential is not None and credential.scope == "publish"
+
+
+def withholds_admin_reads(session: AsyncSession) -> bool:
+    """Whether a publish or map_author key authenticated this session's request.
+
+    Neither scope reaches admin routes or admin capabilities, so a read that
+    only the owner's admin rights would widen answers as if they had none.
+    """
+    credential = api_key_credential(session)
+    return credential is not None and credential.scope in {"publish", "map_author"}
+
+
+def publish_key_id(session: AsyncSession) -> uuid.UUID | None:
+    """The id of the publish-scoped key that authenticated this session, if one did."""
+    credential = api_key_credential(session)
+    return (
+        credential.id
+        if credential is not None and credential.scope == "publish"
+        else None
+    )
+
+
+@contextmanager
+def acting_with(session: AsyncSession, credential: ApiKeyCredential) -> Iterator[None]:
+    """Judge the block as a request ``credential`` authenticated, for work a
+    worker does on behalf of the request that queued it."""
+    previous = session.info.get(_SESSION_KEY)
+    record_api_key(session, credential)
+    try:
+        yield
+    finally:
+        if previous is None:
+            session.info.pop(_SESSION_KEY, None)
+        else:
+            session.info[_SESSION_KEY] = previous
+
+
+def stamp_publish_key(session: AsyncSession, metadata: dict) -> None:
+    """Record on a version 2 manifest job the publish key this request queues,
+    accepts or retries it with, so the publish holds it to that key's limits."""
+    from app.platform.jobs.models import (
+        ADMITTED_PUBLISH_KEY_METADATA_KEY,
+        MANIFEST_VERSION_METADATA_KEY,
+    )
+
+    key_id = publish_key_id(session)
+    if key_id is not None and metadata.get(MANIFEST_VERSION_METADATA_KEY) == "2":
+        metadata[ADMITTED_PUBLISH_KEY_METADATA_KEY] = str(key_id)
 
 
 def refuse_publish_key(session: AsyncSession, message: str) -> None:

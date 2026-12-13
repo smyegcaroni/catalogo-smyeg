@@ -221,7 +221,7 @@ describe('dashboard linking', () => {
     expect(await within(widget).findByText('1,234')).toBeInTheDocument();
     expect(fetchMock.mock.calls.every(([, body]) => !('bbox' in body))).toBe(true);
     expect(screen.getByText(/this dashboard hides its map/)).toBeInTheDocument();
-    expect(within(widget).queryByText('Follows the map view')).not.toBeInTheDocument();
+    expect(within(widget).queryByText('Numbers follow the map view')).not.toBeInTheDocument();
   });
 
   it('names a pick\'s column by its attribute title in the chip and the announcement', async () => {
@@ -375,6 +375,39 @@ describe('dashboard linking', () => {
     expect(bodiesFor('count').every((body) => JSON.stringify(body.filter ?? null).length <= 10_000)).toBe(true);
   });
 
+  it("refuses a pick that would take a widget's own filter past what the server takes", async () => {
+    const user = userEvent.setup();
+    const long = (letter: string) => letter.repeat(2600);
+    fetchMock.mockImplementation(async (_dataset, body) =>
+      (body.op === 'value_counts'
+        ? {
+            op: 'value_counts',
+            approximate: false,
+            cached: false,
+            result: { values: ['a', 'b', 'c'].map((letter) => ({ value: long(letter), count: 1 })), other_count: 0 },
+          }
+        : respond(body)) as never,
+    );
+    const own = ['==', ['get', 'land_use'], long('z')];
+    const selector = {
+      version: 1,
+      widgets: [
+        { id: chartId, type: 'category_selector', v: 1, title: 'Land use', layer_id: parcelsId, config: { column: 'land_use', multiple: true } },
+        { id: countId, type: 'indicator', v: 3, title: 'Parcels', layer_id: parcelsId, filter: own, config: { stat: 'count' } },
+      ],
+    } as DashboardConfig;
+    renderViewer([layer(parcelsId, 'Parcels'), layer(roadsId, 'Roads')], selector);
+    const boxes = await screen.findAllByRole('checkbox');
+
+    await user.click(boxes[0]);
+    await user.click(boxes[1]);
+    // Three picks fit a widget without a filter of its own; with the indicator's they don't.
+    await user.click(boxes[2]);
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Too many values to filter by. Pick fewer.'));
+    expect(boxes[2]).not.toBeChecked();
+    expect(bodiesFor('count').every((body) => JSON.stringify(body.filter ?? null).length <= 10_000)).toBe(true);
+  });
+
   it('refuses a pick whose cluster tile URL would overflow a request line with the columns it also carries', async () => {
     const user = userEvent.setup();
     const long = (letter: string) => letter.repeat(1200);
@@ -385,7 +418,7 @@ describe('dashboard linking', () => {
       result: { values: ['a', 'b', 'c'].map((letter) => ({ value: long(letter), count: 1 })), other_count: 0 },
     }) as never);
     // The popup's fields ride along in the tile URL's cols=.
-    const fields = Array.from({ length: 120 }, (_, i) => `a_rather_long_attribute_column_name_${i}`);
+    const fields = Array.from({ length: 300 }, (_, i) => `a_rather_long_attribute_column_name_${i}`);
     const clustered = {
       ...layer(parcelsId, 'Parcels'),
       geometry_type: 'POINT',
@@ -408,7 +441,7 @@ describe('dashboard linking', () => {
     expect(filtered).toEqual(['in', ['get', 'land_use'], ['literal', [long('a'), long('b')]]]);
 
     // Three values are about 3,700 characters of CQL2, within the route's 4,096,
-    // but the URL with the columns no longer fits nginx's 8 KiB request line.
+    // but the URL with the columns no longer fits the proxy's 16 KiB request line.
     await user.click(boxes[2]);
     await waitFor(() =>
       expect(screen.getByRole('status')).toHaveTextContent("Too many values to filter this layer's clusters. Pick fewer."),

@@ -96,6 +96,57 @@ class TestCreate:
         assert got.status_code == 200
         assert len(got.json()["layers"]) == 1
 
+    async def test_bookmarks_are_saved_and_a_dry_run_shows_them_without_a_map(
+        self, client: AsyncClient, editor
+    ) -> None:
+        headers, _ = editor
+        webmap = _webmap()
+        webmap["bookmarks"] = [
+            {
+                "name": "Harbor",
+                "extent": {
+                    "xmin": -75,
+                    "ymin": 40,
+                    "xmax": -73,
+                    "ymax": 41,
+                    "spatialReference": {"wkid": 4326},
+                },
+            }
+        ]
+        before = len(await _owned_maps(client, headers))
+
+        dry = await client.post(URL, json=_body(webmap, dry_run=True), headers=headers)
+        assert dry.status_code == 201, dry.text
+        assert dry.json()["map"] is None
+        assert dry.json()["view"]["bookmarks"][0]["name"] == "Harbor"
+        assert len(await _owned_maps(client, headers)) == before
+
+        resp = await client.post(URL, json=_body(webmap), headers=headers)
+        assert resp.status_code == 201, resp.text
+        created = resp.json()["map"]
+        assert created["bookmarks"] == [
+            {
+                "name": "Harbor",
+                "extent": [-75, 40, -73, 41],
+                "bearing": None,
+                "pitch": None,
+            }
+        ]
+        got = await client.get(f"/maps/{created['id']}", headers=headers)
+        assert got.json()["bookmarks"] == created["bookmarks"]
+
+    async def test_the_description_is_saved_on_the_new_map(
+        self, client: AsyncClient, editor
+    ) -> None:
+        headers, _ = editor
+
+        resp = await client.post(
+            URL, json=_body(_webmap(), description="Tax parcels"), headers=headers
+        )
+
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["map"]["description"] == "Tax parcels"
+
     async def test_no_slash_path_is_served(self, client: AsyncClient, editor) -> None:
         headers, _ = editor
         resp = await client.post(
@@ -197,7 +248,7 @@ class TestDryRun:
 
         assert resp.status_code == 201, resp.text
         data = resp.json()
-        assert data["layer_sources"] == ["b", "a"]
+        assert data["layer_sources"] == ["a", "b"]
         assert data["notes"] == created["notes"]
         assert data["view"]["basemap_style"] == created["basemap_style"]
         assert data["view"]["center_lng"] == pytest.approx(-74)
@@ -218,10 +269,10 @@ class TestDryRun:
         assert saved.status_code == 200, saved.text
         result = saved.json()
         assert [layer["id"] for layer in result["layers"]] == [
-            layer_ids["b"],
             layer_ids["a"],
+            layer_ids["b"],
         ]
-        assert result["layers"][0]["display_name"] == "Renamed b"
+        assert result["layers"][0]["display_name"] == "Renamed a"
         assert result["center_lng"] == pytest.approx(-74)
 
 
@@ -397,6 +448,8 @@ class TestVisibility:
             async def get(self, _db):
                 return True
 
+            get_uncached = get
+
         monkeypatch.setattr(pc, "RESTRICT_PUBLIC_VISIBILITY", _On())
         headers, _ = editor
         before = await _owned_maps(client, headers)
@@ -554,8 +607,8 @@ class TestResponseShape:
         )
         assert resp.status_code == 201, resp.text
         data = resp.json()
-        assert [x["dataset_id"] for x in data["map"]["layers"]] == [str(second.id)]
-        assert data["layer_ids"] == {"b": data["map"]["layers"][0]["id"]}
+        assert [x["dataset_id"] for x in data["map"]["layers"]] == [str(first.id)]
+        assert data["layer_ids"] == {"a": data["map"]["layers"][0]["id"]}
 
     @pytest.mark.parametrize(
         "hidden", [{"visibility": "private"}, {"record_status": "draft"}]
@@ -643,3 +696,22 @@ class TestViewpoint:
         resp = await client.post(URL, json=_body(webmap), headers=headers)
         assert resp.status_code == 201, resp.text
         assert resp.json()["map"]["bearing"] == -90
+
+
+def test_the_import_request_keeps_its_published_field_order() -> None:
+    """A field declared among the published ones moves their positional slots
+    in the generated SDK constructor."""
+    from app.modules.catalog.maps.schemas_import_arcgis import (
+        ArcgisWebmapImportRequest,
+    )
+
+    published = [
+        "webmap",
+        "name",
+        "title",
+        "visibility",
+        "basemap_map",
+        "dataset_matches",
+        "dry_run",
+    ]
+    assert list(ArcgisWebmapImportRequest.model_fields)[:7] == published

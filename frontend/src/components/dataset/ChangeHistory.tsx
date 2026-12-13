@@ -16,6 +16,32 @@ const actionLabelKeys: Record<string, string> = {
   'dataset.create': 'changeHistory.actions.datasetCreate',
   'dataset.transfer_owner': 'changeHistory.actions.datasetTransferOwner',
   'dataset.retention_prune': 'changeHistory.actions.datasetRetentionPrune',
+  'dataset.export': 'changeHistory.actions.datasetExport',
+  'dataset.download_cog': 'changeHistory.actions.datasetDownloadCog',
+  'dataset.pointcloud_read': 'changeHistory.actions.datasetPointcloudRead',
+  'dataset.restore': 'changeHistory.actions.datasetRestore',
+  'dataset.binding_repair': 'changeHistory.actions.datasetBindingRepair',
+  'dataset.previous_version_detached': 'changeHistory.actions.datasetPreviousVersionDetached',
+  'dataset.previous_version_dropped': 'changeHistory.actions.datasetPreviousVersionDropped',
+  'feature.insert': 'changeHistory.actions.featureInsert',
+  'feature.update': 'changeHistory.actions.featureUpdate',
+  'feature.delete': 'changeHistory.actions.featureDelete',
+  'feature.bulk_insert': 'changeHistory.actions.featureBulkInsert',
+  'feature.bulk_delete': 'changeHistory.actions.featureBulkDelete',
+  'feature.replace': 'changeHistory.actions.featureReplace',
+  'refresh.dispatch': 'changeHistory.actions.refreshDispatch',
+  'refresh.succeeded': 'changeHistory.actions.refreshSucceeded',
+  'refresh.failed': 'changeHistory.actions.refreshFailed',
+  'refresh.cancelled': 'changeHistory.actions.refreshCancelled',
+  'refresh.blocked': 'changeHistory.actions.refreshBlocked',
+  'refresh.abandoned': 'changeHistory.actions.refreshAbandoned',
+  'reupload.commit': 'changeHistory.actions.reuploadCommit',
+  'layer.add_column': 'changeHistory.actions.layerAddColumn',
+  'layer.rename_column': 'changeHistory.actions.layerRenameColumn',
+  'layer.drop_column': 'changeHistory.actions.layerDropColumn',
+  'layer.alter_column_type': 'changeHistory.actions.layerAlterColumnType',
+  'attribute.edit': 'changeHistory.actions.attributeEdit',
+  'attribute.reset': 'changeHistory.actions.attributeReset',
 };
 
 export function ChangeHistory({ datasetId }: ChangeHistoryProps) {
@@ -24,7 +50,10 @@ export function ChangeHistory({ datasetId }: ChangeHistoryProps) {
 
   function getActionLabel(action: string): string {
     const key = actionLabelKeys[action];
-    return key ? t(key) : action.charAt(0).toUpperCase() + action.slice(1);
+    if (key) return t(key);
+    // Unknown event: "refresh.some_thing" reads as "Refresh some thing".
+    const words = action.replace(/[._]+/g, ' ').trim();
+    return words.charAt(0).toUpperCase() + words.slice(1);
   }
 
   function formatDetails(log: AuditLogResponse): string | null {
@@ -36,9 +65,34 @@ export function ChangeHistory({ datasetId }: ChangeHistoryProps) {
       });
     }
     if (log.action === 'metadata.edit') {
+      const cleared = log.details.retention_cleared;
+      if (cleared && typeof cleared === 'object' && !Array.isArray(cleared)) {
+        const { column, reason } = cleared as { column?: unknown; reason?: unknown };
+        if (typeof column === 'string') {
+          const key =
+            reason === 'retention_column_missing'
+              ? 'changeHistory.retentionClearedMissing'
+              : reason === 'retention_column_not_temporal'
+                ? 'changeHistory.retentionClearedNotTemporal'
+                : 'changeHistory.retentionClearedOther';
+          return t(key, { column });
+        }
+      }
       return t('changeHistory.changedFields', { fields: Object.keys(log.details).join(', ') });
     }
-    return Object.keys(log.details).join(', ');
+    if (log.action === 'dataset.export') {
+      const format = log.details.format;
+      return typeof format === 'string' && format
+        ? t('changeHistory.exportFormat', { format: format.toUpperCase() })
+        : null;
+    }
+    // Audit details can hold URLs, so only the key names are shown.
+    const keys = Object.entries(log.details)
+      .filter(([, value]) => value !== null && value !== '' && value !== undefined)
+      .map(([key]) => key.replace(/[._]+/g, ' ').trim());
+    if (keys.length === 0) return null;
+    const words = keys.join(', ');
+    return words.charAt(0).toUpperCase() + words.slice(1);
   }
 
   const entries =

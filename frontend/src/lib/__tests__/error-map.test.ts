@@ -25,10 +25,19 @@ describe('API error localization boundary', () => {
   it.each([
     ['unsupported_layer_type', 'errors.serviceLayerNoFeatures', 'holds no features'],
     ['unsupported_geometry', 'errors.serviceGeometryUnsupported', 'multipatch'],
+    ['service_auth_refused', 'errors.serviceAuthRefused', "the token is valid and hasn't expired"],
+    ['service_error', 'errors.serviceAnsweredError', 'answered with an error'],
+    ['service_empty_page', 'errors.serviceEmptyPage', 'Retry in a few minutes'],
   ])('maps the service preview refusal %s to its own message', (code, key, text) => {
     const detail = { code, message: 'English diagnostic' };
     expect(classifyApiError(detail, 422).key).toBe(key);
     expect(translateApiErrorDetail(detail, 422)).toContain(text);
+  });
+
+  it('maps a timed-out service preview to its own message, not the unavailable one', () => {
+    const detail = { code: 'service_preview_timeout', message: 'English diagnostic' };
+    expect(classifyApiError(detail, 502).key).toBe('errors.uploadServicePreviewTimeout');
+    expect(translateApiErrorDetail(detail, 502)).toContain('took too long to preview');
   });
 
   it('maps known backend details to stable keys', () => {
@@ -97,6 +106,24 @@ describe('API error localization boundary', () => {
     allowed_stages: allowed,
   });
 
+  it("says a refused dashboard widget's filter is the problem when the save names one", () => {
+    const refused = (reason: string) => ({
+      message: "Some dashboard widgets can't be saved on this map",
+      widget_ids: ['w1'],
+      widgets: [{ id: 'w1', layer_id: 'l1', reason }],
+    });
+    expect(classifyApiError(refused('filter_invalid'), 422)).toEqual({ key: 'errors.dashboardWidgetFilterRefused' });
+    expect(classifyApiError(refused('filter_too_large'), 422)).toEqual({ key: 'errors.dashboardWidgetFilterRefused' });
+    expect(classifyApiError(refused('layer_unavailable'), 422)).toEqual({ key: 'errors.dashboardWidgetsRefused' });
+  });
+
+  it("says a layer can't move while a newer dashboard's widgets stay on it", () => {
+    const detail =
+      "This map's dashboard holds widgets this version of GeoLens can't read, so a layer can't move to a dataset that people who can't read its current dataset can read. Remove the layer's widgets in the GeoLens that added them, or keep the layer on its dataset.";
+    expect(classifyApiError(detail, 409)).toEqual({ key: 'errors.dashboardLayerMoveRefused' });
+    expect(translateApiErrorDetail(detail, 409)).toContain('shared more widely than its current one');
+  });
+
   it('names the refused workflow edge and the steps still open to the caller', () => {
     const detail = denial('pending_review', 'published', ['approved', 'draft']);
     expect(classifyApiError(detail, 422)).toEqual({
@@ -121,6 +148,15 @@ describe('API error localization boundary', () => {
       key: 'errors.workflowTransitionDeniedNoneAllowed',
       values: { from: 'draft', to: 'published' },
     });
+  });
+
+  it('asks for a reload when another status change overtook this one', () => {
+    const detail = {
+      code: 'publication_status_changed',
+      message: "The dataset's publication status changed while this request was running.",
+    };
+    expect(classifyApiError(detail, 409)).toEqual({ key: 'errors.publicationStatusChanged' });
+    expect(translateApiErrorDetail(detail, 409)).toContain('Reload the dataset');
   });
 
   it('does not render unknown backend prose', () => {
@@ -170,6 +206,19 @@ describe('API error localization boundary', () => {
     );
   });
 
+  it('describes a duplicate still being imported by its job, not a dataset', () => {
+    const detail = {
+      code: 'duplicate_source',
+      message: 'This source is already being imported.',
+      existing_job_id: '6f1c2c55-0e64-4c0e-9b8b-2d4f5b0e1a11',
+    };
+
+    expect(classifyApiError(detail, 409)).toEqual({ key: 'errors.duplicateSourceImporting' });
+    expect(translateApiErrorDetail(detail, 409)).toBe(
+      'This source is already being imported. Wait for that import to finish, then refresh the dataset it creates.',
+    );
+  });
+
   it('collapses the refresh door refusal taxonomy to one key per code, regardless of call site', () => {
     // Two different resolvers (service vs. postgis) word refresh_not_applicable
     // differently; both must land on the same user-facing message.
@@ -205,12 +254,37 @@ describe('API error localization boundary', () => {
     expect(
       classifyApiError(
         {
+          code: 'dataset_busy',
+          message:
+            'A refresh, replacement or restore is running for this dataset. Wait for it to finish, then try again.',
+        },
+        409,
+      ),
+    ).toEqual({ key: 'errors.datasetRunBusy' });
+
+    expect(
+      classifyApiError(
+        {
           code: 'review_superseded',
           message: 'The dataset changed after this replacement was held. Upload the file again.',
         },
         409,
       ),
     ).toEqual({ key: 'errors.refreshReviewSuperseded' });
+  });
+
+  it('maps a refresh through a removed database connection, naming it', () => {
+    expect(
+      classifyApiError(
+        {
+          code: 'database_connection_missing',
+          message: 'The database connection \'warehouse\' is no longer configured.',
+          origin_kind: 'database',
+          connection: 'warehouse',
+        },
+        409,
+      ),
+    ).toEqual({ key: 'errors.databaseConnectionMissing', values: { connection: 'warehouse' } });
   });
 
   // The re-upload commit door returns the SAME `origin_changed`
@@ -254,6 +328,19 @@ describe('API error localization boundary', () => {
         422,
       ),
     ).toEqual({ key: 'errors.reuploadGeometryLoss' });
+  });
+
+  it('names the columns a re-upload lacks for the geometry it rebuilds', () => {
+    expect(
+      classifyApiError(
+        {
+          code: 'geometry_columns_missing',
+          message: 'Some future wording of the same refusal.',
+          columns: 'lat',
+        },
+        422,
+      ),
+    ).toEqual({ key: 'errors.reuploadGeometryColumnsMissing', values: { columns: 'lat' } });
   });
 
   // A plain 422 detail string, so without the matcher it lands on
@@ -600,6 +687,21 @@ describe('API error localization boundary', () => {
     expect(rendered).not.toBe('The submitted values are invalid.');
   });
 
+  it('tells the user to move a URL credential into the token field', () => {
+    const detail =
+      'body.url: Value error, url must not include credential query parameters; use the token field instead';
+    expect(classifyApiError(detail, 422)).toEqual({ key: 'errors.validationUrlCredentialToken' });
+    expect(translateApiErrorDetail(detail, 422)).toBe(
+      'Remove the credential from the URL and paste it into the token field instead.',
+    );
+  });
+
+  it('finds the credential message among several joined validation errors', () => {
+    const detail =
+      'body.name: Field required; body.url: Value error, url must not include credential query parameters; use a non-secret URL';
+    expect(classifyApiError(detail, 422)).toEqual({ key: 'errors.validationUrlCredentialStac' });
+  });
+
   it('localizes validation constraints with their numeric limit', () => {
     const detail = [
       {
@@ -761,6 +863,44 @@ describe('API error localization boundary', () => {
     ).toContain('Flood Risk');
   });
 
+  // The coded refusal names the maps beside the detail sentence, so the
+  // wording of that sentence no longer matters.
+  it.each([
+    [
+      'unpublish',
+      'errors.datasetUnpublishBlockedByMaps',
+      'These maps share the dataset with an audience that would lose it if it were unpublished: Flood Risk, Parcels 2026.',
+    ],
+    [
+      'restrict_visibility',
+      'errors.datasetVisibilityBlockedByMaps',
+      'These maps share the dataset with an audience that would lose it: Flood Risk, Parcels 2026.',
+    ],
+    [
+      'delete',
+      'errors.datasetDeleteBlockedByMaps',
+      'These maps share the dataset with an audience that would lose it if it were deleted: Flood Risk, Parcels 2026.',
+    ],
+  ])('surfaces the maps from a coded %s refusal with a reworded detail', (action, key, text) => {
+    const body = {
+      type: 'about:blank',
+      title: 'Validation Error',
+      status: 422,
+      detail: 'This dataset cannot change right now.',
+      code: 'dataset_in_shared_maps',
+      action,
+      shared_maps: [
+        { id: '00000000-0000-0000-0000-0000000000b1', name: 'Flood Risk' },
+        { id: '00000000-0000-0000-0000-0000000000b2', name: 'Parcels 2026' },
+      ],
+    };
+    expect(classifyApiError(body, 422)).toEqual({
+      key,
+      values: { maps: 'Flood Risk, Parcels 2026' },
+    });
+    expect(translateApiErrorDetail(body, 422)).toContain(text);
+  });
+
   // `MapCreate.name` is length-bounded and NFC-normalized,
   // nothing more, so a newline in a map name is valid input. Without the `s`
   // flag `.` stopped at it and the whole list fell back to the generic 422 —
@@ -879,6 +1019,18 @@ describe('describeUploadRefusal', () => {
     };
 
     expect(translateApiErrorDetail(detail, 422)).not.toContain('{{');
+  });
+
+  it('renders a raster over the uncompressed limit with both sizes', () => {
+    const detail = {
+      code: 'raster_too_large',
+      message:
+        'The raster is 114441 MB uncompressed, from its declared width, height, bands and data type, which is more than the 20480 MB this server accepts, so it was not imported.',
+      size_mb: 114441,
+      limit_mb: 20480,
+    };
+
+    expect(translateApiErrorDetail(detail, 422)).toBe(detail.message);
   });
 
   it('interpolates the kind for a .laz sent without the point cloud kind', () => {

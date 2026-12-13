@@ -1,6 +1,7 @@
 """FastAPI tile endpoint serving vector tiles via PostGIS ST_AsMVT."""
 
 import asyncio
+import functools
 import gzip
 import math
 import threading
@@ -24,13 +25,15 @@ from fastapi import (
     Response,
     status,
 )
-from sqlalchemy import select, text
+from sqlalchemy import Text, cast, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from app.core.db.read_snapshot import read_committed_session
 from app.core.url_redaction import redact_exception_text
 from app.core.geo import extent_lon_span, extent_to_span_bbox, raster_crs_facts
-from app.core.identity import Identity
+from app.core.identity import Identity, IdentitySnapshot
+from app.core.raster_bands import is_palette_raster
 from app.core.record_types import RASTER_FAMILY_RECORD_TYPES, capabilities
 from app.core.tile_scope import (
     TILE_PUBLICATION_VERSION_PARAM,
@@ -45,7 +48,12 @@ from app.modules.auth.dependencies import (
 )
 from app.core.config import settings
 from app.core.dependencies import get_db
-from app.modules.embed_tokens.service import validate_embed_token_access
+from app.modules.embed_tokens.service import (
+    AcceptedEmbedToken,
+    accepted_embed_token,
+    embed_token_still_admits,
+    validate_embed_token_access,
+)
 from app.platform.binary_response import binary_response
 from app.platform.cache.provider import (
     get_tile_cache,
@@ -60,6 +68,7 @@ from app.platform.extensions import (
     get_processing_port,
 )
 from app.platform.service_endpoints import MAX_QUERY_FIELDS
+from app.platform.storage.raster_relay import is_relay_url
 from app.platform.storage.titiler_url import build_titiler_cog_url
 from app.processing.tiles import remote_sources
 from app.processing.raster.models import RasterAsset
@@ -73,6 +82,11 @@ from app.processing.tiles.cache_key import (
     generation_table_key as _generation_table_key,
     tile_cache_entry,
     tile_cache_key,
+)
+from app.processing.tiles.public_access import (
+    batch_caller_roles,
+    capability_cache_scope,
+    public_dataset_cache_scope,
 )
 from app.processing.tiles.pool import (
     TILE_POOL_ACQUIRE_TIMEOUT_SECONDS,
@@ -262,6 +276,11 @@ class _DatasetMeta(NamedTuple):
     publication_version: int
     tile_cache_version: int
     updated_at: datetime
+    # The tile cache's purge generation for the table, read before the row;
+    # None when it could not be read.
+    purge_generation: str | None = None
+    # `_column_fingerprint` of the row, which the miss probe compares.
+    column_fingerprint: str | None = None
 
 
 # Bounded LRU so a long-lived tile worker cannot grow one entry per distinct
@@ -295,6 +314,33 @@ def _evict_dataset_meta(table_name: str) -> None:
 
 
 register_table_invalidation_listener(_evict_dataset_meta)
+
+
+def _evict_outdated_dataset_meta(
+    table_name: str, version: int, column_fingerprint: str | None
+) -> None:
+    """Drop the table's cached meta entries the catalog row has moved past.
+
+    That is an entry read below tile cache ``version`` or holding other column
+    facts than ``column_fingerprint``; some writers change the columns without
+    rolling the version. An entry a concurrent request already re-read to
+    match the row stays, so misses racing on one outdated snapshot don't evict
+    each other's re-read.
+    """
+    suffix = f":{table_name}"
+    with _dataset_cache_lock:
+        stale = [
+            key
+            for key, (_read_at, meta) in _dataset_cache.items()
+            if (key == table_name or key.endswith(suffix))
+            and (
+                meta.tile_cache_version < version
+                or meta.column_fingerprint != column_fingerprint
+            )
+        ]
+        for key in stale:
+            _dataset_cache.pop(key, None)
+
 
 # Short-TTL cache for raster dataset/asset metadata. The whole row is cached,
 # including visibility and record_status, so a dataset made private or
@@ -355,6 +401,10 @@ _SIGNED_INT_DTYPES = frozenset({"int8", "int16", "int32"})
 # another stretch replaces it.
 _DATA_RANGE_HEADER = "X-GeoLens-Data-Range-Default"
 
+# Set when the raster carries a colour table. Its values are class ids, so the
+# proxy sends them to the table unscaled unless a named colormap replaces it.
+_PALETTE_HEADER = "X-GeoLens-Palette"
+
 _WEB_MERCATOR_EQUATOR_RESOLUTION_M = 156543.03392804097
 _DEFAULT_RASTER_MAXZOOM = 18
 _MAX_RASTER_MAXZOOM = 22
@@ -363,6 +413,10 @@ _MAX_RASTER_MAXZOOM = 22
 # terrainrgb an undeclared fill of -9999 encodes as an extreme elevation,
 # spiking the DEM boundary; -9999 is below any real terrain.
 _DEM_DEFAULT_NODATA = "-9999"
+
+# Titiler's nearest default repeats rows and columns when the source grid isn't
+# an integer multiple of the tile grid; a hillshade draws each repeat as a stripe.
+_DEM_RESAMPLING_PARAMS = "resampling=bilinear&reproject=bilinear"
 
 
 def _dem_nodata_param(recorded_nodata: str | None) -> str | None:
@@ -480,6 +534,46 @@ def _raster_maxzoom_from_metadata(
 
     zoom = math.ceil(math.log2(_WEB_MERCATOR_EQUATOR_RESOLUTION_M / resolution_m))
     return max(0, min(_MAX_RASTER_MAXZOOM, zoom))
+
+
+_MERCATOR_MAX_LAT = 85.0511287798
+
+
+def _mercator_y(lat: float) -> float:
+    lat = max(-_MERCATOR_MAX_LAT, min(_MERCATOR_MAX_LAT, lat))
+    return math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+
+
+def _raster_minzoom_from_metadata(
+    asset: RasterAsset | None,
+    bounds: list[float] | None,
+    maxzoom: int,
+    *,
+    lon_span: float | None = None,
+) -> int:
+    """Lowest zoom a raster source requests tiles at.
+
+    A by-reference COG read costs a slow remote request per tile, and far
+    below the zoom where the raster fits one tile those tiles show a speck.
+    The floor is the zoom where the raster's larger Web Mercator side is one
+    256 px tile, less one level, so the layer stays drawn until it is about
+    128 px across. A source draws nothing below its minzoom, so managed
+    rasters, which read quickly, keep 0, as does a raster without usable
+    bounds. ``lon_span`` is the honest width of a seam-crossing extent.
+    """
+    if asset is None or asset.storage_backend != "remote":
+        return 0
+    if not bounds or len(bounds) != 4:
+        return 0
+    west, south, east, north = bounds
+    width_deg = lon_span if lon_span is not None else east - west
+    height = _mercator_y(north) - _mercator_y(south)
+    # Fractions of the world's width and height; a Mercator world is square.
+    fraction = max(width_deg / 360.0, height / (2 * math.pi))
+    if not math.isfinite(fraction) or fraction <= 0:
+        return 0
+    one_tile_zoom = math.floor(math.log2(1 / fraction))
+    return max(0, min(maxzoom, one_tile_zoom - 1))
 
 
 def _titiler_render_params(band_count: int | None, dtype: str | None) -> str:
@@ -616,16 +710,15 @@ def _compute_stretch_rescale(
     """Compute Titiler ``rescale=lo,hi`` fragments from band statistics.
 
     percentile → [percentile_<pmin>, percentile_<pmax>]. stddev → [mean ±
-    sigma·σ] clamped to [min, max]. One fragment per band (up to n_bands);
-    empty when stats are insufficient (caller falls back to minmax).
+    sigma·σ] clamped to [min, max]. One fragment per band; empty unless every
+    band has a usable range, since a short list makes Titiler apply band 1's
+    range to all bands (caller falls back to minmax).
     """
     pmin_key = _percentile_key(pmin)
     pmax_key = _percentile_key(pmax)
     parts: list[str] = []
     for i in range(n_bands):
-        if i >= len(bands):
-            break
-        b = bands[i]
+        b = bands[i] if i < len(bands) else {}
         if stretch == "percentile":
             lo = b.get(pmin_key)
             hi = b.get(pmax_key)
@@ -633,7 +726,7 @@ def _compute_stretch_rescale(
             mean = b.get("mean")
             std = b.get("std")
             if mean is None or std is None:
-                continue
+                return []
             lo = mean - sigma * std
             hi = mean + sigma * std
             bmin, bmax = b.get("min"), b.get("max")
@@ -642,7 +735,7 @@ def _compute_stretch_rescale(
             if bmax is not None:
                 hi = min(hi, bmax)
         if lo is None or hi is None or not (lo < hi):
-            continue
+            return []
         # A literal "+" in an exponent would be read as a space in the query.
         parts.append(f"rescale={quote(str(lo))},{quote(str(hi))}")
     return parts
@@ -654,20 +747,38 @@ def _apply_stretch_rescale(render_params: str, rescale_parts: list[str]) -> str:
     return "&".join(kept + rescale_parts)
 
 
-def _data_range_rescale(bands: list[dict], n_bands: int) -> list[str]:
+def _data_range_rescale(
+    bands: list[dict], n_bands: int, dtype: str | None = None
+) -> list[str]:
     """Return ``rescale=min,max`` fragments over each band's data range.
 
-    Empty when any of the first ``n_bands`` has no usable range, so the caller
-    keeps the dtype rescale for every band rather than mixing the two.
+    A band without a usable range makes the result empty, so the caller keeps
+    the dtype rescale for every band. With an integer ``dtype`` other than
+    uint8 that band instead takes the dtype's own range and the others keep
+    theirs, because Titiler stretches every band to the first range when given
+    fewer values. A uint8 preview draws without a rescale, so uint8 keeps the
+    empty result.
     """
+    dt = (dtype or "").lower()
+    fallback = (
+        None
+        if dt in _FLOAT_DTYPES or dt == "uint8" or dt not in _DTYPE_MAX
+        else _DTYPE_MAX[dt]
+    )
     parts: list[str] = []
-    for b in bands[:n_bands]:
+    measured = 0
+    for i in range(n_bands):
+        b = bands[i] if i < len(bands) else {}
         lo, hi = b.get("min"), b.get("max")
         if lo is None or hi is None or not (lo < hi):
-            return []
+            if fallback is None:
+                return []
+            lo, hi = 0, fallback
+        else:
+            measured += 1
         # A literal "+" in an exponent would be read as a space in the query.
         parts.append(f"rescale={quote(str(lo))},{quote(str(hi))}")
-    return parts if len(parts) == n_bands else []
+    return parts if measured else []
 
 
 def _require_tile_tenant_context() -> str | None:
@@ -809,7 +920,7 @@ async def _read_raster_meta(
         is_dem=row["is_dem"],
         band_info=row["band_info"],
         nodata=row["nodata"],
-        tile_cache_version=row["tile_cache_version"] or 1,
+        tile_cache_version=_row_tile_cache_version(row["tile_cache_version"]),
         publication_version=row["publication_version"] or 0,
         member_sources=row["member_sources"] or {},
         members_beyond_audience=members_beyond_audience,
@@ -820,6 +931,8 @@ async def _resolve_raster_meta(
     db: AsyncSession,
     dataset_id: uuid.UUID,
     requested_version: str | None = None,
+    *,
+    reread: bool = False,
 ) -> _RasterMeta:
     """Look up raster dataset/asset metadata with a short in-memory cache.
 
@@ -832,7 +945,8 @@ async def _resolve_raster_meta(
     Each dataset has one snapshot. A ``requested_version`` newer than it
     re-reads the row as ``_cached_snapshot`` describes, so a replace is picked
     up by the first request that names its version; an equal, older or
-    unreadable one is served the snapshot.
+    unreadable one is served the snapshot. ``reread`` asks for a snapshot read
+    after the call, under the same once-per-interval bound.
 
     Raises HTTPException(404) when the dataset is missing, is not a raster,
     or has no raster asset.
@@ -847,43 +961,87 @@ async def _resolve_raster_meta(
         cache_key,
         db,
         names_newer=lambda meta: (
-            version is not None and int(version) > meta.tile_cache_version
+            reread or (version is not None and int(version) > meta.tile_cache_version)
         ),
         read=lambda: _read_raster_meta(db, dataset_id, tenant_id),
     )
 
 
-def _tile_signature_authorizes(
-    request: Request, dataset_id: uuid.UUID, publication_version: int
+async def _reread_raster_meta(db: AsyncSession, dataset_id: uuid.UUID) -> bool:
+    """Replace the cached raster snapshot with a fresh read; False if the read failed.
+
+    It decides nothing about access: on True the caller authorizes again
+    through the new snapshot. A read that finds the dataset gone leaves none.
+    """
+    try:
+        await _resolve_raster_meta(db, dataset_id, reread=True)
+    except HTTPException:
+        return False
+    return True
+
+
+async def _signed_template_authorizes(
+    db: AsyncSession,
+    dataset_id: uuid.UUID,
+    resource: str,
+    publication_version: int,
+    *,
+    sig: str | None,
+    exp: int | None,
+    scope: str | None,
 ) -> bool:
-    """Whether the caller presented a valid signed template for this dataset.
+    """Whether ``sig``/``exp``/``scope`` are a live signed template for the dataset.
 
-    Mirrors the vector verify path: the expected scope is recomputed through
-    the same ``tile_signature_scope`` helper the mint site uses, since a
-    divergence is a silent authorization bypass, not a test failure. A raster
-    dataset has no ``table_name``, so the dataset id is the resource string.
+    The expected scope is recomputed through the ``tile_signature_scope`` the
+    mint site uses, since a divergence is a silent authorization bypass, not a
+    test failure. ``publication_version`` is the row's current counter, so a
+    signature minted before an unpublish or a move to private no longer
+    matches. A template minted through an embed token names it and its origin
+    policy in the signed scope and works only while that token is still
+    accepted for the dataset under that policy.
+    """
+    from app.core.tile_scope import split_embed_binding, tile_signature_scope
 
-    ``publication_version`` is the row's current counter, so a signature
-    minted before an unpublish or a move to private no longer matches.
+    if not (sig and exp and scope):
+        return False
+    unbound, binding = split_embed_binding(scope)
+    if unbound != tile_signature_scope(resource, publication_version):
+        return False
+    if not verify_tile_signature(scope, exp, sig):
+        return False
+    return binding is None or await embed_token_still_admits(db, *binding, dataset_id)
+
+
+async def _tile_signature_authorizes(
+    request: Request,
+    db: AsyncSession,
+    dataset_id: uuid.UUID,
+    publication_version: int,
+) -> bool:
+    """Whether the caller presented a valid signed template for this raster.
+
+    A raster dataset has no ``table_name``, so the dataset id is the resource
+    string.
 
     Returns a bool instead of raising: the signature is an additional way in,
     never a restriction on a client that can send headers, so an absent or
     invalid signature falls through to the other branches rather than 403ing
     a valid session whose 15-minute template has aged out.
     """
-    from app.core.tile_scope import tile_signature_scope
-
     params = request.query_params
-    sig, exp_raw, scope = (params.get(n) for n in ("sig", "exp", "scope"))
-    if not (sig and exp_raw and scope):
-        return False
-    if scope != tile_signature_scope(str(dataset_id), publication_version):
-        return False
     try:
-        exp = int(exp_raw)
+        exp = int(params.get("exp") or 0)
     except ValueError:
         return False
-    return verify_tile_signature(scope, exp, sig)
+    return await _signed_template_authorizes(
+        db,
+        dataset_id,
+        str(dataset_id),
+        publication_version,
+        sig=params.get("sig"),
+        exp=exp,
+        scope=params.get("scope"),
+    )
 
 
 def _raster_embed_token_refused() -> HTTPException:
@@ -947,8 +1105,8 @@ async def _refuse_unseen_raster_lookup(
         raise exc
     port = get_processing_port()
     dataset = await port.get_dataset(db, dataset_id)
-    if dataset is not None and _tile_signature_authorizes(
-        request, dataset_id, dataset.publication_version
+    if dataset is not None and await _tile_signature_authorizes(
+        request, db, dataset_id, dataset.publication_version
     ):
         raise exc
     if user is None:
@@ -972,8 +1130,9 @@ async def _resolve_raster_access(
     request: Request,
     user: Identity | None,
     requested_version: str | None = None,
-) -> tuple[_RasterMeta, str]:
-    """Validate RBAC access to a raster dataset and return row metadata + storage backend.
+) -> tuple[_RasterMeta, str, str]:
+    """Validate RBAC access to a raster dataset and return row metadata, storage
+    backend and the response's cache scope.
 
     Looks up the dataset (cached), validates raster type, and runs the 3
     auth priority branches (embed token / signed template / user RBAC).
@@ -991,6 +1150,7 @@ async def _resolve_raster_access(
         capability_declined(request, user, exc)
 
     storage_backend = meta.storage_backend
+    cache_scope = "private"
 
     # Auth priority 1: embed token.
     embed_token_header = request.headers.get("X-Embed-Token")
@@ -1000,11 +1160,18 @@ async def _resolve_raster_access(
         )
         if not is_valid:
             capability_declined(request, user, _raster_embed_token_refused())
-    elif _tile_signature_authorizes(request, dataset_id, meta.publication_version):
+        cache_scope = await capability_cache_scope(
+            db, dataset_id, meta.visibility, meta.record_status
+        )
+    elif await _tile_signature_authorizes(
+        request, db, dataset_id, meta.publication_version
+    ):
         # Auth priority 2: a signed template, as on the vector path, since
         # MapLibre attaches no header. Checked ahead of the visibility split
         # because the mint endpoint issues one for a draft too.
-        pass
+        cache_scope = await capability_cache_scope(
+            db, dataset_id, meta.visibility, meta.record_status
+        )
     else:
         # Neither capability authorized the request, so what remains is decided
         # by who is asking, and an unresolvable credential earns the
@@ -1013,9 +1180,12 @@ async def _resolve_raster_access(
 
         # Auth priority 3: the caller's own access. Anonymous callers read only
         # public, published rasters; authenticated non-owners no unpublished one.
-        if user is None:
-            if meta.visibility != "public" or meta.record_status != "published":
+        if is_publicly_cacheable(meta.visibility, meta.record_status):
+            cache_scope = await public_dataset_cache_scope(db, dataset_id, user)
+            if cache_scope is None:
                 _refuse_unseen_tile(request)
+        elif user is None:
+            _refuse_unseen_tile(request)
         else:
             await _check_raster_reader(db, dataset_id, user, meta)
 
@@ -1030,13 +1200,18 @@ async def _resolve_raster_access(
     # 30s timeout. Read-only, so the rollback discards nothing.
     await db.rollback()
 
-    return meta, storage_backend
+    return meta, storage_backend, cache_scope
 
 
 # Excluded from the API contract, but the handler is load-bearing:
 # `raster_tile_proxy` calls it in-process and reads the `X-GeoLens-*` headers
 # off the Response it returns.
-@router.get("/raster-auth-check/", response_model=None, include_in_schema=False)
+@router.get(
+    "/raster-auth-check/",
+    response_model=None,
+    include_in_schema=False,
+    dependencies=[Depends(read_committed_session)],
+)
 @limiter.exempt
 async def raster_auth_check(
     request: Request,
@@ -1060,7 +1235,7 @@ async def raster_auth_check(
     # case-insensitively; `QueryParams.get()` returns the last occurrence of an
     # exact-case name. Read once, because two decisions below use it.
     v_values = _cache_key_arg_values(request, "v")
-    meta, storage_backend = await _resolve_raster_access(
+    meta, storage_backend, cache_status = await _resolve_raster_access(
         db,
         dataset_id,
         request,
@@ -1071,11 +1246,6 @@ async def raster_auth_check(
     tenant_id = _require_tile_tenant_context()
     open_path = await remote_sources.titiler_open_path(meta, dataset_id, tenant_id)
 
-    cache_status = (
-        "public"
-        if is_publicly_cacheable(meta.visibility, meta.record_status)
-        else "private"
-    )
     # A shared-cache entry may only be written under the current version, or a
     # caller pre-warms the next key with pre-replace bytes: exactly one
     # case-insensitive `v`, or served no-store. The same holds for the
@@ -1094,22 +1264,23 @@ async def raster_auth_check(
         # DEM terrain: terrainrgb with no rescale, which encodes raw elevation
         # into RGB. The nodata is masked so fill pixels in edge tiles are
         # transparent rather than an extreme elevation.
-        render_params = "algorithm=terrainrgb"
+        render_params = f"algorithm=terrainrgb&{_DEM_RESAMPLING_PARAMS}"
         nodata_param = _dem_nodata_param(meta.nodata)
         if nodata_param is not None:
             render_params = f"{render_params}&nodata={nodata_param}"
-    elif storage_backend == "remote" and meta.band_info:
-        # A remote STAC import with statistics rescales to the actual data
-        # min/max instead of the fixed dtype max.
-        bi = meta.band_info
-        bc = meta.band_count or 1
-        parts: list[str] = []
-        if bc >= 3:
-            parts.extend(["bidx=1", "bidx=2", "bidx=3"])
-        for i in range(min(bc, 3) if bc >= 3 else max(bc, 1)):
-            if i < len(bi) and bi[i].get("min") is not None:
-                parts.append(f"rescale={bi[i]['min']},{bi[i]['max']}")
-        render_params = "&".join(parts)
+    elif storage_backend == "remote" and (
+        stats_rescale := _data_range_rescale(
+            meta.band_info or [],
+            3 if (meta.band_count or 1) >= 3 else 1,
+            meta.dtype,
+        )
+    ):
+        # A remote STAC import rescales to the actual data min/max instead of
+        # the fixed dtype max, when every band it draws has a range. "uint8"
+        # asks the helper for the band selection alone.
+        render_params = _apply_stretch_rescale(
+            _titiler_render_params(meta.band_count, "uint8"), stats_rescale
+        )
     else:
         render_params = _titiler_render_params(meta.band_count, meta.dtype)
         dtype = (meta.dtype or "").lower()
@@ -1125,6 +1296,11 @@ async def raster_auth_check(
             "X-GeoLens-Render-Params": render_params,
             "X-GeoLens-Band-Count": str(meta.band_count or 1),
             **({_DATA_RANGE_HEADER: "1"} if float_default_range else {}),
+            **(
+                {_PALETTE_HEADER: "1"}
+                if not meta.is_dem and is_palette_raster(meta.band_info)
+                else {}
+            ),
         },
     )
 
@@ -1151,6 +1327,7 @@ async def raster_auth_check(
         429: RATE_LIMIT_RESPONSE,
     },
     summary="Get a raster tile",
+    dependencies=[Depends(read_committed_session)],
 )
 @limiter.exempt
 async def raster_tile_proxy(
@@ -1222,7 +1399,7 @@ async def raster_tile_proxy(
     default is used in place of the value sent.
 
     Responds 204 when the tile falls outside the raster, 400 for an
-    unsupported format, 401 when a request that no capability authorized
+    unsupported format or an out-of-range tile coordinate, 401 when a request that no capability authorized
     carried a credential which did not resolve, 403 when the embed token is
     invalid or expired or a multi-tenant request arrives with no tenant
     context, 422 for an out-of-range stretch parameter, 429 with
@@ -1280,6 +1457,9 @@ async def raster_tile_proxy(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Unsupported tile format: {fmt!r}",
         )
+    # Before the access check, like the vector route: the answer depends only on
+    # the path, so it cannot reveal whether the dataset exists.
+    _validate_tile_coordinates(z, x, y)
 
     # Effective bounds are resolved once, where activity is decided: an
     # inactive parameter's value is always the absent default. Otherwise
@@ -1313,6 +1493,10 @@ async def raster_tile_proxy(
                 detail=f"sigma must be > 0; got sigma={eff_sigma}",
             )
 
+    # Authorizing rolls the session back, which expires an ORM user, and the
+    # check after a replace reads the caller again.
+    if user is not None:
+        user = IdentitySnapshot.of(user)
     auth_resp = await raster_auth_check(request, dataset_id, user, db)
     open_path = auth_resp.headers.get("X-GeoLens-Asset-OpenPath")
     if not open_path:
@@ -1320,6 +1504,86 @@ async def raster_tile_proxy(
             status_code=status.HTTP_404_NOT_FOUND, detail="No raster asset"
         )
 
+    tile = functools.partial(
+        _fetch_raster_tile,
+        dataset_id=dataset_id,
+        z=z,
+        x=x,
+        y=y,
+        fmt=fmt,
+        colormap_name=colormap_name,
+        stretch=stretch,
+        eff_pmin=eff_pmin,
+        eff_pmax=eff_pmax,
+        eff_sigma=eff_sigma,
+    )
+    resp, cache_status = await tile(auth_resp, open_path)
+    # A replace deletes the old managed COG when it commits, while this
+    # process's snapshot can still name it for up to its TTL. Titiler answers a
+    # missing file with a 500, so the snapshot is re-read and the request
+    # authorized again from it; only a snapshot naming another file earns the
+    # one further render. A relay address is never stable, so it is not compared.
+    if (
+        resp.status_code == 500
+        and not is_relay_url(open_path)
+        and await _reread_raster_meta(db, dataset_id)
+    ):
+        auth_resp = await raster_auth_check(request, dataset_id, user, db)
+        fresh_path = auth_resp.headers.get("X-GeoLens-Asset-OpenPath")
+        if fresh_path and fresh_path != open_path:
+            resp, cache_status = await tile(auth_resp, fresh_path)
+
+    # Private/restricted rasters must never be retained by the shared nginx
+    # cache, whose key carries no auth. `no-store` makes nginx skip caching
+    # (frontend/nginx.conf honors it); only public datasets are cacheable.
+    if cache_status == "public":
+        cache_control = public_cache_control(3600)
+    else:
+        cache_control = "private, no-store"
+
+    if resp.status_code == 404:
+        # A tile outside the raster extent; clients ask for each empty child
+        # of an empty parent, so the 204 is cacheable like a tile with data.
+        return Response(
+            status_code=status.HTTP_204_NO_CONTENT,
+            headers={"Cache-Control": cache_control},
+        )
+    if resp.status_code != 200:
+        # Logged so upstream titiler failures are diagnosable from logs alone.
+        logger.warning(
+            "Raster tile fetch returned non-200",
+            dataset_id=str(dataset_id),
+            z=z,
+            x=x,
+            y=y,
+            status_code=resp.status_code,
+        )
+        raise HTTPException(status_code=resp.status_code, detail="Tile fetch failed")
+
+    return Response(
+        content=resp.content,
+        media_type=resp.headers.get("content-type", "image/png"),
+        headers={"Cache-Control": cache_control},
+    )
+
+
+async def _fetch_raster_tile(
+    auth_resp: Response,
+    open_path: str,
+    *,
+    dataset_id: uuid.UUID,
+    z: int,
+    x: int,
+    y: int,
+    fmt: str,
+    colormap_name: str | None,
+    stretch: str | None,
+    eff_pmin: float,
+    eff_pmax: float,
+    eff_sigma: float,
+) -> tuple[httpx.Response, str]:
+    """Render one tile of ``open_path`` in Titiler with the render parameters
+    ``auth_resp`` carries, returning Titiler's response and the cache scope."""
     render_params = auth_resp.headers.get("X-GeoLens-Render-Params", "")
     # Carries the dataset's public/private cache scope through to the tile
     # response so private rasters are never stored by a shared cache; defaults
@@ -1360,10 +1624,15 @@ async def raster_tile_proxy(
     # float or single-band signed integer raster, whose data range replaces the
     # dtype rescale. percentile/stddev override it from Titiler band
     # statistics, one fragment per band up to three, falling back to minmax
-    # when stats are missing.
-    if stretch and stretch != "minmax" and not render_params.startswith("algorithm="):
+    # when stats are missing. An embedded colour table takes no rescale at all.
+    if auth_resp.headers.get(_PALETTE_HEADER) and "colormap_name=" not in render_params:
+        render_params = _apply_stretch_rescale(render_params, [])
+    elif stretch and stretch != "minmax" and not render_params.startswith("algorithm="):
         bands = await _fetch_band_statistics(open_path, eff_pmin, eff_pmax)
-        n_bands = min(band_count or 1, 3)
+        # Two bands without a selection are grayscale plus alpha.
+        n_bands = render_params.count("bidx=") or (
+            1 if band_count == 2 else min(band_count or 1, 3)
+        )
         rescale_parts = (
             _compute_stretch_rescale(
                 bands, stretch, n_bands, pmin=eff_pmin, pmax=eff_pmax, sigma=eff_sigma
@@ -1371,6 +1640,8 @@ async def raster_tile_proxy(
             if bands
             else []
         )
+        if not rescale_parts and auth_resp.headers.get(_DATA_RANGE_HEADER):
+            rescale_parts = _data_range_rescale(bands or [], n_bands)
         if rescale_parts:
             render_params = _apply_stretch_rescale(render_params, rescale_parts)
         else:
@@ -1456,33 +1727,7 @@ async def raster_tile_proxy(
             detail="Tile service unavailable",
         )
 
-    if resp.status_code == 404:
-        # A tile outside the raster extent.
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-    if resp.status_code != 200:
-        # Logged so upstream titiler failures are diagnosable from logs alone.
-        logger.warning(
-            "Raster tile fetch returned non-200",
-            dataset_id=str(dataset_id),
-            z=z,
-            x=x,
-            y=y,
-            status_code=resp.status_code,
-        )
-        raise HTTPException(status_code=resp.status_code, detail="Tile fetch failed")
-
-    # Private/restricted rasters must never be retained by the shared nginx
-    # cache, whose key carries no auth. `no-store` makes nginx skip caching
-    # (frontend/nginx.conf honors it); only public datasets are cacheable.
-    if cache_status == "public":
-        cache_control = public_cache_control(3600)
-    else:
-        cache_control = "private, no-store"
-    return Response(
-        content=resp.content,
-        media_type=resp.headers.get("content-type", "image/png"),
-        headers={"Cache-Control": cache_control},
-    )
+    return resp, cache_status
 
 
 async def _refused_mosaics(db: AsyncSession, datasets: list["Any"]) -> set[uuid.UUID]:
@@ -1525,6 +1770,7 @@ def _build_tile_token_for_dataset(
     raster_asset: RasterAsset | None = None,
     *,
     withhold_bounds: bool = False,
+    embed_token: AcceptedEmbedToken | None = None,
 ) -> VectorTileToken | RasterTileToken | None:
     """Build a tile token response for a single already-authorized dataset.
 
@@ -1532,8 +1778,17 @@ def _build_tile_token_for_dataset(
     caller must ensure the dataset is visible to the current user. Returns None
     for a record type that has no tiles. ``withhold_bounds`` leaves out the
     bounds of a mosaic whose tiles are refused, which would locate a member
-    some readers of the mosaic cannot read.
+    some readers of the mosaic cannot read. ``embed_token`` is the embed token
+    that authorized the mint, binding the template to its liveness.
     """
+    from app.core.tile_scope import bind_scope_to_embed_token, tile_signature_scope
+
+    def signed_scope(resource: str) -> str:
+        scope = tile_signature_scope(resource, dataset.publication_version)
+        if embed_token is None:
+            return scope
+        return bind_scope_to_embed_token(scope, *embed_token)
+
     tile_token = capabilities(dataset.record.record_type).tile_token
     if tile_token == "raster":
         bounds = None
@@ -1556,12 +1811,11 @@ def _build_tile_token_for_dataset(
         # The raster template is signed too. A raster has no table_name, so the
         # dataset id is the resource string, and it is tenant-bound. Mirrored
         # byte for byte at the verify site in `_resolve_raster_access`.
-        from app.core.tile_scope import tile_signature_scope
-
-        raster_exp = round_expiry()
-        raster_scope = tile_signature_scope(
-            str(dataset.id), dataset.publication_version
+        raster_maxzoom = _raster_maxzoom_from_metadata(
+            raster_asset, bounds, lon_span=lon_span
         )
+        raster_exp = round_expiry()
+        raster_scope = signed_scope(str(dataset.id))
         raster_sig = generate_tile_signature(raster_scope, raster_exp)
         tile_path = f"/raster-tiles/{dataset.id}/tiles/{{z}}/{{x}}/{{y}}.png"
         # `v` and `pv` ride outside the signature (which binds scope+exp only)
@@ -1587,10 +1841,10 @@ def _build_tile_token_for_dataset(
             scope=raster_scope,
             expires_in=raster_exp - int(time.time()),
             bounds=bounds,
-            minzoom=0,
-            maxzoom=_raster_maxzoom_from_metadata(
-                raster_asset, bounds, lon_span=lon_span
+            minzoom=_raster_minzoom_from_metadata(
+                raster_asset, bounds, raster_maxzoom, lon_span=lon_span
             ),
+            maxzoom=raster_maxzoom,
             tile_size=256,
             format="png",
         )
@@ -1602,9 +1856,7 @@ def _build_tile_token_for_dataset(
     # minted for tenant A cannot be replayed in tenant B even when both share a
     # table_name.
     exp = round_expiry()
-    from app.core.tile_scope import tile_signature_scope
-
-    scope = tile_signature_scope(dataset.table_name, dataset.publication_version)
+    scope = signed_scope(dataset.table_name)
     sig = generate_tile_signature(scope, exp)
 
     return VectorTileToken(
@@ -1630,6 +1882,7 @@ async def _enforce_tile_token_access(
     dataset_id: uuid.UUID,
     user: Identity | None,
     port: Any,
+    user_roles: set[str] | None = None,
 ) -> None:
     """Status-aware access gate for the tile-token endpoints.
 
@@ -1638,8 +1891,9 @@ async def _enforce_tile_token_access(
     - non-public + anonymous -> 404
     - non-public + authenticated -> full RBAC (404 if denied)
     - public + unpublished + non-owner -> 404 (closes the anon egress leak)
-    - public + published -> allowed
+    - public + published -> as the permission extension decides (404 if denied)
 
+    ``user_roles`` saves the role lookup when the caller already holds them.
     Raises HTTPException on denial; returns None on allow.
     """
     record = dataset.record
@@ -1648,7 +1902,9 @@ async def _enforce_tile_token_access(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
             )
-        await port.check_dataset_access(db, dataset, dataset_id, user)
+        await port.check_dataset_access(
+            db, dataset, dataset_id, user, user_roles=user_roles
+        )
         return
 
     # Public dataset: still block non-published for non-owners.
@@ -1657,11 +1913,21 @@ async def _enforce_tile_token_access(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
             )
-        user_roles = await port.get_user_roles(db, user)
+        if user_roles is None:
+            user_roles = await port.get_user_roles(db, user)
         if "admin" not in user_roles and record.created_by != user.id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
             )
+    elif (
+        await public_dataset_cache_scope(
+            db, dataset_id, user, dataset, user_roles=user_roles
+        )
+        is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
+        )
 
 
 @router.get(
@@ -1781,6 +2047,8 @@ async def get_tile_tokens_batch(
             asset.dataset_id: asset for asset in raster_asset_result.scalars().all()
         }
 
+    user_roles = await batch_caller_roles(db, user, datasets_by_id.values())
+
     # This handler resolves many ids, so "did a capability authorize this
     # request" is answerable only after the loop: the token authorizes a scope,
     # and the loop works out which ids.
@@ -1788,6 +2056,8 @@ async def get_tile_tokens_batch(
 
     tokens: dict[str, VectorTileToken | RasterTileToken | dict] = {}
     authorized = []
+    # The datasets only the embed token authorized; their templates name it.
+    minted_through: dict[uuid.UUID, AcceptedEmbedToken] = {}
     for dataset_id in unique_ids:
         dataset = datasets_by_id.get(dataset_id)
         key = str(dataset_id)
@@ -1796,16 +2066,21 @@ async def get_tile_tokens_batch(
             continue
 
         try:
-            await _enforce_tile_token_access(db, dataset, dataset_id, user, port)
+            await _enforce_tile_token_access(
+                db, dataset, dataset_id, user, port, user_roles
+            )
         except HTTPException as exc:
             # Embed-token capability fallback (fail-closed).
-            embed_ok = bool(embed_token) and await validate_embed_token_access(
-                embed_token, dataset_id, db, request
+            accepted = (
+                await accepted_embed_token(embed_token, dataset_id, db, request)
+                if embed_token
+                else None
             )
-            if not embed_ok:
+            if accepted is None:
                 tokens[key] = {"error": exc.detail}
                 continue
             capability_authorized = True
+            minted_through[dataset_id] = accepted
         tokens[key] = {}
         authorized.append(dataset)
 
@@ -1815,6 +2090,7 @@ async def get_tile_tokens_batch(
             dataset,
             raster_assets_by_dataset_id.get(dataset.id),
             withhold_bounds=dataset.id in refused_mosaics,
+            embed_token=minted_through.get(dataset.id),
         )
         tokens[str(dataset.id)] = (
             token if token is not None else {"error": _NO_TILES_DETAIL}
@@ -1941,6 +2217,37 @@ def _client_saw_newer_state(raw: str | None, meta: _DatasetMeta) -> bool:
     return seen.tzinfo is not None and seen > meta.updated_at
 
 
+def _purged_since(generation: str | None, meta: _DatasetMeta) -> bool:
+    """Whether the tile cache was purged for this table after ``meta`` was read.
+
+    An unreadable ``generation`` leaves the snapshot to its TTL: forcing a
+    re-read on every request of an outage would hold each one up to
+    ``_FORCED_REREAD_INTERVAL``.
+    """
+    return generation is not None and generation != meta.purge_generation
+
+
+async def _read_purge_generation(tile_cache: Any, table_name: str) -> str | None:
+    return None if tile_cache is None else await tile_cache.generation(table_name)
+
+
+def _column_fingerprint(dataset_cls: Any) -> Any:
+    """The columns and tile column list a tile may carry, hashed by the database.
+
+    The snapshot and the miss probe both select it, so the two compare equal
+    exactly when neither column fact changed, whatever else rolled the row's
+    tile cache version.
+    """
+    facts = func.jsonb_build_array(
+        dataset_cls.column_info, func.to_jsonb(dataset_cls.tile_columns)
+    )
+    return func.md5(cast(facts, Text))
+
+
+def _row_tile_cache_version(value: int | None) -> int:
+    return 1 if value is None else value
+
+
 async def _read_dataset_meta(
     db: AsyncSession, table_name: str, tid: str | None
 ) -> _DatasetMeta:
@@ -1948,7 +2255,7 @@ async def _read_dataset_meta(
     from app.modules.catalog.datasets.domain.models import Dataset as DatasetORM
 
     stmt = (
-        select(DatasetORM)
+        select(DatasetORM, _column_fingerprint(DatasetORM))
         .options(joinedload(DatasetORM.record))
         .where(DatasetORM.table_name == table_name)
     )
@@ -1957,13 +2264,13 @@ async def _read_dataset_meta(
         # tenant's dataset when names collide.
         stmt = stmt.where(DatasetORM.tenant_id == tid)
 
-    result = await db.execute(stmt)
-    dataset = result.scalar_one_or_none()
+    row = (await db.execute(stmt)).one_or_none()
 
-    if dataset is None:
+    if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
         )
+    dataset, column_fingerprint = row
 
     return _DatasetMeta(
         dataset_id=dataset.id,
@@ -1978,8 +2285,9 @@ async def _read_dataset_meta(
         tile_cache_ttl=dataset.tile_cache_ttl,
         tile_columns=dataset.tile_columns,
         publication_version=dataset.publication_version or 0,
-        tile_cache_version=dataset.tile_cache_version or 1,
+        tile_cache_version=_row_tile_cache_version(dataset.tile_cache_version),
         updated_at=dataset.record.updated_at,
+        column_fingerprint=column_fingerprint,
     )
 
 
@@ -1992,9 +2300,9 @@ async def _lead_reread(
 ) -> _Snapshot:
     """Run a claimed read on the claimant's session and publish the result.
 
-    A failed read hands every waiting request the same error. A cancelled one
-    publishes ``None``, so a waiting request takes the read over instead of
-    inheriting the cancellation.
+    A failed read hands every waiting request the same error, and a 404 also
+    drops the cached entry. A cancelled one publishes ``None``, so a waiting
+    request takes the read over instead of inheriting the cancellation.
     """
     try:
         snapshot = await read()
@@ -2002,6 +2310,13 @@ async def _lead_reread(
         with snapshots.lock:
             if snapshots.in_flight.get(key) is reread:
                 del snapshots.in_flight[key]
+            if (
+                isinstance(exc, HTTPException)
+                and exc.status_code == status.HTTP_404_NOT_FOUND
+            ):
+                # The entry describes a row that is gone. Kept, it would hold
+                # each later request to the interval before the same 404.
+                snapshots.entries.pop(key, None)
         if isinstance(exc, Exception):
             reread.set_exception(exc)
             # The claimant raises it too, so a future nobody waited on must
@@ -2097,17 +2412,38 @@ async def _resolve_dataset_meta(
     would leave that decision on the stale row and fix nothing, so a
     ``client_state`` newer than the cached snapshot re-reads the whole row,
     as ``_cached_snapshot`` describes.
+
+    So does a tile cache purge of the table since the snapshot was read. Every
+    edit to the tile column list or the columns purges after it commits, and a
+    read records the purge generation before it reads the row, so a snapshot
+    that predates the edit never picks the tile key or the columns again,
+    wherever the tile cache is shared. That costs one tile cache read per
+    request. A miss also checks the snapshot's column facts against the
+    catalog before rendering (``_assert_dataset_still_registered``), so a miss
+    never starts rendering from a column list older than the catalog's, even
+    when the generation fails.
     """
     # Fail before consulting even the in-memory cache: an unresolved request
     # must never reuse a single-tenant bare-key entry after a mode transition.
     tid = _require_tile_tenant_context()
     cache_key = f"{tid}:{table_name}" if tid is not None else table_name
+    generation = await _read_purge_generation(get_tile_cache(), table_name)
+
+    async def read() -> _DatasetMeta:
+        # The generation this request read is older than the row read below,
+        # which is all the comparison needs.
+        meta = await _read_dataset_meta(db, table_name, tid)
+        return meta._replace(purge_generation=generation)
+
     return await _cached_snapshot(
         _VECTOR_SNAPSHOTS,
         cache_key,
         db,
-        names_newer=lambda meta: _client_saw_newer_state(client_state, meta),
-        read=lambda: _read_dataset_meta(db, table_name, tid),
+        names_newer=lambda meta: (
+            _client_saw_newer_state(client_state, meta)
+            or _purged_since(generation, meta)
+        ),
+        read=read,
     )
 
 
@@ -2139,8 +2475,12 @@ async def _resolve_dataset_meta_for_serving(
     table_name: str,
     db: AsyncSession,
     user: Identity | None,
+    seen_version: str | None = None,
 ) -> _DatasetMeta:
     """Resolve tile metadata, applying the credential rule if the lookup fails.
+
+    ``seen_version``, a tile cache version the catalog has already reported,
+    takes the place of the request's ``_v``.
 
     Must run BEFORE ``_authorize_vector_tile_request`` — a tile URL carries
     a TABLE NAME, and the capability arms need the dataset id only this
@@ -2155,7 +2495,9 @@ async def _resolve_dataset_meta_for_serving(
     """
     try:
         return await _resolve_dataset_meta(
-            table_name, db, request.query_params.get(_CLIENT_STATE_PARAM)
+            table_name,
+            db,
+            seen_version or request.query_params.get(_CLIENT_STATE_PARAM),
         )
     except HTTPException as exc:
         if exc.status_code != status.HTTP_404_NOT_FOUND:
@@ -2167,12 +2509,21 @@ async def _resolve_dataset_meta_for_serving(
         capability_declined(request, user, exc)
 
 
+class _SnapshotOutdated(Exception):
+    """The catalog row's columns or tile column list differ from the request's snapshot."""
+
+    def __init__(self, tile_cache_version: int) -> None:
+        super().__init__(tile_cache_version)
+        self.tile_cache_version = tile_cache_version
+
+
 async def _assert_dataset_still_registered(
     db: AsyncSession,
     *,
     dataset_id: uuid.UUID,
     table_name: str,
     tid: Any,
+    snapshot: _DatasetMeta,
 ) -> None:
     """Refuse a cached authorization the catalog no longer backs.
 
@@ -2196,6 +2547,13 @@ async def _assert_dataset_still_registered(
     cache miss, since threading cache-hit state through would let a caller
     skip the check by getting that flag wrong.
 
+    The same read returns the row's ``_column_fingerprint``. One that differs
+    from ``snapshot``'s raises ``_SnapshotOutdated`` with the row's tile cache
+    version: the snapshot's column list decides what the tile may carry, and
+    the purge generation that otherwise retires it can be unreadable, lost,
+    or confined to the editing worker's memory. A version rolled by feature
+    writes alone leaves the fingerprint, and the tile, unchanged.
+
     Scope: every caller reading a ``data``-schema relation off cached
     authorization (vector and cluster, via ``_acquire_and_serve_tile``). The
     raster proxy is not covered: it resolves to an object-storage asset, with
@@ -2203,7 +2561,7 @@ async def _assert_dataset_still_registered(
     """
     from app.modules.catalog.datasets.domain.models import Dataset as DatasetORM
 
-    stmt = select(DatasetORM.id).where(
+    stmt = select(DatasetORM.tile_cache_version, _column_fingerprint(DatasetORM)).where(
         DatasetORM.id == dataset_id,
         DatasetORM.table_name == table_name,
     )
@@ -2212,7 +2570,7 @@ async def _assert_dataset_still_registered(
         # satisfied by another tenant's row carrying the same table_name.
         stmt = stmt.where(DatasetORM.tenant_id == tid)
 
-    registered = (await db.execute(stmt)).scalar_one_or_none()
+    registered = (await db.execute(stmt)).one_or_none()
 
     # Hand the API-pool connection back before returning, or every tile would
     # occupy one through its PostGIS query and gzip. Read-only, so the rollback
@@ -2220,7 +2578,12 @@ async def _assert_dataset_still_registered(
     await db.rollback()
 
     if registered is not None:
-        return
+        version, column_fingerprint = registered
+        if column_fingerprint == snapshot.column_fingerprint:
+            return
+        version = _row_tile_cache_version(version)
+        _evict_outdated_dataset_meta(table_name, version, column_fingerprint)
+        raise _SnapshotOutdated(version)
 
     # Drop the entry that got us here so the next request re-resolves and 404s
     # in _resolve_dataset_meta, rather than re-paying this probe for the TTL.
@@ -2233,6 +2596,27 @@ async def _assert_dataset_still_registered(
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
     )
+
+
+async def _serve_on_current_snapshot(
+    serve: Callable[[str | None], Awaitable[Response]],
+) -> Response:
+    """Run ``serve``, and once more on a re-read snapshot if its own was outdated.
+
+    The probe has evicted every snapshot older than the row or holding other
+    column facts, including one whose columns changed without a version roll,
+    so the retry reads the row again. It also passes ``serve`` the version the
+    catalog reported, so a snapshot cached since must be at least that new. A
+    snapshot outdated again during the retry answers the retryable 429.
+    """
+    try:
+        return await serve(None)
+    except _SnapshotOutdated as outdated:
+        seen_version = str(outdated.tile_cache_version)
+    try:
+        return await serve(seen_version)
+    except _SnapshotOutdated:
+        raise tile_busy_error() from None
 
 
 def _demote_prewarmed_cache_scope(
@@ -2275,8 +2659,10 @@ async def _authorize_vector_tile_request(
 
     A valid signature authorizes ahead of the visibility split, so it carries
     the minter's access to an unpublished draft as the raster route does. A
-    non-public dataset then admits a resolved caller with access to it. The
-    dataset alone decides cache scope: only public + published is shared.
+    non-public dataset then admits a resolved caller with access to it, and a
+    public, published one a caller the permission extension admits. Only
+    public + published is shared, and only when an anonymous caller would be
+    admitted.
     """
     embed_token_header = request.headers.get("X-Embed-Token")
     if embed_token_header:
@@ -2287,26 +2673,20 @@ async def _authorize_vector_tile_request(
             capability_declined(request, user, _embed_token_refused())
         return "private"
 
-    # The expected scope mirrors `_build_tile_token_for_dataset` through the
-    # shared helper: tenant-bound against cross-tenant replay, and bound to the
-    # publication counter so an unpublish or a move to private retires
-    # outstanding signatures.
-    from app.core.tile_scope import tile_signature_scope
-
-    if (
-        sig
-        and exp
-        and scope
-        and scope == tile_signature_scope(meta.table_name, meta.publication_version)
-        and verify_tile_signature(scope, exp, sig)
+    if await _signed_template_authorizes(
+        db,
+        meta.dataset_id,
+        meta.table_name,
+        meta.publication_version,
+        sig=sig,
+        exp=exp,
+        scope=scope,
     ):
         # Ahead of the visibility split, as on the raster route. Every minter
         # gates a draft to its owner or an admin, so a signature for one
         # delegates access its holder already had.
-        return (
-            "public"
-            if is_publicly_cacheable(meta.visibility, meta.record_status)
-            else "private"
+        return await capability_cache_scope(
+            db, meta.dataset_id, meta.visibility, meta.record_status
         )
 
     if meta.visibility != "public":
@@ -2345,7 +2725,10 @@ async def _authorize_vector_tile_request(
         # cache or they would replay to anonymous callers.
         return "private"
 
-    return "public"
+    cache_scope = await public_dataset_cache_scope(db, meta.dataset_id, user)
+    if cache_scope is None:
+        _refuse_unseen_tile(request)
+    return cache_scope
 
 
 def _is_point_geometry(geometry_type: str | None) -> bool:
@@ -2445,8 +2828,8 @@ async def _acquire_and_serve_tile(
         async with pool.acquire(timeout=TILE_POOL_ACQUIRE_TIMEOUT_SECONDS) as tile_conn:
             try:
                 async with tile_conn.transaction():
-                    # Bound before the tile query; a no-op in single_tenant or
-                    # when tid is None.
+                    # Bound before the tile query: geolens_reader in
+                    # single_tenant, the tenant reader role in multi_tenant.
                     await set_tenant_role_for_tile_request(tile_conn, tid)
                     tile = await query_callable(pool, tile_conn)
             except asyncio.TimeoutError:
@@ -2530,6 +2913,7 @@ async def _acquire_and_serve_tile(
         429: RATE_LIMIT_RESPONSE,
     },
     summary="Get a clustered vector tile",
+    dependencies=[Depends(read_committed_session)],
 )
 @limiter.exempt
 async def cluster_tile_endpoint(
@@ -2596,9 +2980,55 @@ async def cluster_tile_endpoint(
     exceeds the pool's per-command timeout answers 503 without ``Retry-After``
     and is not cached, as does any other failure serving the tile.
     """
+    # A retry runs after the session rolled back, which expires an ORM user.
+    caller = IdentitySnapshot.of(user) if user is not None else None
+    return await _serve_on_current_snapshot(
+        lambda seen_version: _serve_cluster_tile(
+            request,
+            table_path,
+            z,
+            x,
+            y,
+            sig=sig,
+            exp=exp,
+            scope=scope,
+            cols=cols,
+            cols_only=cols_only,
+            cluster_radius=cluster_radius,
+            cluster_max_zoom=cluster_max_zoom,
+            layer_filter=layer_filter,
+            db=db,
+            user=caller,
+            seen_version=seen_version,
+        )
+    )
+
+
+async def _serve_cluster_tile(
+    request: Request,
+    table_path: str,
+    z: int,
+    x: int,
+    y: int,
+    *,
+    sig: str | None,
+    exp: int | None,
+    scope: str | None,
+    cols: str | None,
+    cols_only: bool,
+    cluster_radius: int,
+    cluster_max_zoom: int,
+    layer_filter: str | None,
+    db: AsyncSession,
+    user: Identity | None,
+    seen_version: str | None,
+) -> Response:
+    """Serve ``cluster_tile_endpoint`` on one metadata snapshot."""
     table_name = _parse_vector_tile_table(table_path)
     _validate_tile_coordinates(z, x, y)
-    meta = await _resolve_dataset_meta_for_serving(request, table_name, db, user)
+    meta = await _resolve_dataset_meta_for_serving(
+        request, table_name, db, user, seen_version
+    )
     cache_scope = await _authorize_vector_tile_request(
         request,
         meta,
@@ -2676,7 +3106,11 @@ async def cluster_tile_endpoint(
         # Recheck catalog registration before cold storage or rendering acts on
         # cached authorization; byte-cache hits need no database round trip.
         await _assert_dataset_still_registered(
-            db, dataset_id=meta.dataset_id, table_name=table_name, tid=_cluster_tid
+            db,
+            dataset_id=meta.dataset_id,
+            table_name=table_name,
+            tid=_cluster_tid,
+            snapshot=meta,
         )
 
         # Cold storage must be ready before querying; uses the cached status.
@@ -2750,6 +3184,7 @@ async def cluster_tile_endpoint(
         429: RATE_LIMIT_RESPONSE,
     },
     summary="Get a vector tile",
+    dependencies=[Depends(read_committed_session)],
 )
 @limiter.exempt
 async def tile_endpoint(
@@ -2812,9 +3247,49 @@ async def tile_endpoint(
     exceeds the pool's per-command timeout answers 503 without ``Retry-After``
     and is not cached, as does any other failure serving the tile.
     """
+    # A retry runs after the session rolled back, which expires an ORM user.
+    caller = IdentitySnapshot.of(user) if user is not None else None
+    return await _serve_on_current_snapshot(
+        lambda seen_version: _serve_vector_tile(
+            request,
+            table_path,
+            z,
+            x,
+            y,
+            sig=sig,
+            exp=exp,
+            scope=scope,
+            cols=cols,
+            cols_only=cols_only,
+            db=db,
+            user=caller,
+            seen_version=seen_version,
+        )
+    )
+
+
+async def _serve_vector_tile(
+    request: Request,
+    table_path: str,
+    z: int,
+    x: int,
+    y: int,
+    *,
+    sig: str | None,
+    exp: int | None,
+    scope: str | None,
+    cols: str | None,
+    cols_only: bool,
+    db: AsyncSession,
+    user: Identity | None,
+    seen_version: str | None,
+) -> Response:
+    """Serve ``tile_endpoint`` on one metadata snapshot."""
     table_name = _parse_vector_tile_table(table_path)
     _validate_tile_coordinates(z, x, y)
-    meta = await _resolve_dataset_meta_for_serving(request, table_name, db, user)
+    meta = await _resolve_dataset_meta_for_serving(
+        request, table_name, db, user, seen_version
+    )
     cache_scope = await _authorize_vector_tile_request(
         request,
         meta,
@@ -2882,7 +3357,11 @@ async def tile_endpoint(
         # Recheck catalog registration before cold storage or rendering acts on
         # cached authorization; byte-cache hits need no database round trip.
         await _assert_dataset_still_registered(
-            db, dataset_id=meta.dataset_id, table_name=table_name, tid=_tile_tid
+            db,
+            dataset_id=meta.dataset_id,
+            table_name=table_name,
+            tid=_tile_tid,
+            snapshot=meta,
         )
 
         # Cold-rehydrate seam, before the tile query, on the cached

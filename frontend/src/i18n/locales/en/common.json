@@ -1,5 +1,6 @@
 {
   "appName": "Catálogo Geoespacial Cuenca Río Caroní",
+  "institutionLogoAlt": "Ministry of Popular Power for Ecosocialism",
   "pwaInstall": {
     "title": "Install the Geospatial Data Catalog",
     "description": "Add the app to your phone or desktop to open the catalog directly.",
@@ -20,6 +21,10 @@
   "cancel": "Cancel",
   "delete": "Delete",
   "confirm": "Confirm",
+  "newVersion": {
+    "message": "This site was updated. Reload to use the new version.",
+    "reload": "Reload"
+  },
   "close": "Close",
   "search": "Search",
   "back": "Back",
@@ -53,6 +58,10 @@
     "created": {
       "label": "Created",
       "title": "Created in GeoLens as an editable layer"
+    },
+    "database": {
+      "label": "Database",
+      "title": "Copy imported from a database connection. Refresh it to pull newer data"
     }
   },
   "sourceState": {
@@ -173,9 +182,9 @@
       "other": "Other",
       "sampled": "Showing a sample at this zoom. Zoom in to see all features.",
       "cluster": {
-        "server": "Server cluster",
-        "bounded": "Bounded cluster",
-        "fallback": "Point fallback",
+        "server": "Grouped into clusters as you zoom out",
+        "bounded": "Grouped into clusters as you zoom out",
+        "fallback": "Shown as individual points",
         "pointsPerCluster": "Points per cluster"
       },
       "geometry": {
@@ -254,6 +263,7 @@
     "linkRecovery": "Ask the map owner for a fresh share link if you still need access.",
     "mapError": "Map tile error — some layers may not display correctly.",
     "openMaps": "Open maps",
+    "opensInNewTab": "(opens in a new tab)",
     "signIn": "Sign in",
     "tokenError": "Failed to load map layer tokens — some layers may not display.",
     "ai": {
@@ -280,7 +290,8 @@
     },
     "anonMapRecovery": "This map may be private. Sign in to check whether your account can open it.",
     "map": {
-      "ariaLabel": "Map viewer"
+      "ariaLabel": "Map viewer",
+      "bookmarks": "Bookmarks"
     }
   },
   "actions": {
@@ -317,12 +328,17 @@
     "jobFailureBackfillSettleFailed": "Embedding backfill could not record its outcome. See server logs for details.",
     "jobFailureBackfillStartFailed": "Embedding backfill could not start. Nothing was changed; re-run it.",
     "jobFailureBackfillWorkerShutdown": "Embedding backfill was cancelled by a worker shutdown. Records it had already reached carry their new vectors and the rest are unchanged; re-run to finish the remainder.",
-    "jobFailureDatasetDeleted": "The dataset was deleted while this job was running.",
+    "jobFailureDatasetDeleted": "The dataset was deleted before this job finished.",
     "jobFailureDispatchInterrupted": "Fan-out dispatch was interrupted before any layer was queued. Re-upload the file to import its layers.",
+    "jobFailureDuplicateSource": "This source was already imported as another dataset. Refresh that dataset instead.",
     "jobFailureMissingCrs": "Missing CRS: no coordinate system detected. Ensure the file includes CRS information (e.g., .prj file for Shapefiles).",
+    "jobFailureMissingCrsDatabase": "Missing CRS: the table's geometries have no SRID (SRID 0), or it has no rows or only empty geometries. Import it again and choose its coordinate system.",
     "jobFailureMissingCrsRaster": "Missing CRS: raster has no coordinate reference system. Provide a CRS override (EPSG code) at import time.",
     "jobFailureMissingCrsReupload": "Missing CRS: no coordinate system detected. Ensure the file includes CRS information (e.g., .prj file for Shapefiles) or provide an SRID override.",
+    "jobFailureMixedSridDatabase": "The table's geometries use more than one SRID, so no single coordinate system describes them. Give them one SRID in a view and import that.",
+    "jobFailurePublicVisibilityRestricted": "Public visibility is restricted to administrators on this instance, so this job changed nothing. Choose a narrower visibility or ask an admin to make this content public.",
     "jobFailureRefreshAbandoned": "The refresh task was never picked up by a worker, or the worker disappeared before recording an outcome.",
+    "jobFailureRefreshOriginUnsupported": "This refresh was not started: only service datasets refresh this way.",
     "jobFailureReviewRequired": "This replacement changes the dataset in ways that need review, so it was not published. Review the changes on the dataset's Sources tab and accept them there.",
     "jobFailureScheduledClaimExpired": "Scheduled refresh was not claimed before its deadline.",
     "jobFailureScheduledExecutionTimeout": "The admitted refresh exceeded its execution time limit.",
@@ -361,14 +377,18 @@
     "analysisMaskPolygonRequired": "The clip mask must be a polygon layer.",
     "datasetUnpublishBlockedByMaps": "These maps share the dataset with an audience that would lose it if it were unpublished: {{maps}}. Remove the layer there, or narrow those maps first.",
     "datasetVisibilityBlockedByMaps": "These maps share the dataset with an audience that would lose it: {{maps}}. Remove the layer there, or narrow those maps first.",
+    "datasetDeleteBlockedByMaps": "These maps share the dataset with an audience that would lose it if it were deleted: {{maps}}. Remove the layer there, or stop sharing those maps first.",
     "workflowTransitionDeniedNoneAllowed": "This dataset can't move from “{{from}}” to “{{to}}” under the publication workflow, and no other step is open to you. Ask a reviewer or an administrator with the required role.",
+    "publicationStatusChanged": "Someone else changed this dataset's publication status while your change was being saved. Reload the dataset and try again.",
     "workflowTransitionDenied": "This dataset can't move from “{{from}}” to “{{to}}” under the publication workflow. Steps open to you from here: {{allowed}}.",
     "analysisUnknownDissolveColumn": "The column “{{column}}” does not exist on this dataset. Pick a different group-by field.",
     "columnsNeedRefresh": "The table has columns GeoLens doesn't know yet: {{columns}}. Refresh the dataset, then try again.",
     "corsWildcardNotAllowed": "Wildcard origins are not accepted. Credentialed requests require every origin listed in full, for example https://example.com.",
     "embedDomainLockUnenforceable": "This deployment cannot enforce a domain lock yet: its public app URL is set to {{resolved}}, but you reached it at {{origin}}. An embed loads the map through GeoLens itself, so the lock would block every viewer. Set PUBLIC_APP_URL to {{origin}}, then create the token.",
     "duplicateSource": "A dataset from this source is already registered ({{title}}).",
+    "duplicateSourceImporting": "This source is already being imported. Wait for that import to finish, then refresh the dataset it creates.",
     "refreshDatasetBusy": "A refresh is already running for this dataset. Wait for it to finish, then try again.",
+    "datasetRunBusy": "Another refresh, replacement or restore is running for this dataset. Wait for it to finish, then try again.",
     "refreshReviewSuperseded": "The dataset changed after this replacement was held. Upload the file again.",
     "refreshOriginChanged": "This dataset's source changed while the refresh was being queued. Review the source and try again.",
     "refreshOriginUnavailable": "This dataset's source binding is incomplete, so it can't be refreshed automatically. Re-import or re-register the source to fix this.",
@@ -387,10 +407,39 @@
     "refreshServiceTokenRequired": "This dataset's source needs a service credential to refresh. Provide one below to continue.",
     "refreshSourceUrlBlocked": "This dataset's stored source URL failed a safety check and can't be refreshed automatically. Contact an administrator.",
     "reuploadGeometryLoss": "This replacement has no geometry and this dataset stores geometry, so nothing was changed. Import the file as a new dataset instead.",
+    "reuploadGeometryColumnsMissing": "This replacement lacks the columns this dataset's geometry is built from ({{columns}}), so nothing was changed. Add them to the file, or import it as a new dataset instead.",
+    "jobFailureGeometryXyNotNumeric": "{{rows}} row(s) have X or Y values that are not numbers, so the points could not be built.",
+    "jobFailureGeometryXyOutsideWgs84": "{{rows}} row(s) have X/Y coordinates outside longitude and latitude ranges (EPSG:4326). Check the columns, or set the coordinate system the values use.",
+    "jobFailureGeometryXyNotFinite": "{{rows}} row(s) have X/Y coordinates that are not finite numbers.",
+    "jobFailureGeometryWktInvalidWgs84": "{{rows}} row(s) have invalid WKT geometry or coordinates outside longitude and latitude ranges (EPSG:4326).",
+    "jobFailureGeometryWktInvalid": "{{rows}} row(s) have invalid WKT geometry or coordinates that are not finite numbers.",
+    "jobFailureGeometryWktMalformed": "The WKT column holds text that isn't valid geometry.",
+    "jobFailureGeometryWktMixedDimensions": "The WKT column mixes coordinate dimensions ({{dimensions}}), so no geometry was built. Give every row the same dimensions.",
+    "jobFailureRasterMultipleImages": "The file holds {{images}} images (TIFF pages, a thumbnail page included, or subdatasets), so it was not imported: save each image you need as its own file and upload it on its own.",
+    "jobFailureArcgisLayerTooLarge": "The ArcGIS layer reports {{count}} features, more than an import can hold ({{limit}}).",
+    "jobFailureVrtMemberCrsDiffers": "The VRT was not built: member {{first}} has a different coordinate reference system from member(s) {{members}}.",
+    "jobFailureVrtMemberBandCountDiffers": "The VRT was not built: member {{first}} has a different number of bands from member(s) {{members}}.",
+    "jobFailureVrtMemberDataTypeDiffers": "The VRT was not built: member {{first}} has a different band data type from member(s) {{members}}.",
+    "jobFailureVrtMemberColorInterpretationDiffers": "The VRT was not built: member {{first}} has a different band color interpretation from member(s) {{members}}.",
+    "jobFailureVrtMemberColorTableDiffers": "The VRT was not built: member {{first}} has a different color table from member(s) {{members}}.",
+    "jobFailureVrtMemberNotNorthUp": "The VRT was not built: member(s) {{members}} are not georeferenced north-up without rotation, as every member of a mosaic must be.",
+    "jobFailureVrtMemberUnreadable": "The VRT was not built: member(s) {{members}} could not be opened.",
+    "jobFailureVrtMemberBelowOnePixel": "The VRT was not built: member(s) {{members}} would be left out of it, as a member smaller than one pixel at the chosen resolution is.",
+    "jobFailureVrtMemberRejected": "The VRT was not built: member(s) {{members}} can't be combined with member {{first}}.",
+    "jobFailureGeometryColumnsNotFound": "The file has no column named {{columns}}, so no geometry was built. Choose columns the file has.",
     "serviceLayerNoFeatures": "This layer holds no features (a group, raster, annotation, topology or utility network layer). Import one of its feature layers or tables instead.",
     "serviceGeometryUnsupported": "This layer holds multipatch geometry, which can't be imported. Publish it as a feature layer with another geometry type.",
+    "serviceAuthRefused": "The service refused the credential while GeoLens read this collection. Check that the token is valid and hasn't expired, then try again.",
+    "serviceAnsweredError": "The service answered with an error instead of this collection's features. Check the collection and the request, then try again.",
+    "serviceEmptyPage": "The service returned an empty page for this collection. Retry in a few minutes.",
+    "jobFailureArcgisWfsCountUnavailable": "Couldn't count the features this ArcGIS WFS holds, so nothing was imported. Retry in a few minutes, or import the layer's FeatureServer or OGC API Features URL.",
+    "jobFailureArcgisWfsRepeated": "The ArcGIS WFS returned the same features more than once, so nothing was imported. Import the layer's FeatureServer or OGC API Features URL instead.",
+    "jobFailureArcgisWfsShort": "The ArcGIS WFS returned fewer features than the layer holds, so nothing was imported. Import the layer's FeatureServer or OGC API Features URL instead.",
+    "jobFailureWfsShort": "The WFS returned fewer features than the layer holds, so nothing was imported.",
+    "jobFailureSourceCountMismatch": "The refresh read a different number of features than the source states it holds, so nothing was published.",
     "reuploadOriginChanged": "This dataset's source changed while the replacement was being prepared, so nothing was queued. Check the dataset's source before replacing its data.",
     "reuploadPointCloudUnsupported": "Point cloud datasets don't support re-upload. Upload the new point cloud as a new dataset instead.",
+    "reuploadRegisteredTableUnsupported": "This dataset reads a table registered from the database, so its data can't be replaced from a file or a service. Change the data in that table, or add the new data as a new dataset.",
     "reuploadTilesetUnsupported": "3D Tiles datasets don't support re-upload. Upload the new tileset as a new dataset instead.",
     "reuploadUnsupported": "Datasets of this type don't support re-upload. Upload the new data as a new dataset instead.",
     "unknownLayers": "These layers were not found in the uploaded file: {{layers}}.",
@@ -403,8 +452,10 @@
     "uploadFileSizeExceeded": "The file ({{size_mb}} MB) exceeds the maximum allowed ({{limit_mb}} MB).",
     "uploadFileSizeLimitExceeded": "The file exceeds the maximum allowed size ({{limit_mb}} MB).",
     "uploadServicePreviewFailed": "Failed to preview remote layer. The service may be unavailable or the layer format is unsupported.",
+    "uploadServicePreviewTimeout": "The layer took too long to preview. The service answered, but did not return the layer's first features in time.",
     "uploadPreviewFailed": "Unable to preview file. The file may be malformed or unsupported.",
     "uploadRasterPreviewFailed": "Unable to preview raster file. The file may be malformed or unsupported.",
+    "uploadRasterTooLarge": "The raster is {{size_mb}} MB uncompressed, from its declared width, height, bands and data type, which is more than the {{limit_mb}} MB this server accepts, so it was not imported.",
     "uploadFilenameControlCharacters": "The filename contains control characters that aren't allowed.",
     "uploadFilenameMissingExtension": "Could not determine a filename with an extension from the URL. Provide a filename explicitly.",
     "uploadIngestCellLimitExceeded": "The file has {{cells}} cells, above the {{limit}}-cell ingest limit. Split the file or drop columns you don't need.",
@@ -473,6 +524,8 @@
     "validationLessThanOrEqual": "{{field}} must be at most {{limit}}.",
     "validationInvalidChoice": "Choose a valid value for {{field}}.",
     "validationUrlSchemeInvalid": "{{field}} must be an http or https address.",
+    "validationUrlCredentialToken": "Remove the credential from the URL and paste it into the token field instead.",
+    "validationUrlCredentialStac": "Remove the credential from the URL; this source can't be imported from a URL that carries one.",
     "loadFailed": "Failed to load",
     "mapMessage": "Map error — some layers may not display correctly.",
     "datasetNotFound": "Dataset not found",
@@ -562,7 +615,9 @@
     "storyVisibilityUnsupported": "Stories can't be published with this visibility yet.",
     "dashboardTooNew": "This dashboard was saved by a newer version of GeoLens and can't be changed here.",
     "dashboardTooManyWidgets": "A dashboard holds at most 50 widgets. Remove some before saving.",
+    "dashboardLayerMoveRefused": "This map's dashboard has widgets this version of GeoLens can't read, so this layer can't move to a dataset that's shared more widely than its current one. Remove the layer's widgets in the GeoLens version that added them, or keep the layer on its dataset.",
     "dashboardWidgetsRefused": "Some dashboard widgets name layers that aren't on this map or that you can't read. Remove them or pick other layers.",
+    "dashboardWidgetFilterRefused": "A dashboard widget's filter can't be used on its layer: the server refused one of its conditions, or it is too large together with the layer's filter. Check it in the Dashboard panel.",
     "storyImageUnreadable": "The file isn't a readable image.",
     "storyImageTooLarge": "This image is too large. Upload a file under 50 MB with fewer pixels.",
     "storyImageUnsupported": "Only PNG, JPEG and WebP images can be uploaded.",
@@ -571,7 +626,12 @@
     "storyAssetLimit": "This story already holds its most images: 200, or 250 MB of them.",
     "storyAssetOwnerLimit": "Your stories already hold the most image storage an admin allows. Remove images from your stories, or ask an admin to raise the limit.",
     "storyAssetsNotFound": "Some images in this story weren't found. Remove those image blocks and save again.",
-    "storyFrameHostNotAllowed": "Some embeds or videos use a site an admin hasn't approved. Fix or remove them, then try again."
+    "storyFrameHostNotAllowed": "Some embeds or videos use a site an admin hasn't approved. Fix or remove them, then try again.",
+    "databaseConnectionMissing": "The database connection {{connection}} is no longer configured. Ask an administrator to restore it.",
+    "passwordChangeRequired": "Choose a new password before you continue.",
+    "passwordChangeThrottled": "Too many wrong current passwords for this account. Wait a while, then try again.",
+    "currentPasswordIncorrect": "The current password is incorrect.",
+    "passwordUnchanged": "Choose a new password that differs from the current one."
   },
   "settings": {
     "apiKeys": {
@@ -786,6 +846,7 @@
     }
   },
   "footer": {
+    "projectCaroni": "Catálogo de Datos Geoespaciales | Proyecto Caroní",
     "poweredBy": "Powered by GeoLens",
     "community": "Community",
     "docs": "Docs",
@@ -793,6 +854,12 @@
     "api": "API",
     "license": "Apache 2.0",
     "thirdPartyLicenses": "Third-party licenses"
+  },
+  "framedRoute": {
+    "title": "This page opens outside the embed",
+    "description": "It can't be shown inside an embedded map or story.",
+    "open": "Open page",
+    "back": "Back to the embed"
   },
   "notFound": {
     "title": "Page not found",
@@ -810,11 +877,13 @@
     "maps": "Maps",
     "collections": "Collections",
     "dataset": "Dataset",
+    "datasetNotFound": "Dataset not found",
     "collection": "Collection",
     "mapBuilder": "Map Builder",
     "notFound": "Page not found",
     "sharedMap": "Shared Map",
     "map": "Map",
+    "mapNotFound": "Map not found",
     "adminOverview": "Admin Overview",
     "adminUsers": "Admin Users",
     "adminJobs": "Admin Jobs",
@@ -825,7 +894,8 @@
     "verifyEmail": "Verify email",
     "signingIn": "Signing in",
     "trustBrowser": "Remember this browser",
-    "adminGroups": "Admin Groups"
+    "adminGroups": "Admin Groups",
+    "changePassword": "Choose a new password"
   },
   "sidebar": {
     "title": "Sidebar",
@@ -881,6 +951,9 @@
     "zoomOut": "Zoom out",
     "terrainEnable": "Enable 3D terrain",
     "terrainDisable": "Disable 3D terrain",
+    "cooperativeGesturesWindows": "Use Ctrl + scroll to zoom the map",
+    "cooperativeGesturesMac": "Use ⌘ + scroll to zoom the map",
+    "cooperativeGesturesMobile": "Use two fingers to move the map",
     "title": "Map"
   }
 }

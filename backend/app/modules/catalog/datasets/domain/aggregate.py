@@ -23,12 +23,11 @@ from sqlalchemy import BigInteger, bindparam, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db.sqlstate import sqlstate
+from app.core.db.sqlstate import is_query_canceled
 from app.core.geo import extent_to_span_bbox
 from app.modules.catalog.datasets.domain.column_stats import (
     _NUMERIC_TYPES,
     _json_number,
-    _sql_quote_ident,
     value_expr,
 )
 from app.modules.catalog.datasets.domain.aggregate_rows import (
@@ -77,6 +76,7 @@ from app.platform.cache import (
 from app.platform.extensions import get_catalog_port
 from app.platform.sandbox.executor import execute_safe, raise_if_unavailable
 from app.platform.sandbox.schemas import SandboxError
+from app.platform.sql_text import quote_ident_for_text
 from app.platform.timestamptz_text import utc_timestamptz_text
 
 # A 500k-row view took 0.4-0.7 s per aggregate on a 2M-row point table in a
@@ -91,7 +91,6 @@ _FLOAT_TYPES = frozenset({"real", "double precision"})
 _INTEGER_TYPES = frozenset({"smallint", "integer", "bigint"})
 # Integers at or past this lose precision as JavaScript numbers.
 _JS_SAFE_INTEGER = 2**53
-_QUERY_CANCELED = "57014"
 # Two widgets of one caller may run at once; a third waits for the client's
 # retry. More would let a few callers hold every slot on a worker.
 _CALLER_CONCURRENCY = 2
@@ -168,7 +167,7 @@ def _number_sql(column: str, data_type: str) -> str:
     digits of one. money needs numeric to aggregate at all.
     """
     cast = "float8" if data_type in _FLOAT_TYPES else "numeric"
-    return f"{_sql_quote_ident(column)}::{cast}"
+    return f"{quote_ident_for_text(column)}::{cast}"
 
 
 def _view_predicates(bbox: Sequence[float] | None, *, covered: bool) -> list[str]:
@@ -179,21 +178,34 @@ def _view_predicates(bbox: Sequence[float] | None, *, covered: bool) -> list[str
     return []
 
 
-def _key_sql(column: str, data_type: str, bucket: str | None = None) -> tuple[str, str]:
+# char(n) is left out: it pads an empty string, which the map filter can not match.
+_UNPADDED_TEXT_TYPES = frozenset({"text", "character varying"})
+
+
+def _key_sql(
+    column: str,
+    data_type: str,
+    bucket: str | None = None,
+    *,
+    blank_as_null: bool = False,
+) -> tuple[str, str]:
     """What a category groups on, and its returned key over the grouped ``_g._k``.
 
     A timestamptz groups on its value and is written afterwards in UTC text
     with the full year, since the tile text folds every year past 9999 into
     ``infinity``. Other types group on their JSON-ready form. A ``bucket``
-    groups a date column by its UTC day, week, month or year.
+    groups a date column by its UTC day, week, month or year. With
+    ``blank_as_null``, a text column's empty strings group with its NULLs.
     """
-    quoted = _sql_quote_ident(column)
+    quoted = quote_ident_for_text(column)
     if bucket is not None:
         if data_type not in DATE_TYPES:
             raise AggregateError(
                 "invalid_column", f"Column {column!r} is not a date ({data_type})"
             )
         return bucket_sql(quoted, data_type, bucket)
+    if blank_as_null and data_type in _UNPADDED_TEXT_TYPES:
+        return f"NULLIF({quoted}, '')", "_g._k"
     if data_type != "timestamp with time zone":
         return value_expr(quoted, data_type), "_g._k"
     return quoted, _full_year_utc_text("_g._k")
@@ -218,7 +230,7 @@ def _stat_sql(stat: str, column: str | None, columns: dict) -> str:
         return "count(*)"
     data_type = _column_type(columns, column, numeric=stat != "count")
     if stat == "count":
-        return f"count({_sql_quote_ident(column)})"
+        return f"count({quote_ident_for_text(column)})"
     return f"{stat}({_number_sql(column, data_type)})"
 
 
@@ -264,7 +276,9 @@ def build_aggregate_sql(
         return f"SELECT {selects}{from_where()}"
     if request.op == "value_counts":
         group, key = _key_sql(
-            request.column, _column_type(columns, request.column, numeric=False)
+            request.column,
+            _column_type(columns, request.column, numeric=False),
+            blank_as_null=request.blank_text_as_null,
         )
         return (
             f"SELECT {key} AS _k, _g._n, _g._total FROM ("
@@ -276,7 +290,7 @@ def build_aggregate_sql(
     if request.op == "histogram":
         data_type = _column_type(columns, request.column, numeric=True)
         number = _number_sql(request.column, data_type)
-        quoted = _sql_quote_ident(request.column)
+        quoted = quote_ident_for_text(request.column)
         bins = request.bins
         if data_type in _INTEGER_TYPES:
             # [a, a + w) holds a .. a + w - 1, by integer division on numeric
@@ -296,17 +310,73 @@ def build_aggregate_sql(
                 " count(*) AS _n, _s.w AS _w"
                 " FROM _f CROSS JOIN _s GROUP BY 1, 2, 3, 5 ORDER BY 3"
             )
-        head = (
-            f"WITH _v AS (SELECT {number}::float8 AS x"
+        native = data_type == "numeric"
+        finite = (
+            "x <> 'NaN'::numeric AND x <> 'Infinity'::numeric"
+            " AND x <> '-Infinity'::numeric"
+            if native
+            else "x > '-Infinity'::float8 AND x < 'Infinity'::float8"
+        )
+        # Values enter the decimal arithmetic as their shortest round-trip text.
+        dec = "" if native else "::text::numeric"
+        limit = (
+            "3.4028234663852886e38" if data_type == "real" else "1.7976931348623157e308"
+        )
+        rounded = native or data_type in _FLOAT_TYPES
+
+        def edge(i: str) -> str:
+            return f"(_t.start + ({i}) * _t.st){'' if native else '::float8'}"
+
+        # s1 is the 1-2-5 step nearest above (hi - lo) / bins; one bump to the
+        # next step keeps the bin count in range. Mode 0 marks a request that
+        # takes the rounded path; any other request runs the equal-width query
+        # below, untouched.
+        return (
+            f"WITH _w AS (SELECT {number if native else number + '::float8'} AS x"
             f"{from_where(f'{quoted} IS NOT NULL')}),"
+            f" _nf AS (SELECT x FROM _w WHERE {finite}),"
+            " _nr AS (SELECT min(x) AS flo, max(x) AS fhi FROM _nf),"
+            f" _p AS (SELECT flo{dec} AS lo, fhi{dec} AS hi,"
+            f" (fhi{dec} - flo{dec}) / {bins} AS raw FROM _nr"
+            f" WHERE fhi{dec} > flo{dec}),"
+            " _m AS (SELECT lo, hi, raw, power(10::numeric, floor(log(raw))) AS mag"
+            " FROM _p),"
+            " _k AS (SELECT lo, hi, mag, CASE WHEN raw <= mag THEN 1"
+            " WHEN raw <= 2 * mag THEN 2 WHEN raw <= 5 * mag THEN 5 ELSE 10 END AS k"
+            " FROM _m),"
+            " _s1 AS (SELECT lo, hi, k, mag * k AS s1 FROM _k),"
+            " _s AS (SELECT lo, hi, CASE WHEN ceil(hi / s1) - floor(lo / s1) > "
+            f"{bins} THEN s1 * CASE k WHEN 2 THEN 2.5 ELSE 2 END ELSE s1 END AS st"
+            " FROM _s1),"
+            " _g AS (SELECT lo, hi, st, floor(lo / st) * st AS start,"
+            " ceil(hi / st) - floor(lo / st) AS nb FROM _s),"
+            " _e AS (SELECT st, start, nb, 0 AS mode FROM _g"
+            f" WHERE {'true' if rounded else 'false'}"
+            " AND st >= 1e-300 AND greatest(abs(start), abs(start + nb * st)) <= "
+            f"'{limit}'::numeric AND st >= 1e-15 * greatest(abs(start),"
+            " abs(start + nb * st))"
+            " AND (SELECT flo::float8 <> fhi::float8 FROM _nr)),"
+            " _t AS (SELECT _nf.x, _nr.flo, _nr.fhi, _e.start, _e.st, _e.nb, _e.mode,"
+            f" least(greatest(floor((_nf.x{dec} - _e.start) / _e.st), 0), _e.nb - 1)"
+            " AS b0 FROM _nf CROSS JOIN _nr INNER JOIN _e ON true),"
+            " _v AS (SELECT x::float8 AS x FROM _w"
+            " WHERE NOT EXISTS (SELECT 1 FROM _e)),"
             " _f AS (SELECT x FROM _v"
             " WHERE x > '-Infinity'::float8 AND x < 'Infinity'::float8),"
-        )
-        return (
-            f"{head} _r AS (SELECT min(x) AS lo, max(x) AS hi FROM _f)"
+            " _r AS (SELECT min(x) AS lo, max(x) AS hi FROM _f)"
             " SELECT _r.lo AS _lo, _r.hi AS _hi, CASE WHEN _r.hi = _r.lo THEN 1"
             f" ELSE least(width_bucket(_f.x, _r.lo, _r.hi, {bins}), {bins}) END AS _b,"
-            " count(*) AS _n FROM _f CROSS JOIN _r GROUP BY 1, 2, 3 ORDER BY 3"
+            " count(*) AS _n, NULL::numeric AS _start, NULL::numeric AS _step,"
+            " NULL::numeric AS _nb, NULL::int AS _mode"
+            " FROM _f CROSS JOIN _r GROUP BY 1, 2, 3"
+            " UNION ALL"
+            " SELECT _t.flo::float8, _t.fhi::float8,"
+            " greatest(0, least(_t.nb - 1,"
+            f" _t.b0 + CASE WHEN _t.x < {edge('_t.b0')} THEN -1"
+            f" WHEN _t.b0 < _t.nb - 1 AND _t.x >= {edge('_t.b0 + 1')} THEN 1"
+            " ELSE 0 END))::int,"
+            " count(*), _t.start, _t.st, _t.nb, _t.mode"
+            " FROM _t GROUP BY 1, 2, 3, 5, 6, 7, 8 ORDER BY 3"
         )
     if request.op == "rows":
         return _rows_sql(request, source, predicates, columns, geometry=geometry)
@@ -318,6 +388,7 @@ def _group_by_sql(request: GroupByRequest, columns: dict, from_where: str) -> st
         request.group_column,
         _column_type(columns, request.group_column, numeric=False),
         request.date_bucket,
+        blank_as_null=request.blank_text_as_null,
     )
     values = [_stat_sql(s.stat, s.column, columns) for s in request.stats]
     names = [f"_v{i}" for i in range(len(values))]
@@ -348,7 +419,7 @@ def _rows_sql(
     geometry: bool,
 ) -> str:
     def ref(name: str) -> str:
-        return f"_t.{_sql_quote_ident(name)}"
+        return f"_t.{quote_ident_for_text(name)}"
 
     values = []
     for name in request.columns:
@@ -403,12 +474,26 @@ def _whole_number_histogram(rows: Sequence[Sequence[Any]]) -> HistogramResult:
 
 
 def _histogram(rows: Sequence[Sequence[Any]], bins: int) -> HistogramResult:
+    """Bins of a non-integer column, with rounded edges.
+
+    The step is the smallest of 1, 2, 5 times a power of ten that covers the
+    range in at most ``bins`` bins; the first edge is the multiple of the step
+    at or below the minimum, the last at or above the maximum, and a maximum on
+    the last edge counts in the last bin. Edges are rounded only for ``real``,
+    ``double precision`` and ``numeric`` columns whose edges are finite and
+    distinct in the column's arithmetic and whose two ends differ as doubles;
+    every other request gets equal-width bins from the minimum, as before.
+    """
     if not rows:
         return HistogramResult(bins=[])
     # An integer column's rows carry a fifth value, the width of its
     # whole-number bins, or NULL when it was binned as floats.
     if len(rows[0]) == 5 and rows[0][4] is not None:
         return _whole_number_histogram(rows)
+    if len(rows[0]) == 8 and rows[0][7] is None:
+        rows = [row[:4] for row in rows]
+    elif len(rows[0]) == 8:
+        return _rounded_histogram(rows, bins)
     low, high = float(rows[0][0]), float(rows[0][1])
     if low == high:
         return HistogramResult(
@@ -424,6 +509,35 @@ def _histogram(rows: Sequence[Sequence[Any]], bins: int) -> HistogramResult:
         bins=[
             HistogramBin(lower=edges[i], upper=edges[i + 1], count=counts.get(i + 1, 0))
             for i in range(bins)
+        ]
+    )
+
+
+def _rounded_histogram(rows: Sequence[Sequence[Any]], bins: int) -> HistogramResult:
+    start, step = Decimal(str(rows[0][4])), Decimal(str(rows[0][5]))
+    count = int(rows[0][6])
+    counts: dict[int, int] = {}
+    for row in rows:
+        counts[int(row[2])] = counts.get(int(row[2]), 0) + int(row[3])
+    if count > bins:
+        # One bin can't be rounded on both sides without straddling a multiple.
+        return HistogramResult(
+            bins=[
+                HistogramBin(
+                    lower=float(start),
+                    upper=float(start + count * step),
+                    count=sum(counts.values()),
+                )
+            ]
+        )
+    return HistogramResult(
+        bins=[
+            HistogramBin(
+                lower=float(start + i * step),
+                upper=float(start + (i + 1) * step),
+                count=counts.get(i, 0),
+            )
+            for i in range(count)
         ]
     )
 
@@ -560,7 +674,7 @@ async def _planned_rows(
             lambda stmt: stmt.bindparams(*binds_referenced_by(planned_source, binds)),
         )
     except DBAPIError as exc:
-        if sqlstate(exc) == _QUERY_CANCELED:
+        if is_query_canceled(exc):
             raise SandboxError("query_timeout", "Query timed out") from exc
         raise_if_unavailable(exc)
         raise
@@ -569,7 +683,7 @@ async def _planned_rows(
 def _row_limit(request: AggregateRequest) -> int:
     """The most rows a request's SQL returns: one past its limit, when it has one."""
     if request.op == "histogram":
-        return request.bins
+        return request.bins + 1
     limit = getattr(request, "limit", None)
     return 1 if limit is None else limit + 1
 

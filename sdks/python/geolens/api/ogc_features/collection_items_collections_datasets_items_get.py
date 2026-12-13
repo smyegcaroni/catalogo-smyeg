@@ -326,9 +326,18 @@ def sync_detailed(
 
      OGC API Records items endpoint -- mirrors /search/datasets.
 
+    Paging is best effort when a query ranks by meaning (hybrid or semantic
+    search). Pages are not a snapshot: a record removed, made private or newly
+    embedded between two page requests can repeat or drop a result.
+    ``numberMatched`` is exact until the catalog holds more than 5000 usable
+    embeddings (those for the current model and configuration); past that it
+    counts only the 200 nearest vector matches plus the text matches, so treat
+    it as an estimate. A last page with no ``next`` link does not mean every
+    semantic match was returned.
+
     Args:
-        type_ (list[str] | Unset): Public OGC resource types as repeated or comma-separated values
-            (for example, type=dataset,collection)
+        type_ (list[str] | Unset): Public OGC resource types as repeated or comma-separated
+            values. Only type=dataset is listed; other types return no records.
         ids (list[str] | Unset): Record IDs as repeated or comma-separated UUID values
         external_ids (list[str] | Unset): Source-system resource identifiers as repeated or comma-
             separated values
@@ -440,9 +449,18 @@ def sync(
 
      OGC API Records items endpoint -- mirrors /search/datasets.
 
+    Paging is best effort when a query ranks by meaning (hybrid or semantic
+    search). Pages are not a snapshot: a record removed, made private or newly
+    embedded between two page requests can repeat or drop a result.
+    ``numberMatched`` is exact until the catalog holds more than 5000 usable
+    embeddings (those for the current model and configuration); past that it
+    counts only the 200 nearest vector matches plus the text matches, so treat
+    it as an estimate. A last page with no ``next`` link does not mean every
+    semantic match was returned.
+
     Args:
-        type_ (list[str] | Unset): Public OGC resource types as repeated or comma-separated values
-            (for example, type=dataset,collection)
+        type_ (list[str] | Unset): Public OGC resource types as repeated or comma-separated
+            values. Only type=dataset is listed; other types return no records.
         ids (list[str] | Unset): Record IDs as repeated or comma-separated UUID values
         external_ids (list[str] | Unset): Source-system resource identifiers as repeated or comma-
             separated values
@@ -549,9 +567,18 @@ async def asyncio_detailed(
 
      OGC API Records items endpoint -- mirrors /search/datasets.
 
+    Paging is best effort when a query ranks by meaning (hybrid or semantic
+    search). Pages are not a snapshot: a record removed, made private or newly
+    embedded between two page requests can repeat or drop a result.
+    ``numberMatched`` is exact until the catalog holds more than 5000 usable
+    embeddings (those for the current model and configuration); past that it
+    counts only the 200 nearest vector matches plus the text matches, so treat
+    it as an estimate. A last page with no ``next`` link does not mean every
+    semantic match was returned.
+
     Args:
-        type_ (list[str] | Unset): Public OGC resource types as repeated or comma-separated values
-            (for example, type=dataset,collection)
+        type_ (list[str] | Unset): Public OGC resource types as repeated or comma-separated
+            values. Only type=dataset is listed; other types return no records.
         ids (list[str] | Unset): Record IDs as repeated or comma-separated UUID values
         external_ids (list[str] | Unset): Source-system resource identifiers as repeated or comma-
             separated values
@@ -661,9 +688,18 @@ async def asyncio(
 
      OGC API Records items endpoint -- mirrors /search/datasets.
 
+    Paging is best effort when a query ranks by meaning (hybrid or semantic
+    search). Pages are not a snapshot: a record removed, made private or newly
+    embedded between two page requests can repeat or drop a result.
+    ``numberMatched`` is exact until the catalog holds more than 5000 usable
+    embeddings (those for the current model and configuration); past that it
+    counts only the 200 nearest vector matches plus the text matches, so treat
+    it as an estimate. A last page with no ``next`` link does not mean every
+    semantic match was returned.
+
     Args:
-        type_ (list[str] | Unset): Public OGC resource types as repeated or comma-separated values
-            (for example, type=dataset,collection)
+        type_ (list[str] | Unset): Public OGC resource types as repeated or comma-separated
+            values. Only type=dataset is listed; other types return no records.
         ids (list[str] | Unset): Record IDs as repeated or comma-separated UUID values
         external_ids (list[str] | Unset): Source-system resource identifiers as repeated or comma-
             separated values

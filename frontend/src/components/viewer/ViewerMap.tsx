@@ -41,10 +41,12 @@ import i18n from '@/i18n/i18n';
 import { GEOLENS_SITE_URL } from '@/lib/external-links';
 import type { MapLibreEvent, MapMouseEvent } from 'maplibre-gl';
 import type { Map as MaplibreMap } from 'maplibre-gl';
-import type { MapBasemapConfig, MapTerrainConfig, SharedLayerResponse } from '@/types/api';
+import type { MapBasemapConfig, MapBookmark, MapTerrainConfig, SharedLayerResponse } from '@/types/api';
+import { ViewerBookmarks } from '@/components/viewer/ViewerBookmarks';
 import { getAdapter } from '@/components/builder/layer-adapters/registry';
 import { resolveCirclePaint } from '@/components/builder/layer-adapters/circle-adapter';
 import { getBuilderStyleConfig, resolveAdapterType, scaleOpacity } from '@/components/builder/layer-adapters/shared';
+import { isTableLayer } from '@/lib/layer-capabilities';
 import { LAYER_FADE_MS, LayerFades } from '@/lib/layer-fade';
 import { motionDuration } from '@/lib/reduced-motion';
 import { clampMinZoomAfterFit, FIT_BOUNDS_OPTIONS, getVisibleLayerBounds } from '@/components/builder/builder-bounds';
@@ -61,6 +63,7 @@ import {
 } from '@/components/viewer/layer-identity';
 import { getClusterSourceEligibility, getClusterSourceStrategy, shouldFetchClusterGeoJson } from '@/components/builder/cluster-source';
 import { MapDataPanel } from '@/components/viewer/MapDataPanel';
+import { useDataPanelClearance } from '@/components/viewer/useDataPanelClearance';
 import { offersTable } from '@/components/viewer/map-data-table';
 import {
   toAccessibleMapFeatures,
@@ -101,6 +104,8 @@ interface ViewerMapProps {
   visibleLayers: Set<string>;
   onMapReady?: (map: MaplibreMap) => void;
   embedToken?: string;
+  /** Ask for Ctrl/Cmd + scroll or two fingers to move the map, so it doesn't trap a host page's scrolling. Read once, at mount. */
+  cooperativeGestures?: boolean;
   basemapConfig?: MapBasemapConfig | null;
   showBasemapLabels?: boolean;
   terrainConfig?: MapTerrainConfig | null;
@@ -112,6 +117,8 @@ interface ViewerMapProps {
   showAttributeTable?: boolean;
   /** Page controls laid over the map area, which the Map data panel pushes up rather than covers. */
   overlays?: ReactNode;
+  /** The map's saved views; a button in the control column lists them when there are any. */
+  bookmarks?: readonly MapBookmark[];
   /** Layers a visibility change turns on or off fade over a moment instead of switching at once. */
   fadeLayerChanges?: boolean;
   /** Follows the `data-map-ready` signal: style, tiles, layers and terrain all settled. */
@@ -190,6 +197,7 @@ export const ViewerMap = memo(function ViewerMap({
   visibleLayers,
   onMapReady,
   embedToken,
+  cooperativeGestures = false,
   basemapConfig = null,
   showBasemapLabels = true,
   terrainConfig = null,
@@ -197,6 +205,7 @@ export const ViewerMap = memo(function ViewerMap({
   datasetLinksAllowed = false,
   showAttributeTable = false,
   overlays,
+  bookmarks,
   fadeLayerChanges = false,
   onReadyChange,
   coordReadoutSide,
@@ -210,12 +219,14 @@ export const ViewerMap = memo(function ViewerMap({
   // can opt out, so Enterprise also waits for branding to avoid flashing the credit.
   const showBranding = isResolved && (!isEnterprise || (branding !== undefined && branding.show_badge !== false));
   const mapRef = useRef<MaplibreMap | null>(null);
+  const getMap = useCallback(() => mapRef.current, []);
   // The selection belongs to this map; the next one starts with none.
   useEffect(() => () => useMapSelectionStore.getState().clear(), []);
   // Watched from mount: the attribution control is keyed on its credits, and
   // each remount opens it again.
   const shellRef = useRef<HTMLDivElement>(null);
   useEffect(() => (shellRef.current ? keepCompactAttributionFolded(shellRef.current) : undefined), []);
+  const reportDataPanelHeight = useDataPanelClearance(shellRef, onDataPanelHeightChange);
   const managedSourcesRef = useRef<Set<string>>(new Set());
   const prevOrderKeyRef = useRef('');
   const [mapReady, setMapReady] = useState(false);
@@ -998,7 +1009,7 @@ export const ViewerMap = memo(function ViewerMap({
       reorderDataLayerIds: syncInputs,
     });
     const renderableEntries = createViewerLayerEntries(ls).filter(({ layer }) => (
-      !isDemTerrainVisualSuppressed(layer)
+      !isTableLayer(layer) && !isDemTerrainVisualSuppressed(layer)
     ));
     const hasViewerSources = managedSourcesRef.current.size > 0
       && [...managedSourcesRef.current].every((sourceId) => Boolean(map.getSource(sourceId)));
@@ -1008,8 +1019,9 @@ export const ViewerMap = memo(function ViewerMap({
       ));
     // A terrain-render-mode DEM deliberately has no ordinary style layer or
     // managed composition source; useViewerTerrain owns its terrain-dem source.
-    const hasOnlySuppressedTerrain = ls.length > 0 && renderableEntries.length === 0;
-    appliedCompositionRef.current = hasOnlySuppressedTerrain || (hasViewerSources && hasViewerLayers)
+    // A table never has either.
+    const hasOnlyUndrawnLayers = ls.length > 0 && renderableEntries.length === 0;
+    appliedCompositionRef.current = hasOnlyUndrawnLayers || (hasViewerSources && hasViewerLayers)
       ? compositionRequestRef.current
       : null;
   }, [markMapLoading, fades]);
@@ -1217,6 +1229,7 @@ export const ViewerMap = memo(function ViewerMap({
           mapStyle={mapStyle}
           styleDiffing={false}
           locale={mapLocale}
+          cooperativeGestures={cooperativeGestures}
           // Covers the cold-mount window: react-maplibre applies it on the initial
           // style.load, before our onLoad-captured appearance sync can run. Frozen
           // at mount because a CHANGED projection prop goes through
@@ -1237,6 +1250,9 @@ export const ViewerMap = memo(function ViewerMap({
           <FullscreenControl position="top-right" />
           {terrainReady && (
             <TerrainControl source="terrain-dem" position="top-right" />
+          )}
+          {bookmarks && bookmarks.length > 0 && (
+            <ViewerBookmarks bookmarks={bookmarks} getMap={getMap} />
           )}
           <ScaleControl position="bottom-left" maxWidth={100} unit="metric" />
           {/* The `key` is load-bearing, not cosmetic. react-maplibre's
@@ -1311,7 +1327,7 @@ export const ViewerMap = memo(function ViewerMap({
           embedToken={embedToken}
           onClose={closeDataPanel}
           onListShownChange={setDataListShown}
-          onHeightChange={onDataPanelHeightChange}
+          onHeightChange={reportDataPanelHeight}
         />
       )}
     </div>

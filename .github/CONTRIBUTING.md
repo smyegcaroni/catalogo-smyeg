@@ -22,10 +22,10 @@ cd geolens
 ### 2. Start the stack
 
 ```bash
-bash scripts/install.sh
+make dev-init
 ```
 
-The installer copies `.env.example` to `.env`, generates a strong `JWT_SECRET_KEY`, sets up the admin credentials, and runs `docker compose up -d`. (A bare `docker compose up -d` requires a populated `.env` first -- run `make dev`, which runs the preflight check.)
+This runs the installer, `scripts/install.sh`, which copies `.env.example` to `.env`, generates a strong `JWT_SECRET_KEY`, sets up the admin credentials, and runs `docker compose up -d`. (A bare `docker compose up -d` requires a populated `.env` first -- run `make dev`, which runs the preflight check.)
 
 The app will be available at [http://localhost:8080](http://localhost:8080). The admin username defaults to `admin` and the installer auto-generates a strong admin password -- retrieve it with `grep "^GEOLENS_ADMIN_PASSWORD=" .env`.
 
@@ -90,7 +90,7 @@ npm run e2e:smoke           # All smoke groups (core + builder + fixtures)
 npm run e2e:smoke:core      # admin / auth / search / dataset-detail / collections / permissions
 npm run e2e:smoke:builder   # builder + builder-styling
 npm run e2e:smoke:fixtures  # upload + non-spatial
-npm run e2e:smoke:audit     # accessibility / post-impl-validation / record-detail-ux-audit / showcase-smoke
+npm run e2e:smoke:audit     # accessibility / post-impl-validation / record-detail-ux-audit / showcase-smoke (showcase specs skip unless run as `E2E_SHOWCASE_SEEDED=1 npm run e2e:smoke:audit` on a stack seeded with `scripts/seed-showcase.py`)
 npm run e2e                 # Catch-all (everything in e2e/)
 ```
 
@@ -154,6 +154,16 @@ If a PR template exists at `.github/PULL_REQUEST_TEMPLATE.md`, your PR descripti
 - Update documentation if your change affects user-facing behavior.
 - Add locale strings to all 5 language files if you introduce new UI text.
 
+## AI-assisted contributions
+
+Code written with AI tools is welcome from anyone, and it gets the same review as any other change.
+
+Whoever opens a pull request is responsible for it, however it was written:
+
+- You have read the change and can explain what it does and why.
+- You ran the checks it needs ([Running tests](#running-tests), the Testing list in the [PR template](PULL_REQUEST_TEMPLATE.md)) and read the results yourself.
+- Your description and review replies are accurate about what the change does.
+
 ## Project Structure
 
 [ARCHITECTURE.md](ARCHITECTURE.md) covers the runtime layout, extension points and a "where do I change X?" map. `AGENTS.md` at the repository root lists the top-level directories.
@@ -177,6 +187,22 @@ direct imports of split internals from outside the domain.
 New to the project? Look for issues labeled [**good first issue**](https://github.com/geolens-io/geolens/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) in the issue tracker. These are scoped, well-described tasks suitable for getting familiar with the codebase.
 
 If you're unsure where to start, open an issue describing what you'd like to work on and we'll point you in the right direction.
+
+## Pick freely or coordinate first
+
+Beyond good first issues, pick up any self-contained bug fix, docs change or test without asking. A comment saying you're on it helps others avoid duplicate work.
+
+For the following, open an issue or comment on the existing one and wait for a maintainer to agree before you write code:
+
+- A change to the extension Protocols or registry contracts ([Product](../AGENTS.md#product)).
+- A migration that drops or renames a column or table, narrows a column, or could lose existing data ([Code Review Rules](../AGENTS.md#code-review-rules)).
+- A change that breaks callers of the REST API, the map or dashboard JSON that clients write, or CLI commands and flags, and any change to what the OGC API, STAC, DCAT or tile endpoints return other than a fix that brings them closer to their specification ([Product](../AGENTS.md#product)).
+- A new outbound call, which needs an admin opt-in and a row in [EGRESS.md](../EGRESS.md), or a wider default CSP ([Product](../AGENTS.md#product)).
+- Access control, SSRF and GDAL handling, or credentials ([Security](../AGENTS.md#security), Rules 1 to 3). If the change fixes a vulnerability, report it privately as described below instead of opening an issue.
+- A new dependency ([Working Principles](../AGENTS.md#working-principles)).
+- Any issue labeled `needs-design`.
+
+One thing isn't open for discussion: an existing open feature never moves behind an edition, license or availability check, and the standards endpoints are never gated ([Product](../AGENTS.md#product)).
 
 ## Reporting Security Issues
 

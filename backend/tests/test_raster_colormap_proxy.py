@@ -46,16 +46,19 @@ def _make_auth_response(
     render_params: str = "bidx=1&rescale=0,65535",
     band_count: int = 1,
     data_range_default: bool = False,
+    cache_status: str = "public",
+    palette: bool = False,
 ) -> httpx.Response:
     """Build a fake raster-auth-check response matching the real handler's shape."""
     return MagicMock(
         status_code=200,
         headers={
             "X-GeoLens-Asset-OpenPath": open_path,
-            "X-GeoLens-Cache-Status": "public",
+            "X-GeoLens-Cache-Status": cache_status,
             "X-GeoLens-Render-Params": render_params,
             "X-GeoLens-Band-Count": str(band_count),
             **({"X-GeoLens-Data-Range-Default": "1"} if data_range_default else {}),
+            **({"X-GeoLens-Palette": "1"} if palette else {}),
         },
         content=b"",
     )
@@ -135,6 +138,8 @@ class TestRasterColormapProxy:
         self._auth_open_path = "/app/staging/rasters/test.tif"
         self._auth_data_range_default = False
         self._auth_band_count = 1  # default single-band; override in multi-band tests
+        self._auth_cache_status = "public"
+        self._auth_palette = False
 
         async def _fake_auth_check(request, dataset_id, user=None, db=None):
             return _make_auth_response(
@@ -142,6 +147,8 @@ class TestRasterColormapProxy:
                 self._auth_render_params,
                 self._auth_band_count,
                 self._auth_data_range_default,
+                self._auth_cache_status,
+                self._auth_palette,
             )
 
         from app.platform.storage import titiler_url
@@ -161,6 +168,7 @@ class TestRasterColormapProxy:
         self._titiler_calls: list[str] = []
         self._stats_payload: dict | None = None
         self._stats_status: int = 200
+        self._tile_status: int = 200
 
         async def _fake_get(url: str) -> MagicMock:
             self._titiler_calls.append(url)
@@ -170,6 +178,8 @@ class TestRasterColormapProxy:
                         status_code=self._stats_status, json=MagicMock(return_value={})
                     )
                 return _make_titiler_stats_response(self._stats_payload)
+            if self._tile_status != 200:
+                return MagicMock(status_code=self._tile_status, headers={})
             return _make_titiler_ok_response()
 
         from app.processing.tiles import router as tiles_router
@@ -293,6 +303,38 @@ class TestRasterColormapProxy:
         assert "rescale=512.66,1304.31" in tile_url, tile_url
         assert "rescale=0,65535" not in tile_url, tile_url
 
+    @pytest.mark.parametrize("stretch", [None, "gray", "percentile", "stddev"])
+    async def test_a_palette_raster_reaches_its_colour_table_unscaled(
+        self, client, stretch
+    ):
+        """Class ids keep their values and the band selection stays."""
+        self._auth_palette = True
+        self._auth_data_range_default = True
+        self._auth_render_params = "bidx=1&rescale=0,65535"
+        params = {"colormap_name": "gray"} if stretch == "gray" else {}
+        if stretch in ("percentile", "stddev"):
+            params["stretch"] = stretch
+        resp = await client.get(_TILE_PATH, params=params)
+        assert resp.status_code in (200, 204)
+        assert self._stats_titiler_calls == []
+        tile_url = self._tile_titiler_calls[0]
+        assert "rescale=" not in tile_url, tile_url
+        assert "bidx=1" in tile_url, tile_url
+
+    async def test_a_named_colormap_on_a_palette_raster_still_stretches(self, client):
+        """The ramp replaces the colour table, so the values are scaled for it."""
+        self._auth_palette = True
+        self._auth_render_params = "rescale=0,65535"
+        resp = await client.get(_TILE_PATH, params={"colormap_name": "viridis"})
+        assert resp.status_code in (200, 204)
+        assert "rescale=0,65535" in self._tile_titiler_calls[0]
+
+        resp = await client.get(
+            _TILE_PATH, params={"colormap_name": "viridis", "stretch": "percentile"}
+        )
+        assert resp.status_code in (200, 204)
+        assert "rescale=512.66,1304.31" in self._tile_titiler_calls[1]
+
     async def test_stretch_stddev_computes_rescale(self, client):
         """stretch=stddev overrides rescale with mean±2σ,
         clamped to the band [min, max]."""
@@ -330,6 +372,19 @@ class TestRasterColormapProxy:
         tile_url = self._tile_titiler_calls[0]
         assert "rescale=0,65535" in tile_url, tile_url  # original rescale preserved
         assert "no-store" in resp.headers["cache-control"]
+
+    async def test_empty_tile_of_a_public_raster_is_cacheable(self, client):
+        self._tile_status = 404
+        resp = await client.get(_TILE_PATH)
+        assert resp.status_code == 204
+        assert resp.headers["cache-control"].startswith("public, max-age=")
+
+    async def test_empty_tile_of_a_private_raster_is_not_stored(self, client):
+        self._tile_status = 404
+        self._auth_cache_status = "private"
+        resp = await client.get(_TILE_PATH)
+        assert resp.status_code == 204
+        assert resp.headers["cache-control"] == "private, no-store"
 
     async def test_float_default_stretch_uses_the_data_range(self, client):
         self._auth_render_params = "rescale=0,1.0"
@@ -471,6 +526,57 @@ class TestRasterColormapProxy:
         assert tile_url.count("rescale=") == 1, (
             f"Expected exactly 1 rescale= fragment for 1-band input, got: {tile_url.count('rescale=')} in {tile_url}"
         )
+
+    async def test_two_band_stretch_ignores_the_unrendered_band(self, client):
+        """Only band 1 of a two-band raster is rendered, so a flat band 2 must
+        not discard band 1's stretch."""
+        self._auth_band_count = 2
+        self._auth_render_params = "bidx=1&rescale=0,65535"
+        self._stats_payload = {
+            "b1": _BAND_STATS["b1"],
+            "b2": {**_BAND_STATS["b2"], "percentile_2": 0.0, "percentile_98": 0.0},
+        }
+        resp = await client.get(_TILE_PATH, params={"stretch": "percentile"})
+        assert resp.status_code in (200, 204)
+        tile_url = self._tile_titiler_calls[0]
+        assert "rescale=512.66,1304.31" in tile_url, tile_url
+        assert "rescale=0,65535" not in tile_url, tile_url
+
+    async def test_remote_grayscale_alpha_raster_stretches_from_band_one(self, client):
+        """A two-band raster with no bidx selection has band 1 statistics only."""
+        self._auth_band_count = 2
+        self._auth_render_params = "rescale=0,65535"
+        self._stats_payload = {"b1": _BAND_STATS["b1"]}
+        resp = await client.get(_TILE_PATH, params={"stretch": "percentile"})
+        assert resp.status_code in (200, 204)
+        tile_url = self._tile_titiler_calls[0]
+        assert "rescale=512.66,1304.31" in tile_url, tile_url
+
+    async def test_a_collapsed_percentile_band_falls_back_to_the_data_range(
+        self, client
+    ):
+        self._auth_band_count = 3
+        self._auth_data_range_default = True
+        self._auth_render_params = (
+            "bidx=1&bidx=2&bidx=3&rescale=0,1.0&rescale=0,1.0&rescale=0,1.0"
+        )
+        self._stats_payload = {
+            "b1": {**_BAND_STATS["b1"], "min": 100.0, "max": 200.0},
+            "b2": {
+                **_BAND_STATS["b2"],
+                "min": 200.0,
+                "max": 500.0,
+                "percentile_2": 7.0,
+                "percentile_98": 7.0,
+            },
+            "b3": {**_BAND_STATS["b3"], "min": 300.0, "max": 400.0},
+        }
+        resp = await client.get(_TILE_PATH, params={"stretch": "percentile"})
+        assert resp.status_code in (200, 204)
+        tile_url = self._tile_titiler_calls[0]
+        for rng in ("100.0,200.0", "200.0,500.0", "300.0,400.0"):
+            assert f"rescale={rng}" in tile_url, tile_url
+        assert "rescale=0,1.0" not in tile_url, tile_url
 
     async def test_four_band_stretch_capped_at_three_rescale_fragments(self, client):
         """band_count=4 is capped at 3 → exactly 3 rescale= fragments."""

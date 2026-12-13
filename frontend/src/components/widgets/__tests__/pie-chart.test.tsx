@@ -43,13 +43,14 @@ describe('pie chart config', () => {
   });
 
   it('asks for the top values with counts, or a statistic grouped by the column', () => {
-    expect(pieChartWidget.dataRequest!(config)).toEqual({ op: 'value_counts', column: 'kind', limit: 2 });
+    expect(pieChartWidget.dataRequest!(config)).toEqual({ op: 'value_counts', column: 'kind', limit: 2, blank_text_as_null: true });
     expect(pieChartWidget.dataRequest!({ ...config, stat: 'mean', stat_column: 'area' })).toEqual({
       op: 'group_by',
       group_column: 'kind',
       stat: 'avg',
       column: 'area',
       limit: 2,
+      blank_text_as_null: true,
     });
     expect(pieChartWidget.picksColumn!(config)).toBe('kind');
   });
@@ -232,6 +233,20 @@ describe('PieChartRenderer', () => {
       expect(container.querySelector('ul rect')).toHaveStyle({ fill: 'rgb(0, 170, 0)' });
     });
 
+    it('draws a value the layer styles like an earlier slice in the theme palette', () => {
+      const same = { column: 'kind', colorOf: () => '#00AA00' };
+      const { container } = render(
+        <LayerColorsProvider value={same}>
+          <PieChartRenderer config={config} data={data} />
+        </LayerColorsProvider>,
+      );
+      expect([...container.querySelectorAll('svg[role="group"] path')].map((path) => (path as SVGElement).style.fill)).toEqual([
+        'rgb(0, 170, 0)',
+        '',
+        '',
+      ]);
+    });
+
     it('uses theme colours for another column, or with the switch off', () => {
       expect(fills(config, 'zone')).toEqual(['', '', '']);
       expect(fills({ ...config, use_layer_colors: false })).toEqual(['', '', '']);
@@ -242,5 +257,30 @@ describe('PieChartRenderer', () => {
     render(<PieChartFallback config={config} data={data} />);
     const table = screen.getByRole('table', { name: 'Count by kind' });
     expect(within(table).getAllByRole('row').slice(1).map((row) => row.textContent)).toEqual(['park50', 'road30', 'Other20']);
+  });
+});
+
+describe('pie chart value labels', () => {
+  const coded = {
+    op: 'value_counts',
+    approximate: false,
+    cached: false,
+    result: { values: [{ value: 1, count: 50 }, { value: 2, count: 30 }], other_count: 0 },
+  };
+  const valueLabel = (column: string, value: unknown) =>
+    column === 'kind' && value === 1 ? 'City' : undefined;
+
+  it('names a slice by its label, picks the stored value, and shows the code in the table', () => {
+    const onSelect = vi.fn();
+    const { container } = render(<PieChartRenderer config={config} data={coded} valueLabel={valueLabel} onSelect={onSelect} />);
+    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual(['City5062.5%', '23037.5%']);
+    fireEvent.click(container.querySelectorAll('svg[role="group"] g')[0]);
+    expect(onSelect).toHaveBeenLastCalledWith({ column: 'kind', label: 'City', values: [1] });
+  });
+
+  it('writes a labelled value as Label (code) in the table', () => {
+    render(<PieChartFallback config={config} data={coded} valueLabel={valueLabel} />);
+    const rows = within(screen.getByRole('table')).getAllByRole('row').slice(1);
+    expect(rows.map((row) => row.textContent)).toEqual(['City (1)50', '230']);
   });
 });

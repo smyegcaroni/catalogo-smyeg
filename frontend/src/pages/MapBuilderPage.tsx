@@ -1,7 +1,8 @@
 import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo, type ReactNode } from 'react';
 import { useParams, Link } from 'react-router';
 import { useTranslation } from 'react-i18next';
-import { FileText, History, Sparkles, Info, FlaskConical, Loader2, LayoutDashboard } from 'lucide-react';
+import { FileText, History, Sparkles, Info, FlaskConical, Loader2, LayoutDashboard, Bookmark } from 'lucide-react';
+import { createPortal } from 'react-dom';
 import type { Map as MaplibreMap } from 'maplibre-gl';
 import { ApiError } from '@/api/client';
 import {
@@ -52,7 +53,7 @@ import {
   BLANK_BASEMAP_ID,
 } from '@/lib/basemap-utils';
 import type { MapLayerResponse, MapSublayerOverride } from '@/types/api';
-import { isFolderGroupLayer } from '@/lib/layer-capabilities';
+import { canOpenAttributeTable, isFolderGroupLayer } from '@/lib/layer-capabilities';
 import { clearPersistedFolderGroup, getParentGroupId, resolveDropGroupMembership } from '@/components/builder/folder-groups';
 import { SidebarRail } from '@/components/builder/SidebarRail';
 import { LayerEditorPanel, type LayerEditorHandlers } from '@/components/builder/LayerEditorPanel';
@@ -73,6 +74,7 @@ const StyleJsonDialog = lazy(() =>
   import('@/components/builder/StyleJsonDialog').then((m) => ({ default: m.StyleJsonDialog }))
 );
 import { KeyboardShortcutsSheet } from '@/components/builder/KeyboardShortcutsSheet';
+import { useDismissMapWriteConflict } from '@/lib/builder/use-dismiss-map-write-conflict';
 import { ActiveFilterChips } from '@/components/builder/ActiveFilterChips';
 import { computeNextSelection, computeSelectableRowIds } from '@/components/builder/selection-utils';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
@@ -89,11 +91,13 @@ import { usePermissions } from '@/hooks/use-permissions';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { useEnabledPlugins } from '@/hooks/use-settings';
 import { useBuilderLayout } from '@/components/builder/hooks/use-builder-layout';
+import { builderGridColumns, useBuilderCramped } from '@/components/builder/hooks/use-builder-map-width';
 import { useBuilderDialogs } from '@/components/builder/hooks/use-builder-dialogs';
 import { useBuilderEditorScene, type BuilderEditorScene } from '@/components/builder/hooks/use-builder-editor-scene';
 import { useFilteredFeatureCount } from '@/components/builder/hooks/use-filtered-feature-count';
 import { useBuilderLayers } from '@/components/builder/hooks/use-builder-layers';
 import { useBuilderSave, type SaveBaselineSync } from '@/components/builder/hooks/use-builder-save';
+import { hydratedRouteId } from '@/lib/builder/hydrated-route-id';
 import { TERRAIN_SOURCE_ID, normalizeTerrainExaggeration, isHillshadeTerrainBound } from '@/components/builder/map-sync';
 import { resolveTerrainSourceLayer } from '@/components/builder/map-stack';
 import { effectiveDemRenderMode } from '@/lib/dem-render-mode';
@@ -118,7 +122,6 @@ import { PluginHost, PluginSidebar, getDefaultPluginIds, resolveAvailablePluginI
 import { usePluginStore } from '@/stores/map-plugin-store';
 import type { ViewportContext } from '@/components/builder/chat-suggestions';
 import type { EphemeralAnalysisHandoff } from '@/components/builder/hooks/use-ephemeral-layers';
-import { readStorage, removeStorage, storageKeys } from '@/lib/storage';
 import { registerAnalysisAddToMap, useAnalysisJobStore } from '@/stores/analysis-job-store';
 import { takeChatResult } from '@/lib/chat-result-handoff';
 import { useBuilderEntryIntent } from '@/hooks/use-builder-entry-intent';
@@ -154,7 +157,10 @@ export function MapBuilderPage() {
   // not offer a path around that boundary under a customized role matrix.
   const { can } = usePermissions();
   const canSaveDataset = can('upload') && can('export');
-  useDocumentTitle(mapData?.name ?? t('common:pageTitle.mapBuilder'));
+  const mapNotFound = error instanceof ApiError && error.status === 404;
+  useDocumentTitle(
+    mapNotFound ? t('common:pageTitle.mapNotFound') : (mapData?.name ?? t('common:pageTitle.mapBuilder')),
+  );
 
   // Three-column layout: isRail (sidebar→64px at <1100px), isEditorHidden (flyout hidden at <800px)
   const { isRail, isEditorHidden, isMobile } = useBuilderLayout();
@@ -164,6 +170,8 @@ export function MapBuilderPage() {
   // pluginCtx useMemo. The ref provides stable imperative access without re-renders.
   const [mapInstance, setMapInstance] = useState<MaplibreMap | null>(null);
   const [railPanel, setRailPanel] = useState<RailPanel>(null);
+  // Set when the layout, not the author, closes the rail panel.
+  const layoutClosedRailRef = useRef(false);
   // Chat run_analysis preview → Analysis panel handoff. The nonce remounts the
   // panel so successive handoffs re-apply the prefill.
   const [analysisPrefill, setAnalysisPrefill] = useState<
@@ -173,6 +181,8 @@ export function MapBuilderPage() {
   const [localProjection, setLocalProjection] = useState<'mercator' | 'globe'>('mercator');
   const [showStyleJson, setShowStyleJson] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [toolColumnEl, setToolColumnEl] = useState<HTMLDivElement | null>(null);
+  const [slotHostEl, setSlotHostEl] = useState<HTMLDivElement | null>(null);
   // Session-local and deliberately not persisted to MapBasemapConfig (a new
   // backend field would hit the extra=forbid silent-422 class). Hiding renders
   // BLANK_BASEMAP_ID in the live map while the stack row's preset name still
@@ -220,17 +230,24 @@ export function MapBuilderPage() {
     }),
   );
 
-  // Initialize notes from server data, falling back to localStorage only for
-  // legacy responses that predate the server-backed notes field.
+  // A refetch, such as the one after a save, replaces the notes only when
+  // every edit has been saved, so text typed since isn't erased.
+  const notesEditsRef = useRef({ edits: 0, saved: 0 });
+  const notesMapIdRef = useRef<string | undefined>(undefined);
+  const handleNotesChange = useCallback((value: string) => {
+    notesEditsRef.current.edits += 1;
+    setDockNotes(value);
+  }, []);
+  useDismissMapWriteConflict(id);
   useEffect(() => {
     if (!mapData) return;
-    const hasServerNotes = Object.prototype.hasOwnProperty.call(mapData, 'notes') && mapData.notes !== undefined;
-    if (hasServerNotes) {
-      setDockNotes(mapData.notes ?? '');
-      removeStorage(storageKeys.mapNotes(id ?? ''));
-    } else {
-      setDockNotes(readStorage(storageKeys.mapNotes(id ?? '')) ?? '');
+    if (notesMapIdRef.current !== id) {
+      notesMapIdRef.current = id;
+      // A new object, so a save still in flight from an earlier visit records on its own.
+      notesEditsRef.current = { edits: 0, saved: 0 };
     }
+    const { edits, saved } = notesEditsRef.current;
+    if (edits === saved) setDockNotes(mapData.notes ?? '');
     // eslint-disable-next-line react-hooks/exhaustive-deps -- run once when mapData loads
   }, [mapData?.notes, id]);
 
@@ -267,6 +284,7 @@ export function MapBuilderPage() {
     dispatchLayerAction,
     handleTabChange,
     handleRenderAsChange,
+    savedFieldsRef,
   } = layers;
   const basemapState = useMemo(
     () => createBuilderBasemapState({
@@ -305,11 +323,15 @@ export function MapBuilderPage() {
       ? getDefaultPluginIds(enabledPluginIds)
       : resolveAvailablePluginIds(mapData.plugins, enabledPluginIds);
     usePluginStore.getState().replace(nextPlugins);
+    // The plugins follow every refetch, so a save compares them with the
+    // stored value they were last restored from.
+    savedFieldsRef.current.plugins = mapData.plugins ?? null;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- see the block comment above
   }, [savedPluginKey, enabledPluginKey]);
 
   const save = useBuilderSave({
     mapId: id,
+    hydratedRouteId: hydratedRouteId(id, mapData?.id, layers.layersMapId),
     localLayers: layers.localLayers,
     groupMeta: layers.groupMeta,
     localBasemap: basemapState.basemapStyle,
@@ -318,23 +340,31 @@ export function MapBuilderPage() {
     terrainConfig: basemapState.terrainConfig,
     localName: layers.localName,
     localDescription: layers.localDescription,
+    savedFieldsRef,
     legendTitle: layers.localLegendTitle,
     showAttributeTable: layers.localShowAttributeTable,
     dockNotes,
+    notesEditsRef,
     dashboard: layers.dashboard,
     savedDashboard: layers.savedDashboard,
     dashboardEdited: layers.dashboardEdited,
+    bookmarks: layers.bookmarks,
+    bookmarksEdited: layers.bookmarksEdited,
     onDashboardSave: layers.beginDashboardSave,
+    onBookmarksSave: layers.beginBookmarksSave,
     mapInstanceRef,
     setHasUnsavedChanges: layers.setHasUnsavedChanges,
     hasUnsavedChanges: layers.hasUnsavedChanges,
     hasUnsavedEdits: layers.hasUnsavedEdits,
     hasThumbnail: !!mapData?.thumbnail_url,
+    hasOgImage: !!mapData?.og_image_url,
     pendingLayerAdd,
     saveBaselineSyncRef,
     remapLayerIds: layers.remapLayerIds,
     saveFence: layers.saveFence,
   });
+
+  const toolCorner = mapInstance?.getContainer?.()?.querySelector<HTMLElement>('.maplibregl-ctrl-top-left') ?? null;
 
   const handleMapRef = useCallback((map: MaplibreMap | null) => {
     mapInstanceRef.current = map;
@@ -871,6 +901,7 @@ export function MapBuilderPage() {
     sheetLayout: isEditorHidden,
     railPanel,
     setRailPanel,
+    layoutClosedRef: layoutClosedRailRef,
   });
   // Only a loaded map whose layers have hydrated can take the add, so the
   // loading and error screens below leave an open toast on "View dataset".
@@ -947,8 +978,8 @@ export function MapBuilderPage() {
   );
   // What opened the table, so closing it returns focus there: the layer's
   // kebab trigger on the stack path, the editor's open-attribute-table button
-  // on the editor path.
-  const attributeTableOpenerRef = useRef<{ path: 'stack' | 'editor'; layerId: string } | null>(null);
+  // on the editor path, the Table tool on the toolbar path.
+  const attributeTableOpenerRef = useRef<{ path: 'stack' | 'editor' | 'toolbar'; layerId: string } | null>(null);
   // One focus return per close, whether the ✕, a second activation of the
   // opener, or the layer's removal closed the table.
   const attributeTableWasOpenRef = useRef(false);
@@ -966,7 +997,9 @@ export function MapBuilderPage() {
     attributeTableOpenerRef.current = null;
     requestAnimationFrame(() => {
       const openerEl = opener
-        ? opener.path === 'stack'
+        ? opener.path === 'toolbar'
+          ? document.querySelector<HTMLElement>('[data-testid="toolbar-attribute-table"]')
+          : opener.path === 'stack'
           // Below 1100px the rail replaces the stack rows.
           ? document
             .getElementById(`stack-row-${opener.layerId}`)
@@ -984,7 +1017,7 @@ export function MapBuilderPage() {
   // A second activation of the same entry point closes the table; a different
   // layer's activation replaces it.
   const handleOpenAttributeTable = useCallback(
-    (layerId: string, path: 'stack' | 'editor' = 'stack') => {
+    (layerId: string, path: 'stack' | 'editor' | 'toolbar' = 'stack') => {
       if (attributeTableLayerId === layerId) {
         handleCloseAttributeTable();
         return;
@@ -994,6 +1027,14 @@ export function MapBuilderPage() {
     },
     [attributeTableLayerId, handleCloseAttributeTable],
   );
+
+  // The toolbar's Table tool targets the selected layer, else the first layer
+  // that can open a table; the drawer's own picker switches from there.
+  const toolbarTableLayer = useMemo(() => {
+    const selected = layers.localLayers.find((l) => l.id === layers.expandedLayerId);
+    if (selected && canOpenAttributeTable(selected)) return selected;
+    return layers.localLayers.find(canOpenAttributeTable) ?? null;
+  }, [layers.localLayers, layers.expandedLayerId]);
 
   // Clearing on any navigation away from the panel keeps a later ordinary
   // opening from remounting the form with stale handoff params.
@@ -1006,9 +1047,11 @@ export function MapBuilderPage() {
     onPanelChange: setRailPanel,
     aiAvailable: !!aiAvailable,
     notes: dockNotes,
-    onNotesChange: setDockNotes,
+    onNotesChange: handleNotesChange,
     dashboard: layers.dashboard,
     onDashboardChange: layers.handleDashboardChange,
+    bookmarks: layers.bookmarks,
+    onBookmarksChange: layers.handleBookmarksChange,
     map: mapInstance,
     mapId: id,
     layers: layers.localLayers,
@@ -1026,7 +1069,7 @@ export function MapBuilderPage() {
     onAnalysisJobChange: handleAnalysisJobChange,
     onMarkDirty: handleMarkDirty,
     viewport,
-  }), [railPanel, aiAvailable, dockNotes, layers.dashboard, layers.handleDashboardChange, mapInstance, id, layers.localLayers, layers.layersMapId, layers.expandedLayerId, layers.chatLayerActions, layers.handleQueryResult, layers.handleDismissEphemeral, layers.ephemeralResult, analysisPrefill, mapInstanceRef, handleMarkDirty, viewport, handleAnalysisJobChange]);
+  }), [railPanel, aiAvailable, dockNotes, handleNotesChange, layers.dashboard, layers.handleDashboardChange, layers.bookmarks, layers.handleBookmarksChange, mapInstance, id, layers.localLayers, layers.layersMapId, layers.expandedLayerId, layers.chatLayerActions, layers.handleQueryResult, layers.handleDismissEphemeral, layers.ephemeralResult, analysisPrefill, mapInstanceRef, handleMarkDirty, viewport, handleAnalysisJobChange]);
 
   const mobileRailButtons = useMemo(() => [
     {
@@ -1040,6 +1083,13 @@ export function MapBuilderPage() {
       id: 'dashboard' as const,
       icon: LayoutDashboard,
       label: t('dock.dashboard'),
+      disabled: false,
+      unavailable: false,
+    },
+    {
+      id: 'bookmarks' as const,
+      icon: Bookmark,
+      label: t('dock.bookmarks'),
       disabled: false,
       unavailable: false,
     },
@@ -1070,6 +1120,8 @@ export function MapBuilderPage() {
 
   const railSheetTitle = railPanel === 'dashboard'
     ? t('dock.dashboard')
+    : railPanel === 'bookmarks'
+    ? t('dock.bookmarks')
     : railPanel === 'history'
     ? t('dock.history', { defaultValue: 'History' })
     : railPanel === 'analysis'
@@ -1081,6 +1133,8 @@ export function MapBuilderPage() {
       : t('dock.notes', { defaultValue: 'Notes' });
   const railSheetDescription = railPanel === 'dashboard'
     ? t('dock.dashboardDescription')
+    : railPanel === 'bookmarks'
+    ? t('bookmarks.description')
     : railPanel === 'history'
     ? t('history.timelineLabel', { defaultValue: 'Map edit history' })
     : railPanel === 'analysis'
@@ -1465,6 +1519,26 @@ export function MapBuilderPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- stable refs
   }, [layers.handleToggleExpand, layers.expandedLayerId]);
 
+  // An editor and a right panel that can't both fit leave the map too narrow.
+  // Opening one closes the other; a resize alone never closes anything.
+  const crampedViewport = useBuilderCramped(isRail);
+  const prevRailPanelRef = useRef(railPanel);
+  const prevExpandedRef = useRef(layers.expandedLayerId);
+  useEffect(() => {
+    const railChanged = prevRailPanelRef.current !== railPanel;
+    const editorChanged = prevExpandedRef.current !== layers.expandedLayerId;
+    prevRailPanelRef.current = railPanel;
+    prevExpandedRef.current = layers.expandedLayerId;
+    if (!crampedViewport || isEditorHidden || !isEditorOpen || !railPanel) return;
+    if (railChanged) {
+      layers.handleToggleExpand('');
+    } else if (editorChanged) {
+      layoutClosedRailRef.current = true;
+      setRailPanel(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- layers.handleToggleExpand is stable
+  }, [crampedViewport, railPanel, layers.expandedLayerId]);
+
   // groupId is not forwarded to the dialog yet.
   const handleAddLayerToFolderGroup = useCallback((_groupId: string) => {
     handleAddDataClick();
@@ -1746,18 +1820,32 @@ export function MapBuilderPage() {
     );
   }
 
-  // Columns: sidebar (340px, or a 64px rail below 1100px), the 380px editor
-  // flyout (only with a layer selected and viewport >= 800px), then the map.
-  // Widths are fixed and breakpoint-driven by design: the budget keeps the map
-  // at >=50% at 1280px, and a resizable panel would break the responsive
+  // Columns: sidebar (or a rail below 1100px), the editor flyout (only with a
+  // layer selected and viewport >= 800px), then the map. Widths are fixed and
+  // breakpoint-driven by design: a resizable panel would break the responsive
   // contract the e2e suite pins.
-  const builderBodyGridClass = cn(
-    'flex-1 min-h-0 grid',
-    isRail ? 'grid-cols-[64px_1fr]' : 'grid-cols-[340px_1fr]',
-    // Also covers basemap/settings scenes, which have no editingLayer.
-    isEditorOpen && !isEditorHidden && (
-      isRail ? 'grid-cols-[64px_380px_1fr]' : 'grid-cols-[340px_380px_1fr]'
-    ),
+  const builderBodyColumns = builderGridColumns(isRail, isEditorOpen && !isEditorHidden);
+
+  const mapToolbar = (
+    <MapToolbar
+      ref={setToolColumnEl}
+      onTableClick={() => {
+        if (attributeTableLayer) {
+          attributeTableOpenerRef.current = { path: 'toolbar', layerId: attributeTableLayer.id };
+          handleCloseAttributeTable();
+        }
+        else if (toolbarTableLayer) {
+          // The narrow-screen editor sheet would cover the features the table fits to.
+          // Not handleCloseEditor: it moves focus to the layer's row, and the Table tool keeps it.
+          if (isEditorHidden && isEditorOpen) layers.handleToggleExpand('');
+          handleOpenAttributeTable(toolbarTableLayer.id, 'toolbar');
+        }
+      }}
+      tableActive={attributeTableLayer !== null}
+      tableUnavailableReason={toolbarTableLayer
+        ? null
+        : t('toolbar.tableUnavailable', { defaultValue: 'No layer on this map has an attribute table' })}
+    />
   );
 
   return (
@@ -1814,6 +1902,8 @@ export function MapBuilderPage() {
           onViewAsViewer: id
             ? () => window.open(`/maps/${id}?preview=viewer`, '_blank', 'noopener,noreferrer')
             : undefined,
+          onShowStyleJson: id ? () => setShowStyleJson(true) : undefined,
+          onShowShortcuts: () => setShowShortcuts(true),
         }}
       />
 
@@ -1835,7 +1925,8 @@ export function MapBuilderPage() {
 
       {/* Three-column builder body grid */}
       <div
-        className={builderBodyGridClass}
+        className="flex-1 min-h-0 grid"
+        style={{ gridTemplateColumns: builderBodyColumns }}
         data-builder-editor-open={isEditorOpen}
       >
         {/* Column 1: sidebar (340px full or 64px rail at <1100px) */}
@@ -2075,13 +2166,19 @@ export function MapBuilderPage() {
               />
             )}
 
-            {/* Centered toolbar */}
-            <MapToolbar
-              onStyleJsonClick={() => setShowStyleJson(true)}
-              onShortcutsClick={() => setShowShortcuts(true)}
-            />
+            {/* Inside MapLibre's top-left corner the tools follow the zoom and
+                compass in tab order, before the bottom-right attribution, and
+                the filter chips (PluginHost's slot, portaled into the host)
+                follow the tools. One portal keeps that order however the two
+                mount. With no map (loading, or the map crashed) the tools stay
+                in this overlay. */}
+            {toolCorner
+              ? createPortal(<>{mapToolbar}<div ref={setSlotHostEl} /></>, toolCorner)
+              : mapToolbar}
             {isEditorHidden && (
-              <div className="absolute end-2 top-16 z-30 flex flex-col gap-1 rounded-md border bg-background/95 p-1 shadow-md backdrop-blur-sm">
+              // In phone landscape the buttons would run down over the attribution
+              // toggle, so the column stops above the credits corner and scrolls.
+              <div className="absolute end-2 top-16 z-30 flex max-h-[calc(100%-4rem-var(--map-attribution-height,1.5rem)-0.5rem)] flex-col gap-1 overflow-y-auto rounded-md border bg-background/95 p-1 shadow-md backdrop-blur-sm">
                 {mobileRailButtons.map((btn) => (
                   <button
                     key={btn.id}
@@ -2090,11 +2187,11 @@ export function MapBuilderPage() {
                     disabled={btn.disabled}
                     data-unavailable={btn.unavailable || undefined}
                     title={btn.label}
-                    aria-label={railButtonPresence(btn.id, btn.label, { notes: dockNotes, widgetCount: dashboardWidgetCount }, t).label}
+                    aria-label={railButtonPresence(btn.id, btn.label, { notes: dockNotes, widgetCount: dashboardWidgetCount, bookmarkCount: layers.bookmarks.length }, t).label}
                     aria-pressed={railPanel === btn.id}
                     aria-busy={btn.id === 'analysis' && analysisJobRunning}
                     className={cn(
-                      'relative flex h-11 w-11 items-center justify-center rounded-md transition-colors',
+                      'relative flex h-11 w-11 shrink-0 items-center justify-center rounded-md transition-colors',
                       btn.disabled
                         ? 'cursor-not-allowed text-muted-foreground/40'
                         : railPanel === btn.id
@@ -2108,7 +2205,7 @@ export function MapBuilderPage() {
                       <btn.icon className="h-4 w-4" aria-hidden="true" />
                     )}
                     {/* Mobile counterpart of BuilderRail's presence dot (the rail is hidden at <800px). */}
-                    {railButtonPresence(btn.id, btn.label, { notes: dockNotes, widgetCount: dashboardWidgetCount }, t).dot && (
+                    {railButtonPresence(btn.id, btn.label, { notes: dockNotes, widgetCount: dashboardWidgetCount, bookmarkCount: layers.bookmarks.length }, t).dot && (
                       <span
                         aria-hidden="true"
                         className="absolute -top-0.5 -end-0.5 size-1.5 rounded-full bg-primary"
@@ -2122,6 +2219,8 @@ export function MapBuilderPage() {
             <PluginHost
               byAnchor={byAnchor}
               ctx={pluginCtx}
+              toolColumn={toolColumnEl}
+              slotHost={toolCorner ? slotHostEl : null}
               topLeftSlot={
                 <ActiveFilterChips
                   layers={layers.localLayers}

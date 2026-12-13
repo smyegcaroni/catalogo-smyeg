@@ -25,11 +25,21 @@ import structlog
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
+from app.core.db.feature_ids import TABLE_RELKINDS, VIEW_RELKIND_NAMES
 from app.core.db.sqlstate import sqlstate
 from app.core.db.tenant_session import tenant_task
 from app.platform.catalog_locks import bump_tile_cache_version_atomic
-from app.platform.dataset_origin import BoundPointer, bound_pointer
+from app.platform.dataset_origin import (
+    BoundPointer,
+    PostgisSource,
+    bound_pointer,
+    read_source,
+)
 from app.processing.ingest.catalog_projection import measure, project
+from app.processing.ingest.gid_uniqueness import (
+    recheck_feature_id_issue,
+    store_feature_id_issue,
+)
 from app.processing.ingest.publication import (
     PUBLISH,
     DatasetDeleted,
@@ -266,16 +276,15 @@ def _resolve_bound_table(dataset: Any, *, schema: str) -> str:
     writes both from one value, so disagreement is a fault (hand-edited row,
     interrupted tenant migration) that stops the refresh.
     """
-    ref = dataset.origin_ref or {}
-    bound = ref.get("table_name")
-    if not bound:
+    source = read_source("postgis", dataset.origin_ref)
+    if not isinstance(source, PostgisSource):
         raise PostgisRefreshError(
             "This dataset's source binding does not record which table it "
             "was registered from, so there is nothing to re-measure.",
             error_code=_ERROR_CODE_GENERIC,
         )
     expected = f"{schema}.{dataset.table_name}"
-    if bound != expected:
+    if source.table_name != expected:
         raise PostgisRefreshError(
             "This dataset's source binding names a different table than the "
             "one it serves from, so the refresh was stopped rather than "
@@ -286,7 +295,12 @@ def _resolve_bound_table(dataset: Any, *, schema: str) -> str:
 
 
 async def _relation_exists(session: Any, *, schema: str, table: str) -> bool:
-    """Whether the physical relation is there, without reading a row from it.
+    """Whether the physical relation is there, without reading a row from it."""
+    return await _relation_kind(session, schema=schema, table=table) is not None
+
+
+async def _relation_kind(session: Any, *, schema: str, table: str) -> str | None:
+    """The relation's ``pg_class.relkind``, or None when it is not there.
 
     ``to_regclass`` answers for a name, so a dropped/renamed table is a NULL
     instead of an exception, keeping the "missing" verdict from depending on
@@ -295,15 +309,12 @@ async def _relation_exists(session: Any, *, schema: str, table: str) -> bool:
     ``format`` is variadic ``"any"`` and asyncpg can't infer a type through
     it.
     """
-    return bool(
-        await session.scalar(
-            text(
-                "SELECT to_regclass("
-                "format('%I.%I', CAST(:schema AS text), CAST(:table AS text))"
-                ") IS NOT NULL"
-            ),
-            {"schema": schema, "table": table},
-        )
+    return await session.scalar(
+        text(
+            "SELECT relkind::text FROM pg_class WHERE oid = to_regclass("
+            "format('%I.%I', CAST(:schema AS text), CAST(:table AS text)))"
+        ),
+        {"schema": schema, "table": table},
     )
 
 
@@ -393,17 +404,23 @@ async def _repair_geom_4326(
             except PostgisRefreshError:
                 # A binding fault is the measurement's to report.
                 return _RepairReport(_REPAIR_NOT_APPLICABLE)
-            if not await _relation_exists(session, schema=schema, table=table_name):
+            kind = await _relation_kind(session, schema=schema, table=table_name)
+            if kind is None:
                 # Same: the "missing" verdict belongs to the measurement.
                 return _RepairReport(_REPAIR_NOT_APPLICABLE)
+            # A view, materialized view or foreign table takes no column, index
+            # or write, and an UPDATE through a view would rewrite the table it
+            # reads; only the reader GRANT below applies to it.
+            is_table = kind in TABLE_RELKINDS
             srid = await get_declared_srid(session, table_name, schema=schema)
             if srid == 0:
                 # The measurement refuses a table without an SRID, so nothing
                 # about it is re-derived, indexed or granted first.
                 return _RepairReport(_REPAIR_NOT_APPLICABLE)
             gid_keyable = await probe_gid(session, table_name, schema=schema)
-            if gid_keyable is False:
-                # The measurement refuses this too.
+            if gid_keyable is False or (gid_keyable is None and not is_table):
+                # The measurement refuses this too: an unusable gid, or none on
+                # a relation nothing can add one to.
                 return _RepairReport(_REPAIR_NOT_APPLICABLE)
             gid_added = gid_keyable is None
             if gid_added:
@@ -411,7 +428,7 @@ async def _repair_geom_4326(
 
             state = await probe_geom_4326(session, table_name, schema=schema)
             repair = None
-            if state.rederivable and srid is not None:
+            if is_table and state.rederivable and srid is not None:
                 repair = await rederive_geom_4326(
                     session, table_name, srid, schema=schema, state=state
                 )
@@ -422,7 +439,7 @@ async def _repair_geom_4326(
             # fall back to a sequential scan on a table GeoLens doesn't own.
             if repair is not None:
                 index_added = repair.index_added
-            elif state.has_render:
+            elif is_table and state.has_render:
                 index_added = await ensure_geom_4326_gist_index(
                     session, table_name, schema=schema
                 )
@@ -437,11 +454,15 @@ async def _repair_geom_4326(
             await grant_reader_access(session, table_name, schema=schema, role=role)
 
             tile_version = None
-            if gid_added or (repair is not None and repair.rows_rewritten):
-                # Gated on rewritten rows or a new gid, not column or index:
-                # the bump fires with a change to tile content, and a new gid
-                # renumbers every feature. The atomic spelling, because this
-                # transaction holds no lock on the datasets row.
+            if (
+                gid_added
+                or repair is not None
+                and (repair.rows_rewritten or repair.column_added)
+            ):
+                # A restored column is filled by its own ADD, so it counts no
+                # rewritten rows; a new gid renumbers every feature. The atomic
+                # spelling, because this transaction holds no lock on the
+                # datasets row.
                 tile_version = await bump_tile_cache_version_atomic(
                     session, dataset_cls=Dataset, dataset_id=dataset_uuid
                 )
@@ -488,6 +509,7 @@ class _PostgisRefresh:
     task = "refresh_postgis"
     staging = False
     raster_row = False
+    keeps_relation = True
     catalog_event = "postgis_refresh_catalog"
 
     def __init__(self, *, dataset_id: str):
@@ -554,7 +576,8 @@ class _PostgisRefresh:
             # change to this dataset's content.
             self.content_version = dataset.tile_cache_version
             try:
-                if not await _relation_exists(session, schema=schema, table=table_name):
+                kind = await _relation_kind(session, schema=schema, table=table_name)
+                if kind is None:
                     raise PostgisRefreshError(
                         _MISSING_VERDICT.message,
                         error_code=_MISSING_VERDICT.error_code,
@@ -570,6 +593,17 @@ class _PostgisRefresh:
                         error_code=UNDECLARED_SRID_CODE,
                     )
                 gid_keyable = await probe_gid(session, table_name, schema=schema)
+                if gid_keyable is None and kind not in TABLE_RELKINDS:
+                    view_kind = VIEW_RELKIND_NAMES.get(kind, "relation")
+                    raise PostgisRefreshError(
+                        f"The registered {view_kind} has no gid column, and "
+                        "GeoLens can add one only to a table. The catalog "
+                        f"entry is unchanged; have the {view_kind} select an "
+                        "integer gid that names one row each and does not "
+                        "change, such as the key of its base table, then "
+                        "refresh again.",
+                        error_code=UNUSABLE_GID_CODE,
+                    )
                 if gid_keyable is None:
                     # The repair adds a missing gid, so it did not finish.
                     raise PostgisRefreshError(
@@ -591,6 +625,12 @@ class _PostgisRefresh:
                         "refresh again.",
                         error_code=UNUSABLE_GID_CODE,
                     )
+                # Flagged, never refused: the relation is already served, and
+                # failing the refresh would keep stale counts too. The check
+                # rolls back its own savepoint, so the measurement still runs.
+                self.feature_id_issue = await recheck_feature_id_issue(
+                    session, table_name, schema=schema
+                )
                 self.measurement = await measure(
                     session, dataset, table=table_name, schema=schema
                 )
@@ -637,6 +677,7 @@ class _PostgisRefresh:
         # this strategy is the only writer of its origin kind's verdict.
         dataset.source_health = _HEALTHY
         dataset.source_health_detail = None
+        await store_feature_id_issue(session, dataset, self.feature_id_issue)
         dataset.last_refreshed_at = datetime.now(timezone.utc)
         # No data moved, so no version; the run dates the contact.
         return Published(

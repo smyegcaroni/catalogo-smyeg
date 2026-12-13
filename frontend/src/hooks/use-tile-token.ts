@@ -1,5 +1,5 @@
 import { useCallback, useMemo } from 'react';
-import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/query-keys';
 import { getTileToken, getTileTokensBatch } from '@/api/tiles';
 import type { TileToken, TileTokenError } from '@/api/tiles';
@@ -26,6 +26,17 @@ export function useInvalidateTileTokens() {
 }
 
 /**
+ * Re-mint one dataset's token after its data changed. Cancelling first matters:
+ * invalidating alone reuses a request already in flight, whose pre-change
+ * response would then be cached.
+ */
+export async function refreshTileToken(qc: QueryClient, datasetId: string) {
+  const queryKey = queryKeys.tileTokens.token(datasetId);
+  await qc.cancelQueries({ queryKey });
+  await qc.invalidateQueries({ queryKey });
+}
+
+/**
  * Fetch and auto-refresh a signed tile token for a single dataset.
  * Disabled when datasetId is undefined.
  */
@@ -49,10 +60,10 @@ export function useTileToken(datasetId: string | undefined) {
 }
 
 /**
- * Fetch tile tokens for multiple datasets in one batched POST /tiles/tokens/
- * (instead of N requests, RBAC checks and HMAC signatures per mount). Errors
- * for individual datasets are reported per entry rather than failing the whole
- * query. The return is a tuple-like array matching `useQueries`' shape for
+ * Fetch tile tokens for multiple datasets through batched POST /tiles/tokens/
+ * requests of up to 50 ids (instead of N requests, RBAC checks and HMAC
+ * signatures per mount). Errors for individual datasets are reported per entry
+ * rather than failing the whole query. The return is a tuple-like array matching `useQueries`' shape for
  * `BuilderMap` and `ViewerMap`.
  */
 export function useTileTokens(datasetIds: string[]) {

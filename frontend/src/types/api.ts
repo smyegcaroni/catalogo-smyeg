@@ -10,6 +10,7 @@ export type MapLayerType = 'vector_geolens' | 'raster_geolens' | 'geojson';
 
 export type MapTerrainConfig = components['schemas']['TerrainConfig'];
 export type DashboardConfig = components['schemas']['DashboardConfig'];
+export type MapBookmark = components['schemas']['MapBookmark'];
 
 export type MapBasemapVisibilityMode = components['schemas']['BasemapSublayerVisibility'];
 export type MapBasemapLandWaterTone = components['schemas']['BasemapLandWaterTone'];
@@ -173,10 +174,13 @@ type IngestDbfTruncationWarning = components['schemas']['DbfTruncationCollisionW
 
 type IngestMercatorClipWarning = components['schemas']['MercatorClipWarning'];
 
+type IngestZmDroppedWarning = components['schemas']['ZmDroppedWarning'];
+
 export type IngestJobWarning =
   | IngestReservedRenameWarning
   | IngestDbfTruncationWarning
-  | IngestMercatorClipWarning;
+  | IngestMercatorClipWarning
+  | IngestZmDroppedWarning;
 
 // The API declares these as plain strings or open dicts; the frontend narrows them to the shapes it reads.
 /** @public Mirrored by the backend drift checker (backend/scripts/check_fe_type_drift.py). */
@@ -255,7 +259,8 @@ export type JobCancelResponse = components['schemas']['JobCancelResponse'];
 
 /**
  * 'read_only' keys authenticate GET/HEAD/OPTIONS only; 'publish' keys also
- * upload and write metadata and maps, but never delete or write features.
+ * upload and write metadata and maps, but never delete or write features;
+ * 'map_author' keys also create maps and style the maps they created.
  */
 export type ApiKeyScope = components['schemas']['ApiKeyCreateRequest']['scope'];
 
@@ -296,7 +301,9 @@ export type MessageResponse = components['schemas']['RegisterResponse'];
 export type SignupResponse = components['schemas']['RegisterResponse'];
 
 // The API declares detected geometry columns as an open dict; the import form reads these three.
-export type FilePreviewResponse = Omit<components['schemas']['PreviewResponse'], 'detected_geometry_columns'> & {
+// `crs_unresolved` is optional here because a service preview is read through this type and has no such field.
+export type FilePreviewResponse = Omit<components['schemas']['PreviewResponse'], 'detected_geometry_columns' | 'crs_unresolved'> & {
+  crs_unresolved?: boolean;
   detected_geometry_columns?: {
     x_column: string | null;
     y_column: string | null;
@@ -793,6 +800,12 @@ export type DiscoveredTable = components['schemas']['DiscoveredTable'];
 
 export type DiscoverResponse = components['schemas']['DiscoverResponse'];
 
+export type DatabaseTable = components['schemas']['DatabaseTable'];
+export type DatabaseTableListResponse = components['schemas']['DatabaseTableListResponse'];
+export type DatabaseImportRequest = components['schemas']['DatabaseImportRequest'];
+export type DatabaseImportResponse = components['schemas']['DatabaseImportResponse'];
+export type CapabilitiesResponse = components['schemas']['CapabilitiesResponse'];
+
 export type BulkRegisterRequest = components['schemas']['BulkRegisterRequest'];
 
 export type BulkRegisterResult = components['schemas']['BulkRegisterResult'];
@@ -841,6 +854,7 @@ export type VrtSourceHealth = components['schemas']['VrtSourceHealth'];
 export type VrtStatusResponse = components['schemas']['VrtStatusResponse'];
 
 export type VrtGenerationListResponse = components['schemas']['VrtGenerationListResponse'];
+export type VrtMutationResponse = components['schemas']['VrtMutationResponse'];
 
 // STAC import types
 export type StacConnectResponse = components['schemas']['StacConnectResponse'];

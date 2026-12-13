@@ -63,7 +63,7 @@ from app.modules.catalog.datasets.domain.models import (
     Record,
 )
 from app.modules.catalog.maps.models import Map, MapLayer
-from app.platform.dataset_origin import set_dataset_origin
+from app.platform.dataset_origin import KEEP, SourceBinding, restamp
 from app.platform.jobs.models import IngestJob
 from app.platform.refresh.models import DatasetRefreshRun
 from app.platform.refresh.service import create_pending_run
@@ -140,9 +140,11 @@ def raster_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "app.processing.ingest.tasks_staging.get_storage", lambda: storage, raising=True
     )
-    # `tasks_common` keeps the same import-time binding for `_generate_quicklook`.
+    # `tasks_quicklook` keeps the same import-time binding for `_generate_quicklook`.
     monkeypatch.setattr(
-        "app.processing.ingest.tasks_common.get_storage", lambda: storage, raising=True
+        "app.processing.ingest.tasks_quicklook.get_storage",
+        lambda: storage,
+        raising=True,
     )
     # `tasks_vrt` ALSO binds get_storage at module import (its own
     # `from app.platform.storage import get_storage`, used by `regenerate_vrt`).
@@ -152,7 +154,7 @@ def raster_storage(tmp_path, monkeypatch):
     # fixture's — silently, since `LocalStorageProvider.delete` no-ops on a
     # missing key and the mismatched writes still succeed. Harmless for these
     # tests' own assertions (they only read `last_regenerated_at`), but it is
-    # the same class of import-time-binding gap `tasks_common` already needed
+    # the same class of import-time-binding gap `tasks_quicklook` already needed
     # patched above, and leaves the seed VRT this fixture wrote never actually
     # reaped. `test_regenerate_vrt_integration.py`'s own `local_storage`
     # fixture documents the identical rule for the identical reason.
@@ -1974,17 +1976,22 @@ async def _make_stac_origin_raster(session, *, created_by: uuid.UUID) -> _LiveRa
     dataset = Dataset(
         record_id=record.id,
         table_name=f"raster_{record.id.hex[:16]}",
-        source_format="geotiff",
         source_filename=None,
         srid=4326,
     )
-    set_dataset_origin(
+    restamp(
         dataset,
-        "stac",
-        uri="https://example.invalid/scenes/abc/data.tif",
-        asset_href="https://example.invalid/scenes/abc/data.tif",
-        item_href="https://example.invalid/items/abc",
-        collection_id="sentinel-2",
+        SourceBinding.stac(
+            asset_href="https://example.invalid/scenes/abc/data.tif",
+            item_href="https://example.invalid/items/abc",
+            item_id=None,
+            collection_id="sentinel-2",
+            asset_key=None,
+            url=None,
+            auth_required=False,
+        ),
+        contacted_at=None,
+        refreshed_at=KEEP,
     )
     session.add(dataset)
     await session.flush()
@@ -4588,11 +4595,27 @@ class TestVrtStampNamesTheStateItWasBuiltFrom:
         build_finished: list[datetime] = []
         real_build = tasks_vrt.build_vrt
 
-        def _slow_build(vrt_type, source_paths, vrt_path, resolution_strategy):
+        def _slow_build(
+            vrt_type,
+            source_paths,
+            vrt_path,
+            resolution_strategy,
+            *,
+            is_dem=False,
+            **kwargs,
+        ):
             import time
 
+            # test-wait: slow VRT build so its finish time is measurably after its start
             time.sleep(0.35)
-            result = real_build(vrt_type, source_paths, vrt_path, resolution_strategy)
+            result = real_build(
+                vrt_type,
+                source_paths,
+                vrt_path,
+                resolution_strategy,
+                is_dem=is_dem,
+                **kwargs,
+            )
             build_finished.append(datetime.now(timezone.utc))
             return result
 
@@ -4660,13 +4683,30 @@ class TestVrtStampNamesTheStateItWasBuiltFrom:
         mid_build: list[datetime] = []
         real_build = tasks_vrt.build_vrt
 
-        def _slow_build(vrt_type, source_paths, vrt_path, resolution_strategy):
+        def _slow_build(
+            vrt_type,
+            source_paths,
+            vrt_path,
+            resolution_strategy,
+            *,
+            is_dem=False,
+            **kwargs,
+        ):
             import time
 
+            # test-wait: first half of a slow VRT build; the mid-build timestamp is taken after it
             time.sleep(0.2)
             mid_build.append(datetime.now(timezone.utc))
+            # test-wait: second half of a slow VRT build, after the mid-build timestamp
             time.sleep(0.2)
-            return real_build(vrt_type, source_paths, vrt_path, resolution_strategy)
+            return real_build(
+                vrt_type,
+                source_paths,
+                vrt_path,
+                resolution_strategy,
+                is_dem=is_dem,
+                **kwargs,
+            )
 
         monkeypatch.setattr(tasks_vrt, "build_vrt", _slow_build, raising=True)
 
@@ -4801,13 +4841,30 @@ class TestSnapshotPrecedesTheReadInBothTails:
         mid_build: list[datetime] = []
         real_build = tasks_vrt.build_vrt
 
-        def _slow_build(vrt_type, source_paths, vrt_path, resolution_strategy):
+        def _slow_build(
+            vrt_type,
+            source_paths,
+            vrt_path,
+            resolution_strategy,
+            *,
+            is_dem=False,
+            **kwargs,
+        ):
             import time
 
+            # test-wait: first half of a slow VRT build; the mid-build timestamp is taken after it
             time.sleep(0.2)
             mid_build.append(datetime.now(timezone.utc))
+            # test-wait: second half of a slow VRT build, after the mid-build timestamp
             time.sleep(0.2)
-            return real_build(vrt_type, source_paths, vrt_path, resolution_strategy)
+            return real_build(
+                vrt_type,
+                source_paths,
+                vrt_path,
+                resolution_strategy,
+                is_dem=is_dem,
+                **kwargs,
+            )
 
         monkeypatch.setattr(tasks_vrt, "build_vrt", _slow_build, raising=True)
 
@@ -5935,6 +5992,7 @@ class TestPublishCommitLandedProbe:
             async with db_module.async_session() as session:
                 xid = await self._end(session, job)
                 probe = asyncio.create_task(self._observe(job, xid))
+                # test-wait: checks the probe keeps retrying while the commit is still open
                 await asyncio.sleep(0.3)
                 assert not probe.done(), "the probe gave up while the commit was open"
                 if commits:

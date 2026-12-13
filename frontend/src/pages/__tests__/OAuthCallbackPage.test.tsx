@@ -92,6 +92,18 @@ describe('OAuthCallbackPage', () => {
     useAuthStore.getState().logout();
   });
 
+  it('forwards a provider error without decoding it a second time', async () => {
+    setHash('#error=100%25%20sure');
+    render(<OAuthCallbackPage />);
+
+    await waitFor(() =>
+      expect(mockNavigate).toHaveBeenCalledWith('/login', {
+        replace: true,
+        state: { oauthError: '100% sure' },
+      }),
+    );
+  });
+
   // The callback redirect carries only a one-time code; the session cookie
   // comes from exchanging it, inside the cross-tab cookie lock.
   it('exchanges the fragment code for the session', async () => {
@@ -115,6 +127,18 @@ describe('OAuthCallbackPage', () => {
     expect(useAuthStore.getState().token).toBe('access-1');
     expect(useAuthStore.getState().refreshToken).toBeNull();
     expect(mockNavigate).toHaveBeenCalledWith('/', { replace: true });
+  });
+
+  it('keeps the router history state when it scrubs the callback fragment', async () => {
+    mockGetMe.mockResolvedValueOnce(userA);
+    setStartedHash('#code=one-time-code');
+    const routerState = { idx: 4, key: 'k', usr: null };
+    window.history.replaceState(routerState, '', window.location.href);
+
+    render(<OAuthCallbackPage />);
+
+    await waitFor(() => expect(useAuthStore.getState().user).toEqual(userA));
+    expect(window.history.state).toEqual(routerState);
   });
 
   it('installs the exchanged session before the exchange gives up the cookie lock', async () => {

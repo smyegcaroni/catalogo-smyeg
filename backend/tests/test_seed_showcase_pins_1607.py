@@ -70,15 +70,58 @@ def test_pinned_dataset_titles_name_every_externally_referenced_dataset():
     )
 
 
-def test_pinned_map_names_are_the_four_the_examples_address_by_id():
+def test_pinned_map_names_are_the_ones_the_examples_address_by_id():
     assert seeder.PINNED_MAP_NAMES == (
         # /m/NDuwpSJc3yx4Exic5Na48xO-8bpjWiaIofJefpjqfbU (embed/iframe.html)
         "Restless Earth",
         # the three the gallery deep-links by UUID from index.html
-        "Manhattan - A Century of Skyline",
+        "Manhattan: A Century of Skyline",
         "The Matterhorn in 3D",
-        "New York From Orbit - Sentinel-2, by Reference",
+        "New York From Orbit: Sentinel-2 by Reference",
+        # the four dashboard maps the gallery links
+        "Earthquake Dashboard: USGS M2.5+ Snapshot",
+        "Manhattan Skyline Dashboard",
+        "Cambridge Open Data: Land and Zoning in Numbers",
+        "Cambridge Open Data: Street Tree Operations",
     )
+
+
+def test_the_cambridge_dashboard_pins_match_the_cambridge_module():
+    cambridge = seeder.cambridge
+    assert cambridge is not None
+    assert {cambridge.TREE_DASHBOARD, cambridge.LAND_DASHBOARD} <= set(
+        seeder.PINNED_MAP_NAMES
+    )
+
+
+def test_pinned_story_titles_are_the_published_showcase_stories():
+    assert seeder.PINNED_STORY_TITLES == (
+        "A Century of Manhattan's Skyline",
+        "New York, From Orbit to the Street Tree",
+        "Where the Atlantic's Major Hurricanes Go",
+        "Cambridge's Open Data in GeoLens",
+    )
+    assert seeder.cambridge.STORY_TITLE in seeder.PINNED_STORY_TITLES
+
+
+def test_no_code_path_deletes_a_story():
+    """A pinned story keeps its id only while nothing deletes the row."""
+    cambridge_source = (SCRIPT_PATH.parent / "seed_showcase_cambridge.py").read_text(
+        encoding="utf-8"
+    )
+    for source in (SOURCE, cambridge_source):
+        assert "delete_story" not in source
+        assert "/api/stories/{" not in "".join(
+            line for line in source.splitlines() if "delete(" in line
+        )
+
+
+def test_every_pinned_story_is_found_by_title_before_it_is_created():
+    cambridge_source = (SCRIPT_PATH.parent / "seed_showcase_cambridge.py").read_text(
+        encoding="utf-8"
+    )
+    assert SOURCE.count("api.list_stories()") >= 3
+    assert "api.list_stories()" in cambridge_source
 
 
 def test_a_pinned_name_is_never_also_a_retired_one():
@@ -247,19 +290,24 @@ def _function_node(source: str, name: str) -> ast.FunctionDef:
 def test_the_force_delete_path_rechecks_the_pin():
     """build_sentinel2's --force branch deletes map rows by id.
 
-    Its early return already covers the pinned name, but the delete loop is
-    where the uuid the gallery links actually dies, so the decision is
-    re-asked there: one call for the early return, one at the delete.
+    Its early return already covers the pinned name, but the delete loop in
+    _clear_stale_sentinel is where the uuid the gallery links actually dies,
+    so the decision is re-asked there: one call for the early return, one at
+    the delete.
     """
-    body = _function_node(SOURCE, "build_sentinel2")
-    calls = [
-        node
-        for node in ast.walk(body)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "_keep_existing_map"
-    ]
-    assert len(calls) >= 2
+
+    def calls(function: str, callee: str) -> int:
+        return sum(
+            1
+            for node in ast.walk(_function_node(SOURCE, function))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == callee
+        )
+
+    assert calls("build_sentinel2", "_keep_existing_map") >= 1
+    assert calls("build_sentinel2", "_clear_stale_sentinel") == 1
+    assert calls("_clear_stale_sentinel", "_keep_existing_map") >= 1
 
 
 # --- --prune-userdata ---------------------------------------------------------
@@ -301,7 +349,7 @@ def test_prune_userdata_hard_keeps_a_pinned_map_whoever_owns_it():
             {"id": "m1", "name": PINNED, "created_by_username": "admin"},
             {
                 "id": "m2",
-                "name": "Manhattan - A Century of Skyline",
+                "name": "Manhattan: A Century of Skyline",
                 "created_by_username": "visitor",
             },
             {"id": "m3", "name": "A visitor's map", "created_by_username": "visitor"},
@@ -312,6 +360,38 @@ def test_prune_userdata_hard_keeps_a_pinned_map_whoever_owns_it():
     assert [m["id"] for m in buckets["pinned_map_impostors"]] == ["m2"]
     # The delete set is the only bucket that matters for safety.
     assert [m["id"] for m in buckets["foreign_maps"]] == ["m3"]
+
+
+def test_prune_userdata_keeps_a_pinned_map_still_under_its_old_name():
+    old = "Manhattan - A Century of Skyline"
+    buckets = _classify(
+        [
+            {"id": "m1", "name": old, "created_by_username": "admin"},
+            {"id": "m2", "name": old, "created_by_username": "other-admin"},
+        ],
+        [],
+    )
+    assert [m["id"] for m in buckets["pinned_maps"]] == ["m1"]
+    assert [m["id"] for m in buckets["pinned_map_impostors"]] == ["m2"]
+    assert buckets["foreign_maps"] == []
+
+
+def test_prune_userdata_keeps_the_dashboard_maps_even_under_a_legacy_name():
+    names = [
+        seeder.DASHBOARD_MAP,
+        seeder.SKYLINE_DASHBOARD_MAP,
+        "Cambridge Open Data: Street Tree Operations",
+        "Earthquake Dashboard - USGS M2.5+ Snapshot",
+    ]
+    buckets = _classify(
+        [
+            {"id": f"m{i}", "name": n, "created_by_username": "admin"}
+            for i, n in enumerate(names)
+        ],
+        [],
+    )
+    assert len(buckets["pinned_maps"]) == len(names)
+    assert buckets["stray_maps"] == []
 
 
 def test_prune_userdata_keeps_the_meteorites_dataset():
@@ -701,10 +781,14 @@ def test_a_map_id_reports_nothing_and_counts_as_built():
 class _SummaryApi:
     """Just the surface _print_pinned_summary reads."""
 
-    def __init__(self, maps, datasets, share_tokens):
+    def __init__(self, maps, datasets, share_tokens, stories=None):
         self._maps = maps
         self._datasets = datasets
         self._share_tokens = share_tokens
+        self._stories = stories or {}
+
+    def list_stories(self):
+        return self._stories
 
     def list_maps(self):
         return self._maps
@@ -725,7 +809,7 @@ def test_pinned_summary_flags_only_the_token_embedded_map(capsys, monkeypatch):
     monkeypatch.setattr(
         seeder,
         "PINNED_MAP_NAMES",
-        ("Restless Earth", "Manhattan - A Century of Skyline"),
+        ("Restless Earth", "Manhattan: A Century of Skyline"),
     )
     monkeypatch.setattr(seeder, "PINNED_MAP_EMBEDDED_BY_TOKEN", "Restless Earth")
     monkeypatch.setattr(
@@ -734,7 +818,7 @@ def test_pinned_summary_flags_only_the_token_embedded_map(capsys, monkeypatch):
     api = _SummaryApi(
         maps={
             "Restless Earth": "m-restless",
-            "Manhattan - A Century of Skyline": "m-manhattan",
+            "Manhattan: A Century of Skyline": "m-manhattan",
         },
         datasets={},  # the pinned dataset is missing this run
         share_tokens={},  # neither map has an active link
@@ -749,6 +833,38 @@ def test_pinned_summary_flags_only_the_token_embedded_map(capsys, monkeypatch):
     assert "m-manhattan" in out
     assert out.count("no active share link") == 1
     assert "! dataset 'Meteorite Landings (Meteoritical Society)' not found" in out
+    assert "gh api repos/geolens-io/geolens-examples/dispatches" in out
+
+
+def test_pinned_summary_prints_story_ids_and_flags_a_missing_one(capsys, monkeypatch):
+    monkeypatch.setattr(seeder, "PINNED_MAP_NAMES", ())
+    monkeypatch.setattr(seeder, "PINNED_DATASET_TITLES", ())
+    monkeypatch.setattr(seeder, "PINNED_STORY_TITLES", ("Found", "Missing"))
+    api = _SummaryApi(maps={}, datasets={}, share_tokens={}, stories={"Found": "s-1"})
+    monkeypatch.setattr(seeder.Api, "login", lambda *a, **k: api)
+
+    seeder._print_pinned_summary("http://x", "admin", "pw")
+
+    out = capsys.readouterr().out
+    assert "story   Found: s-1" in out
+    assert "! story 'Missing' not found this run" in out
+
+
+class _StoriesDownApi(_SummaryApi):
+    def list_stories(self):
+        raise httpx.ConnectError("stories down")
+
+
+def test_a_story_listing_failure_keeps_the_rest_of_the_summary(capsys, monkeypatch):
+    monkeypatch.setattr(seeder, "PINNED_DATASET_TITLES", ("Pinned",))
+    api = _StoriesDownApi(maps={}, datasets={"Pinned": "d-1"}, share_tokens={})
+    monkeypatch.setattr(seeder.Api, "login", lambda *a, **k: api)
+
+    seeder._print_pinned_summary("http://x", "admin", "pw")
+
+    out = capsys.readouterr().out
+    assert "! stories not listed: stories down" in out
+    assert "dataset Pinned: d-1" in out
     assert "gh api repos/geolens-io/geolens-examples/dispatches" in out
 
 
@@ -1049,8 +1165,9 @@ def test_sentinel2_accepts_a_title_match_whose_origin_names_the_pinned_scene(
     }
 
 
-def test_sentinel2_layers_on_one_date_are_named_by_tile(monkeypatch):
-    """Two tiles imaged on the same pass must not share a layer name."""
+def test_sentinel2_layers_on_one_date_are_named_by_where_they_lie(monkeypatch):
+    """Two tiles imaged on the same pass must not share a layer name, and a New
+    York tile is named by where it lies rather than by its MGRS code."""
     other = _fake_sentinel_feature(
         "S2A_T19TCH_20260829T155705_L2A", datetime="2026-08-29T15:57:05Z"
     )
@@ -1069,8 +1186,8 @@ def test_sentinel2_layers_on_one_date_are_named_by_tile(monkeypatch):
     seeder.build_sentinel2(api)
 
     assert sorted(layer["display_name"] for layer in api.added_layers) == [
-        "Sentinel-2 - 2026-08-29 (T18TWL)",
         "Sentinel-2 - 2026-08-29 (T19TCH)",
+        "Sentinel-2 - 2026-08-29 (north-west)",
     ]
 
 
@@ -1095,3 +1212,224 @@ def test_manhattan_buildings_start_at_zoom_12():
         if isinstance(k, ast.Constant) and k.value == "layout"
     )
     assert ast.literal_eval(layout) == {"_minzoom": 12}
+
+
+# --- the Sentinel force path and the shared-map delete refusal ----------------
+
+SENTINEL = "New York From Orbit: Sentinel-2 by Reference"
+PENDING = f"{SENTINEL} - scenes pending delete"
+
+
+def _http_error(status: int, body: dict) -> httpx.HTTPStatusError:
+    request = httpx.Request("DELETE", "http://x/api/datasets/d")
+    response = httpx.Response(status, json=body, request=request)
+    return httpx.HTTPStatusError(str(status), request=request, response=response)
+
+
+class _ForceServer:
+    """A catalog that refuses a dataset delete while its owner's shared map
+    shows it and cascades the layers otherwise, like the API."""
+
+    username = "seeder"
+
+    def __init__(self, scenes, maps, refusals=None):
+        self.datasets = dict(scenes)
+        # map id -> {"name", "visibility", "layers": [{"id", "dataset_id", ...}]}
+        self.maps = maps
+        self._refusals = dict(refusals or {})
+        self._fail = None
+        self.calls = []
+        self._next = 0
+
+    def fail_once(self, kind, arg, skip=0):
+        """Answer 503 to the call after the first *skip* matching ones."""
+        self._fail = [kind, arg, skip]
+
+    def _maybe_fail(self, kind, arg):
+        if self._fail and self._fail[:2] == [kind, arg]:
+            if self._fail[2]:
+                self._fail[2] -= 1
+                return
+            self._fail = None
+            raise _http_error(503, {"detail": "unavailable"})
+
+    def list_all_maps(self):
+        return [
+            {"id": m, "name": v["name"], "created_by_username": self.username}
+            for m, v in self.maps.items()
+        ]
+
+    def list_own_datasets(self):
+        return [{"id": d, "title": t} for d, t in self.datasets.items()]
+
+    def get_map(self, map_id):
+        return {"id": map_id, "layers": list(self.maps[map_id]["layers"])}
+
+    def create_map(self, name, description):
+        self._maybe_fail("create_map", name)
+        self._next += 1
+        map_id = f"m-new-{self._next}"
+        self.maps[map_id] = {"name": name, "visibility": "private", "layers": []}
+        self.calls.append(("create_map", name))
+        return map_id
+
+    def add_layer(self, map_id, body):
+        self._maybe_fail("add_layer", body["dataset_id"])
+        self._next += 1
+        self.maps[map_id]["layers"].append({"id": f"l-new-{self._next}", **body})
+        self.calls.append(("add_layer", body["dataset_id"]))
+
+    def delete_layer(self, map_id, layer_id):
+        self._maybe_fail("delete_layer", layer_id)
+        layers = self.maps[map_id]["layers"]
+        self.maps[map_id]["layers"] = [x for x in layers if x["id"] != layer_id]
+        self.calls.append(("delete_layer", layer_id))
+
+    def delete_map(self, map_id):
+        self._maybe_fail("delete_map", map_id)
+        del self.maps[map_id]
+        self.calls.append(("delete_map", map_id))
+
+    def delete_dataset(self, ds_id, title):
+        self._maybe_fail("delete_dataset", ds_id)
+        if ds_id in self._refusals:
+            raise self._refusals[ds_id]
+        showing = [
+            m
+            for m, v in self.maps.items()
+            if v["visibility"] != "private"
+            and any(x["dataset_id"] == ds_id for x in v["layers"])
+        ]
+        if showing:
+            raise _http_error(
+                422,
+                {
+                    "detail": "Cannot delete: dataset is used in shared maps",
+                    "code": "dataset_in_shared_maps",
+                    "action": "delete",
+                    "shared_maps": [
+                        {"id": m, "name": self.maps[m]["name"]} for m in showing
+                    ],
+                },
+            )
+        for v in self.maps.values():
+            v["layers"] = [x for x in v["layers"] if x["dataset_id"] != ds_id]
+        del self.datasets[ds_id]
+        self.calls.append(("delete_dataset", ds_id))
+
+
+def _scene_layer(layer_id, ds_id):
+    return {"id": layer_id, "dataset_id": ds_id, "layer_type": "raster_geolens"}
+
+
+def _showcase(**extra_maps):
+    return _ForceServer(
+        {"d-1": "Sentinel-2 TCI one", "d-2": "Sentinel-2 TCI two"},
+        {
+            "m-1": {
+                "name": SENTINEL,
+                "visibility": "public",
+                "layers": [_scene_layer("l-1", "d-1"), _scene_layer("l-2", "d-2")],
+            },
+            **extra_maps,
+        },
+    )
+
+
+def _force(api, force_pinned):
+    stale, pending, doomed = seeder._stale_sentinel_targets(api, SENTINEL)
+    return seeder._clear_stale_sentinel(
+        api, SENTINEL, doomed, stale, pending, True, force_pinned
+    )
+
+
+def test_a_kept_pinned_row_hands_its_scenes_to_a_private_map_before_they_go():
+    api = _showcase()
+
+    assert _force(api, force_pinned=False) == ["m-1"]
+
+    assert api.calls == [
+        ("create_map", PENDING),
+        ("add_layer", "d-1"),
+        ("add_layer", "d-2"),
+        ("delete_layer", "l-1"),
+        ("delete_layer", "l-2"),
+        ("delete_dataset", "d-1"),
+        ("delete_dataset", "d-2"),
+        ("delete_map", "m-new-1"),
+    ]
+    assert api.datasets == {}
+    assert list(api.maps) == ["m-1"]
+
+
+def test_force_pinned_deletes_the_stale_row_once_its_scenes_are_held():
+    api = _showcase()
+
+    assert _force(api, force_pinned=True) == []
+
+    assert api.calls[3:] == [
+        ("delete_map", "m-1"),
+        ("delete_dataset", "d-1"),
+        ("delete_dataset", "d-2"),
+        ("delete_map", "m-new-1"),
+    ]
+    assert api.datasets == {}
+    assert api.maps == {}
+
+
+_EVERY_STEP = [
+    ("delete_dataset", "d-2", 0),  # the first try, before anything moved
+    ("create_map", PENDING, 0),
+    ("add_layer", "d-2", 0),
+    ("delete_dataset", "d-2", 1),  # the retry, once the stale rows let go
+    ("delete_map", "m-new-1", 0),
+]
+
+
+@pytest.mark.parametrize(
+    ("force_pinned", "step"),
+    [(False, step) for step in [*_EVERY_STEP, ("delete_layer", "l-2", 0)]]
+    + [(True, step) for step in [*_EVERY_STEP, ("delete_map", "m-1", 0)]],
+)
+def test_a_rebuild_stopped_midway_is_finished_by_the_next_run(force_pinned, step):
+    """Every scene stays on a map the next run reads, whichever step fails."""
+    api = _showcase()
+    api.fail_once(*step)
+
+    with pytest.raises((httpx.HTTPStatusError, RuntimeError)):
+        _force(api, force_pinned)
+    _force(api, force_pinned)
+
+    assert api.datasets == {}
+    assert list(api.maps) == ([] if force_pinned else ["m-1"])
+
+
+def test_a_dependent_vrt_still_aborts_with_the_stale_maps_standing():
+    vrt = _http_error(
+        409,
+        {"detail": {"message": "used by a VRT", "dependent_vrts": [{"id": "v"}]}},
+    )
+    api = _showcase()
+    api._refusals["d-1"] = vrt
+
+    with pytest.raises(RuntimeError, match="dependent VRTs"):
+        _force(api, force_pinned=True)
+
+    assert api.calls == []
+
+
+def test_a_scene_another_shared_map_holds_aborts_before_any_map_changes():
+    api = _showcase(
+        **{
+            "m-other": {
+                "name": "Someone's map",
+                "visibility": "public",
+                "layers": [_scene_layer("l-9", "d-1")],
+            }
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="NOT deleted"):
+        _force(api, force_pinned=True)
+
+    assert api.calls == []

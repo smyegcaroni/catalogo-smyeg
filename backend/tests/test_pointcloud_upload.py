@@ -47,6 +47,7 @@ from app.processing.ingest.publish_followups import run_owed_publish_followups
 from app.processing.ingest.tasks import ingest_pointcloud, task_app
 from app.processing.raster.models import DatasetAsset
 from tests.factories import create_dataset, create_user, get_user_id
+from tests.test_import_commit_admission import read_before_the_upload_was_bound
 from tests.pointcloud_files import copc, copc_nodes, reframed, scrambled, two_ends
 from tests.test_pointcloud_decode_child import _burning_decoder
 from tests.test_publish_followups import followups as followups
@@ -484,6 +485,59 @@ async def test_the_worker_refuses_an_overshoot_before_the_copy(
     assert await pointcloud_objects() == []
 
 
+class _Restriction:
+    """``restrict_public_visibility``, turned on by the test."""
+
+    on = False
+
+    async def get(self, _db):
+        return self.on
+
+    get_uncached = get
+
+
+@pytest.mark.parametrize("when", ["before-the-worker", "while-publishing"])
+async def test_a_point_cloud_committed_public_is_refused_once_public_is_restricted(
+    client: AsyncClient, test_db_session, uploader, queued, monkeypatch, when
+) -> None:
+    """Committed public by an editor while anyone could; the restriction was
+    turned on before the worker. Nothing is published and the copied file
+    is reaped."""
+    import app.core.persistent_config as pc
+    from app.platform.record_audience import PUBLIC_VISIBILITY_DENIED
+    from app.processing.ingest.publication import PublicVisibilityRefused
+
+    headers, _ = uploader
+    job_id = await committed_upload(client, headers)
+    restriction = _Restriction()
+    monkeypatch.setattr(pc, "RESTRICT_PUBLIC_VISIBILITY", restriction)
+    if when == "before-the-worker":
+        restriction.on = True
+    else:
+        from app.processing.ingest import tasks_pointcloud
+
+        score = tasks_pointcloud.compute_quality_score
+
+        async def score_then_restrict(*args, **kwargs):
+            restriction.on = True
+            return await score(*args, **kwargs)
+
+        monkeypatch.setattr(
+            tasks_pointcloud, "compute_quality_score", score_then_restrict
+        )
+
+    with pytest.raises(PublicVisibilityRefused):
+        await run_queued(queued)
+
+    job = await load_job(test_db_session, job_id)
+    assert (job.status, job.dataset_id) == ("failed", None)
+    assert (job.error_message, job.error_code) == (
+        PUBLIC_VISIBILITY_DENIED,
+        "public_visibility_restricted",
+    )
+    assert await pointcloud_objects() == []
+
+
 async def test_the_size_is_checked_again_at_commit(
     client: AsyncClient, test_db_session, uploader, queued
 ) -> None:
@@ -497,6 +551,25 @@ async def test_the_size_is_checked_again_at_commit(
     assert resp.status_code == 413, resp.text
     assert queued == []
     assert (await load_job(test_db_session, job_id)).status == "pending"
+
+
+async def test_a_commit_that_read_the_job_before_its_file_was_bound_is_refused(
+    client: AsyncClient, test_db_session, uploader, queued
+) -> None:
+    """The commit is refused and the job stays pending; a retry sizes the bound file."""
+    headers, _ = uploader
+    job_id = (await upload(client, headers)).json()["job_id"]
+
+    with _quota(len(_CLOUD) - 1):
+        with read_before_the_upload_was_bound():
+            raced = await commit(client, headers, job_id)
+        assert raced.status_code == 400, raced.text
+        assert (await load_job(test_db_session, job_id)).status == "pending"
+
+        retried = await commit(client, headers, job_id)
+
+    assert retried.status_code == 413, retried.text
+    assert queued == []
 
 
 async def test_another_user_cannot_preview_a_point_cloud(

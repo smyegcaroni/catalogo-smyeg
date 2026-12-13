@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@/test/test-utils';
 import userEvent from '@testing-library/user-event';
 import { toast } from 'sonner';
+import { changeTestLanguage } from '@/test/i18n';
 import {
   useDistributions,
   useSetPrimaryDistribution,
@@ -10,6 +11,7 @@ import { resolveDistributionUrl } from '@/lib/dataset-access';
 import { authenticatedDownload } from '@/api/datasets';
 import {
   DistributionsList,
+  distributionShortName,
   getDistributionGroup,
 } from '@/components/dataset/DistributionsList';
 
@@ -226,9 +228,37 @@ describe('DistributionsList', () => {
       const row = screen.getByText('GeoPackage Download').closest('li') as HTMLElement;
       expect(within(row).getByText('gpkg')).toBeInTheDocument();
       expect(within(row).getByText('https://catalog.example.com/api/datasets/1/export?format=gpkg')).toBeInTheDocument();
-      expect(within(row).getByRole('button', { name: 'Download' })).toBeInTheDocument();
-      expect(within(row).getByRole('button', { name: 'Copy URL' })).toBeInTheDocument();
+      expect(within(row).getByRole('button', { name: 'Download GeoPackage' })).toBeInTheDocument();
+      expect(within(row).getByRole('button', { name: 'Copy GeoPackage URL' })).toBeInTheDocument();
       expect(screen.queryByText(/\(auto\)/)).not.toBeInTheDocument();
+    });
+
+    it('keeps the open link on an external api row such as an ArcGIS REST service', () => {
+      mockUseDistributions.mockReturnValue({
+        data: {
+          distributions: [{
+            id: 'ext-api-1', record_id: 'record-1', distribution_type: 'ogcService', format: 'json',
+            url: 'https://services.example.com/arcgis/rest/services/x/FeatureServer', title: 'ArcGIS Service',
+            description: null, protocol: 'HTTPS', media_type: 'application/json', is_primary: false, auto_generated: false,
+          }],
+          total: 1,
+        },
+        isLoading: false,
+      } as unknown as ReturnType<typeof useDistributions>);
+      render(<DistributionsList recordId="record-1" />);
+
+      expect(screen.getByRole('link', { name: 'Download ArcGIS Service' })).toHaveAttribute(
+        'href',
+        'https://services.example.com/arcgis/rest/services/x/FeatureServer',
+      );
+    });
+
+    it('gives an OGC API endpoint row a copy button but no download button', () => {
+      render(<DistributionsList recordId="record-1" />);
+
+      const row = screen.getByText('OGC API Features').closest('li') as HTMLElement;
+      expect(within(row).getByRole('button', { name: 'Copy OGC API Features URL' })).toBeInTheDocument();
+      expect(within(row).queryByRole('button', { name: /^Download/ })).not.toBeInTheDocument();
     });
 
     it('saves an export row as <dataset title>.<ext>, a shapefile as a zip', async () => {
@@ -249,10 +279,10 @@ describe('DistributionsList', () => {
       } as unknown as ReturnType<typeof useDistributions>);
       render(<DistributionsList recordId="record-1" datasetTitle="Manhattan Building Heights" />);
 
-      await user.click(screen.getByRole('button', { name: 'Download' }));
+      await user.click(screen.getByRole('button', { name: /^Download\b/ }));
 
       expect(mockAuthenticatedDownload).toHaveBeenCalledWith(
-        'https://catalog.example.com/api/datasets/1/export?format=shp',
+        '/api/datasets/1/export?format=shp',
         'Manhattan Building Heights.zip',
       );
     });
@@ -276,7 +306,7 @@ describe('DistributionsList', () => {
       } as unknown as ReturnType<typeof useDistributions>);
       render(<DistributionsList recordId="record-1" datasetTitle="Manhattan Building Heights" />);
 
-      await user.click(screen.getByRole('button', { name: 'Download' }));
+      await user.click(screen.getByRole('button', { name: /^Download\b/ }));
 
       expect(mockAuthenticatedDownload).toHaveBeenCalledWith(expect.any(String), 'Raw roads.shp');
     });
@@ -328,16 +358,16 @@ describe('DistributionsList', () => {
       const user = userEvent.setup();
       render(<DistributionsList recordId="record-1" />);
 
-      // Relative-url rows (download-1, ogc-1) are buttons, not links — a
-      // bare <a href> would carry no auth token.
-      const buttons = screen.getAllByRole('button', { name: 'Download' });
-      expect(buttons).toHaveLength(2);
+      // A relative-url download row is a button, not a link — a bare
+      // <a href> would carry no auth token. The OGC endpoint row has none.
+      const buttons = screen.getAllByRole('button', { name: /^Download\b/ });
+      expect(buttons).toHaveLength(1);
 
       await user.click(buttons[0]);
 
       expect(mockAuthenticatedDownload).toHaveBeenCalledTimes(1);
       expect(mockAuthenticatedDownload).toHaveBeenCalledWith(
-        'https://catalog.example.com/api/datasets/1/export?format=gpkg',
+        '/api/datasets/1/export?format=gpkg',
         'GeoPackage Download.gpkg',
       );
     });
@@ -345,7 +375,7 @@ describe('DistributionsList', () => {
     it('keeps a plain external link for an absolute-url manual distribution, never routing it through the authenticated fetch', () => {
       render(<DistributionsList recordId="record-1" />);
 
-      const links = screen.getAllByRole('link', { name: 'Download' });
+      const links = screen.getAllByRole('link', { name: 'Download Viewer App' });
       expect(links).toHaveLength(1);
       expect(links[0]).toHaveAttribute('href', 'https://example.com/app');
       expect(links[0]).toHaveAttribute('target', '_blank');
@@ -386,7 +416,7 @@ describe('DistributionsList', () => {
       const user = userEvent.setup();
       render(<DistributionsList recordId="record-1" />);
 
-      const button = screen.getByRole('button', { name: 'Download' });
+      const button = screen.getByRole('button', { name: /^Download\b/ });
       await user.click(button);
 
       expect(mockAuthenticatedDownload).toHaveBeenCalledTimes(1);
@@ -401,7 +431,7 @@ describe('DistributionsList', () => {
       const user = userEvent.setup();
       render(<DistributionsList recordId="record-1" />);
 
-      const [firstButton] = screen.getAllByRole('button', { name: 'Download' });
+      const [firstButton] = screen.getAllByRole('button', { name: /^Download\b/ });
       await user.click(firstButton);
 
       await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Access denied'));
@@ -420,7 +450,7 @@ describe('DistributionsList', () => {
       });
       render(<DistributionsList recordId="record-1" />);
 
-      const copyButtons = screen.getAllByRole('button', { name: 'Copy URL' });
+      const copyButtons = screen.getAllByRole('button', { name: /^Copy .* URL$/ });
       expect(copyButtons).toHaveLength(3);
 
       await user.click(copyButtons[0]);
@@ -463,10 +493,10 @@ describe('DistributionsList', () => {
 
       render(<DistributionsList recordId="record-1" />);
 
-      expect(screen.queryByRole('button', { name: 'Download' })).not.toBeInTheDocument();
-      expect(screen.queryByRole('link', { name: 'Download' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /^Download\b/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /^Download\b/ })).not.toBeInTheDocument();
       // The value is still reachable — just not fetchable as one file.
-      expect(screen.getByRole('button', { name: 'Copy URL' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^Copy .* URL$/ })).toBeInTheDocument();
       expect(mockAuthenticatedDownload).not.toHaveBeenCalled();
     });
 
@@ -495,9 +525,9 @@ describe('DistributionsList', () => {
 
       render(<DistributionsList recordId="record-1" />);
 
-      expect(screen.queryByRole('button', { name: 'Download' })).not.toBeInTheDocument();
-      expect(screen.queryByRole('link', { name: 'Download' })).not.toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Copy URL' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /^Download\b/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /^Download\b/ })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^Copy .* URL$/ })).toBeInTheDocument();
       expect(mockAuthenticatedDownload).not.toHaveBeenCalled();
     });
   });
@@ -662,5 +692,116 @@ describe('DistributionsList', () => {
       fireEvent.click(buttons[1]);
       expect(mutate).toHaveBeenCalledWith('mirror-2');
     });
+  });
+});
+
+describe('distribution button names', () => {
+  const manual = (id: string, title: string, format = 'html') => ({
+    ...DISTRIBUTIONS_WITH_MANUAL_ROW[2],
+    id,
+    title,
+    format,
+    url: `/datasets/1/${id}`,
+    auto_generated: false,
+  });
+
+  it('tells rows apart when their shortened names collide, and keeps the short name otherwise', () => {
+    mockUseDistributions.mockReturnValue({
+      data: { distributions: [manual('r1', 'Roads', 'html'), manual('r2', 'Roads Download', 'csv'), manual('r3', 'Roads', 'html'), manual('s1', 'Rivers')], total: 4 },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useDistributions>);
+    render(<DistributionsList recordId="record-1" />);
+
+    const labels = screen.getAllByRole('button', { name: /^Copy .* URL$/ }).map((b) => b.getAttribute('aria-label'));
+    expect(labels).toEqual([
+      'Copy Roads (html) #1 URL',
+      'Copy Roads (csv) URL',
+      'Copy Roads (html) #2 URL',
+      'Copy Rivers URL',
+    ]);
+  });
+});
+
+describe('distribution button names in render order', () => {
+  it('numbers colliding rows by their position on screen, not in the API list', () => {
+    const base = DISTRIBUTIONS_WITH_MANUAL_ROW[0];
+    mockUseDistributions.mockReturnValue({
+      data: {
+        distributions: [
+          { ...DISTRIBUTIONS_WITH_MANUAL_ROW[2], id: 'w1', title: 'Roads', format: 'html', url: '/d/w1', auto_generated: false },
+          { ...base, id: 'd1', title: 'Roads', format: 'html', url: '/d/d1', auto_generated: false, is_primary: false },
+        ],
+        total: 2,
+      },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useDistributions>);
+    render(<DistributionsList recordId="record-1" />);
+
+    const labels = screen.getAllByRole('button', { name: /^Copy .* URL$/ }).map((b) => b.getAttribute('aria-label'));
+    expect(labels).toEqual(['Copy Roads (html) #1 URL', 'Copy Roads (html) #2 URL']);
+  });
+});
+
+describe('distributionShortName', () => {
+  const row = (title: string | null) =>
+    ({ title, format: 'parquet' }) as Parameters<typeof distributionShortName>[0];
+
+  it('drops a leading or trailing Download word from the title', () => {
+    expect(distributionShortName(row('GeoParquet Download'))).toBe('GeoParquet');
+    expect(distributionShortName(row('download: CSV'))).toBe('CSV');
+  });
+
+  it('falls back to the format when nothing is left', () => {
+    expect(distributionShortName(row('Download'))).toBe('parquet');
+    expect(distributionShortName(row(null))).toBe('parquet');
+  });
+});
+
+describe('generated download titles', () => {
+  afterEach(async () => {
+    await changeTestLanguage('en');
+  });
+
+  function listWith(title: string, autoGenerated: boolean) {
+    mockUseSetPrimaryDistribution.mockReturnValue({ mutate, isPending: false } as unknown as ReturnType<typeof useSetPrimaryDistribution>);
+    mockUseTileConfig.mockReturnValue({ data: undefined } as unknown as ReturnType<typeof useTileConfig>);
+    mockUseDistributions.mockReturnValue({
+      data: {
+        distributions: [
+          {
+            id: 'd-kml',
+            record_id: 'record-1',
+            distribution_type: 'download',
+            format: 'kml',
+            url: '/datasets/1/export?format=kml',
+            title,
+            description: null,
+            protocol: 'HTTP',
+            media_type: 'application/vnd.google-earth.kml+xml',
+            is_primary: false,
+            auto_generated: autoGenerated,
+          },
+        ],
+        total: 1,
+      },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useDistributions>);
+    render(<DistributionsList recordId="record-1" />);
+  }
+
+  it('shows a generated download in the UI language but keeps the button name', async () => {
+    await changeTestLanguage('es');
+    listWith('KML Download', true);
+
+    expect(screen.getByText('Descarga de KML')).toBeInTheDocument();
+    expect(screen.queryByText('KML Download')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Descargar KML' })).toBeInTheDocument();
+  });
+
+  it('leaves a title someone wrote alone', async () => {
+    await changeTestLanguage('es');
+    listWith('KML Download', false);
+
+    expect(screen.getByText('KML Download')).toBeInTheDocument();
   });
 });

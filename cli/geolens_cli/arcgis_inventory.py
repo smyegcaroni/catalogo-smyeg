@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from . import arcgis_oauth
 from . import arcgis_report as _report
 from . import output as _output
 from ._sdk_helpers import (
@@ -65,6 +66,9 @@ _NO_APP_EQUIVALENT = (UNSUPPORTED, "no_equivalent_app")
 _NOT_CATALOG_DATA = (UNSUPPORTED, "not_catalog_data")
 _OGC_REFERENCE = (PARTIAL, "ogc_service_reference")
 _DATA_FILE = (PARTIAL, "data_file_import_candidate")
+# A file type added by URL: the item has a URL and no file to download.
+ADDED_BY_URL = "added_by_url_no_file"
+_FILE_TYPES = frozenset({"CSV", "GeoJson", "Shapefile", "File Geodatabase"})
 
 # Item `type` -> (class, reason). `classify` refines Feature Service, Map
 # Service and Web Mapping Application by typeKeywords.
@@ -188,6 +192,8 @@ def classify(item: Mapping[str, Any]) -> dict[str, Any]:
             reason = "non_hosted_service_reachability_external"
     elif item_type == "Map Service" and hosted_service:
         klass, reason = PARTIAL, "hosted_tile_layer_cached_only"
+    elif added_by_url(item_type, item.get("url"), item.get("size")):
+        reason = ADDED_BY_URL
     elif item_type == "Web Mapping Application":
         if any("story map" in k for k in keywords):
             reason, retirement = "classic_story_map", "classic_story_maps"
@@ -199,6 +205,13 @@ def classify(item: Mapping[str, Any]) -> dict[str, Any]:
         "retirement": retirement,
         "hosted": hosted_service if item_type in _SERVICE_TYPES else None,
     }
+
+
+def added_by_url(item_type: str, url: Any, size: Any) -> bool:
+    """Whether an item of a file type was added by URL, so it has no file:
+    a URL and no positive size."""
+    has_size = isinstance(size, int) and not isinstance(size, bool) and size > 0
+    return item_type in _FILE_TYPES and bool(url) and not has_size
 
 
 def _iso_from_ms(value: Any) -> str | None:
@@ -309,6 +322,16 @@ def _listed_folder(item: Mapping[str, Any], redact: Redactor) -> dict[str, Any] 
     if not isinstance(folder_id, str) or not folder_id:
         return None
     return {"id": redact(folder_id), "title": None}
+
+
+def draft_resource(keywords: Any) -> str | None:
+    """The draft resource an unpublished StoryMap names in its type keywords."""
+    if not isinstance(keywords, list) or "smstatusdraft" not in keywords:
+        return None
+    for keyword in keywords:
+        if isinstance(keyword, str) and keyword.startswith("smdraftresourceid:"):
+            return keyword.partition(":")[2] or None
+    return None
 
 
 def _item_row(item: Mapping[str, Any], redact: Redactor) -> dict[str, Any]:
@@ -960,6 +983,15 @@ def _collect_dependencies(
     def read_data(row: dict[str, Any], out: _DepResult) -> str | None:
         """The status of one item's data read; None when it stopped the run."""
         path = f"content/items/{quote(row['id'], safe='')}/data"
+        draft = (
+            draft_resource(row["type_keywords"]) if row["type"] == "StoryMap" else None
+        )
+        if draft:
+            # An unpublished story has no data of its own; its content is the draft.
+            path = (
+                f"content/items/{quote(row['id'], safe='')}/resources/"
+                f"{quote(draft, safe='')}"
+            )
         is_map = row["type"] in _MAP_CONFIG_TYPES
         non_json = row["type"] in _NON_JSON_TYPES
         lenient = row["id"] in best_effort
@@ -992,6 +1024,10 @@ def _collect_dependencies(
                 )
                 or (not_json_ok and exc.kind == "not_json")
                 or (lenient and exc.kind == "invalid")
+                # ArcGIS Online's item data host refuses a notebook's file to
+                # a token the portal accepts, so it stays unread like other
+                # data that can't be parsed.
+                or (non_json and exc.http_status == 403)
             )
             if not is_map and tolerated:
                 return "unparsed"
@@ -1661,6 +1697,8 @@ class InventoryOptions:
     json_mode: bool
     read_groups: bool = True
     read_all_item_data: bool = False
+    client_id: str | None = None
+    redirect_port: int | None = None
 
 
 class _UsageError(Exception):
@@ -1687,7 +1725,11 @@ def _resolve_credentials(opts: InventoryOptions) -> tuple[str, str | None, str |
     """(auth mode, token, password)."""
     try:
         token, password = read_credentials(
-            opts.token, opts.token_stdin, opts.username, opts.password_stdin
+            opts.token,
+            opts.token_stdin,
+            opts.username,
+            opts.password_stdin,
+            opts.client_id,
         )
     except ValueError as exc:
         raise _UsageError(str(exc)) from None
@@ -1695,10 +1737,13 @@ def _resolve_credentials(opts: InventoryOptions) -> tuple[str, str | None, str |
         return "token", token, None
     if opts.username:
         return "generateToken", None, password
+    if opts.client_id:
+        return "oauth", None, None
     if opts.scope == "user":
         raise _UsageError(
             "--scope user needs a signed-in user: pass --token, ARCGIS_TOKEN, "
-            "--token-stdin or --username, or use --scope org to list public items"
+            "--token-stdin, --username or --client-id, or use --scope org to "
+            "list public items"
         )
     return "anonymous", None, None
 
@@ -1777,6 +1822,14 @@ def _run(fmt: _output.Formatter, opts: InventoryOptions, redact: Redactor) -> in
     try:
         if password is not None and opts.username:
             client.generate_token(opts.username, password)
+        elif auth_mode == "oauth" and opts.client_id:
+            arcgis_oauth.sign_in(
+                client,
+                opts.client_id,
+                redact,
+                redirect_port=opts.redirect_port,
+                quiet=fmt.quiet,
+            )
         inv = run_inventory(
             client,
             auth_mode=auth_mode,

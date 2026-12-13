@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -13,18 +14,25 @@ import asyncpg.exceptions
 import pytest
 import sqlalchemy
 import structlog
+from fastapi import Request
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError, OperationalError, InvalidRequestError
 from sqlalchemy.pool import NullPool
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from app.modules.auth.models import Role, User, UserRole
 from app.modules.auth.providers.local import hash_password
 from app.modules.catalog.maps.models import Map, MapLayer
+from app.platform.write_fence import write_scope
 from app.modules.embed_tokens.service import create_embed_token
 from app.platform.cache import init_cache
 from app.core.config import Settings, settings
+from app.core.db.read_snapshot import request_session, run_deferred
 
 from tests.factories import create_user, get_user_id
 
@@ -55,6 +63,18 @@ def _derive_test_pool_sizing() -> tuple[int, int]:
     # open during active DB operations, minimising the concurrent-connection
     # fan-out across 16 workers against max_connections=30.
     return (1, 0)
+
+
+def _alembic_config_for(database_url: str):
+    """The repository's Alembic config pointed at ``database_url``."""
+    from alembic.config import Config as AlembicConfig
+
+    config = AlembicConfig("alembic.ini")
+    # Alembic stores options through ConfigParser interpolation, so a
+    # percent-encoded password character would otherwise fail to parse and put
+    # the URL in the error.
+    config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
+    return config
 
 
 def _make_test_async_engine(test_database_url: str):
@@ -165,6 +185,7 @@ _TENANCY_GLOBAL_STATE_MODULES = {
     "test_register_geom_column_name_1737",  # same: its accept-case registers
     "test_register_without_gid",  # same: registers real tables
     "test_registered_geom_4326_rederive_1738",  # same: registers, and REVOKEs
+    "test_register_generated_geom_4326_3533",  # same: registers real tables
     "test_replacement_post_commit",  # staging and the PostGIS repair grant the reader
     "test_replacement_preamble",  # same: it drives the same replacements
     "test_publication_settlement",  # service staging grants the reader
@@ -223,9 +244,6 @@ _DISPOSE_SHARED_ENGINE_MODULES = {
     # longer traceable to one deterministic source module.
     "test_embed_tokens",
     "test_embed_token_expiry_cache",
-    # Its real-GDAL test reads the staged table through the shared engine, so
-    # a connection pooled by an earlier module's loop would fail it.
-    "test_arcgis_service_z_values",
     # The scan's advisory lock opens its own shared-engine session, without a
     # test session fixture to repoint the pool first.
     "test_orphan_scan_guard",
@@ -645,6 +663,20 @@ def _restore_global_logging_config():
 
 
 @pytest.fixture(autouse=True)
+def _restore_tile_cache():
+    """Put the tile cache singleton back after each test.
+
+    ``bootstrap()`` installs one, and a cache left in the worker makes a later
+    test's dataset delete roll purge generations that test never set up.
+    """
+    from app.platform.cache import provider
+
+    before = provider._tile_cache
+    yield
+    provider._tile_cache = before
+
+
+@pytest.fixture(autouse=True)
 def _reset_credential_registry():
     """Start and end every test with an empty credential-secret registry.
 
@@ -685,6 +717,31 @@ def _enable_dataset_editing(monkeypatch):
             return True
 
     monkeypatch.setattr(pc, "ENABLE_DATASET_EDITING", _AlwaysOn())
+
+
+@pytest.fixture(autouse=True)
+def _titiler_refuses_quicklook_draws(monkeypatch):
+    """Answer every remote-quicklook Titiler read with 503.
+
+    Keeps a test that stubs ``fetch_cog_info`` from reaching a live Titiler,
+    and through its relay the asset's origin. A test that draws a quicklook
+    installs its own transport over this one.
+    """
+    from types import SimpleNamespace
+
+    import httpx
+
+    def _client(*args, **kwargs) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(503))
+        )
+
+    monkeypatch.setattr(
+        "app.platform.storage.remote_quicklook.httpx",
+        SimpleNamespace(
+            AsyncClient=_client, Timeout=httpx.Timeout, HTTPError=httpx.HTTPError
+        ),
+    )
 
 
 # Shared test geometries
@@ -764,11 +821,23 @@ def _worker_test_database_name(base_name: str) -> str:
     """
     suffix = uuid.uuid4().hex[:8]
     worker_id = os.environ.get("PYTEST_XDIST_WORKER", "master")
-    # Reserve space for `_{worker_id}_{suffix}` in the 63-char identifier budget.
-    overhead = len(worker_id) + len(suffix) + 2  # two underscores
-    max_base_len = 63 - overhead
+    return f"{_worker_test_database_stem(base_name, worker_id)}_{worker_id}_{suffix}"
+
+
+def _worker_test_database_stem(base_name: str, worker_id: str) -> str:
+    """The base-name part of a generated name, cut to leave room for the suffix."""
+    # Reserve space for `_{worker_id}_{8 hex}` in the 63-char identifier budget.
+    max_base_len = 63 - (len(worker_id) + 8 + 2)
     safe_base = (base_name or "geolens_test")[:max_base_len].rstrip("_")
-    return f"{safe_base or 'geolens'}_{worker_id}_{suffix}"
+    return safe_base or "geolens"
+
+
+def _is_generated_test_database_name(name: str, base_name: str) -> bool:
+    """True when `_worker_test_database_name(base_name)` could have produced ``name``."""
+    match = re.fullmatch(r"(.+)_(master|gw[0-9]+)_[0-9a-f]{8}", name)
+    return bool(match) and match.group(1) == _worker_test_database_stem(
+        base_name, match.group(2)
+    )
 
 
 def _drop_test_database_if_exists(db_name: str) -> None:
@@ -791,6 +860,72 @@ def _drop_test_database_if_exists(db_name: str) -> None:
         pass
     finally:
         teardown_engine.dispose()
+
+
+_ORPHAN_TEST_DB_MIN_AGE_SECONDS = 24 * 60 * 60
+
+
+def _prune_orphaned_test_databases(
+    conn,
+    *,
+    base_name: str,
+    min_age_seconds: float = _ORPHAN_TEST_DB_MIN_AGE_SECONDS,
+) -> list[str]:
+    """Drop the per-session test databases that killed runs left behind.
+
+    A database qualifies when its name is one `_worker_test_database_name`
+    could generate from ``base_name``, nobody is
+    connected to it, and its ``PG_VERSION`` file is older than
+    ``min_age_seconds``. Age is the real guard: under NullPool a live run can
+    hold no connection between tests, and a stuck run can last hours.
+
+    ``conn`` must be an AUTOCOMMIT connection. Returns the names dropped; a
+    DROP that fails (someone connected meanwhile, a peer dropped it first) is
+    skipped.
+    """
+    candidates = (
+        conn.execute(
+            text(
+                "SELECT d.datname FROM pg_database AS d "
+                "WHERE d.datname ~ '_(master|gw[0-9]+)_[0-9a-f]{8}$' "
+                "AND d.datname <> current_database() "
+                "AND NOT d.datistemplate "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM pg_stat_activity AS a WHERE a.datid = d.oid"
+                ") "
+                "AND (pg_stat_file('base/' || d.oid || '/PG_VERSION', true)).modification"
+                "  < now() - :min_age * interval '1 second'"
+            ),
+            {"min_age": float(min_age_seconds)},
+        )
+        .scalars()
+        .all()
+    )
+    dropped = []
+    for name in candidates:
+        if not _is_generated_test_database_name(name, base_name):
+            continue
+        try:
+            conn.execute(
+                text(f"DROP DATABASE IF EXISTS {_quote_database_identifier(name)}")
+            )
+        except SQLAlchemyError:
+            continue
+        dropped.append(name)
+    return dropped
+
+
+def _prune_orphaned_test_databases_best_effort(base_name: str) -> None:
+    engine = sqlalchemy.create_engine(
+        settings.database_url_sync, isolation_level="AUTOCOMMIT"
+    )
+    try:
+        with engine.connect() as conn:
+            _prune_orphaned_test_databases(conn, base_name=base_name)
+    except Exception:  # broad: housekeeping only; a role without pg_stat_file or an unreachable server must not stop the run
+        pass
+    finally:
+        engine.dispose()
 
 
 # Retry budget for transient "too many clients already" contention during
@@ -1210,6 +1345,7 @@ def _invoke_sleep_in_sync_context(sleep_fn, seconds):
         # (b) the `_init_tile_pool_for_tests` fixtures go through
         # `_run_with_too_many_clients_retry`, so they no longer bypass the
         # engine-wrapper layer.
+        # test-wait: sync-context back-off between setup retries; asyncio.run cannot nest here
         time.sleep(seconds)
     elif asyncio.iscoroutinefunction(sleep_fn):
         # Test-injected async sleep: drive it via asyncio.run so the
@@ -1658,6 +1794,10 @@ def _test_db_lifecycle():
         # without its database; an unreachable host skips only DB-backed tests.
         quoted_db_name = _quote_database_identifier(db_name)
 
+        # One worker is enough, and spares the server a burst of identical scans.
+        if os.environ.get("PYTEST_XDIST_WORKER", "master") in ("master", "gw0"):
+            _prune_orphaned_test_databases_best_effort(original_test_db_name)
+
         def _open_dev_engine():
             return sqlalchemy.create_engine(
                 settings.database_url_sync, isolation_level="AUTOCOMMIT"
@@ -1759,10 +1899,8 @@ def _test_db_lifecycle():
 
         # --- Migrate: run alembic against the test database ---
         from alembic import command
-        from alembic.config import Config as AlembicConfig
 
-        alembic_cfg = AlembicConfig("alembic.ini")
-        alembic_cfg.set_main_option("sqlalchemy.url", settings.test_database_url)
+        alembic_cfg = _alembic_config_for(settings.test_database_url)
         # Pre-set version_locations from the geolens.migrations entry-point group
         # before invoking command.upgrade. The env.py also performs this discovery,
         # but ScriptDirectory is constructed before env.py runs and caches the
@@ -1847,6 +1985,7 @@ def _test_db_lifecycle():
                     # deployments may need more, but the next run's
                     # `DROP DATABASE IF EXISTS` is idempotent so a stale
                     # connection only delays cleanup, never breaks it.
+                    # test-wait: lets killed asyncpg backends exit before the DROP DATABASE below
                     time.sleep(0.05)
                     conn.execute(
                         text(
@@ -1862,15 +2001,67 @@ def _test_db_lifecycle():
             os.environ["POSTGRES_DB_TEST"] = _original_pg_db_test_env
 
 
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+_SQLALCHEMY_DIR = os.path.dirname(sqlalchemy.__file__)
+_session_init = AsyncSession.__init__
+_fence_test_sessions = False
+
+
+def _leave_test_sessions_unfenced(self, *args, **kwargs):
+    """Run the write fence as production does, except on a session a test
+    opens itself, on any factory.
+
+    Test code writes fixture rows for no caller, so its own sessions are left
+    unfenced; a write a guard recorded a caller for is still judged on them.
+    A session the app opens, for a request or a worker task, stays fenced,
+    and so does every session of a test that asks for
+    ``fenced_test_sessions``.
+    """
+    _session_init(self, *args, **kwargs)
+    if _fence_test_sessions:
+        return
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_code.co_filename.startswith(_SQLALCHEMY_DIR):
+        frame = frame.f_back
+    if frame is not None and os.path.abspath(frame.f_code.co_filename).startswith(
+        _TESTS_DIR
+    ):
+        write_scope(self).fenced = False
+
+
+AsyncSession.__init__ = _leave_test_sessions_unfenced
+
+
+@pytest.fixture
+def fenced_test_sessions():
+    """Fence the sessions the test opens too, as the app's own are, so app
+    code the test calls on them meets the fence. Fixture rows on a fenced
+    table are then written inside ``system_write``. Name it before the
+    fixtures that open sessions."""
+    global _fence_test_sessions
+    _fence_test_sessions = True
+    yield
+    _fence_test_sessions = False
+
+
 # FastAPI caches each dependency callable it resolves (a process-wide LRU of
 # 4096). A closure per test would keep thousands of test engines alive in a
 # worker and lengthen every later full GC pass, so tests share this override.
 _client_session_factory: async_sessionmaker | None = None
 
 
-async def _override_get_db():
-    async with _acquire_test_session_with_retry(_client_session_factory) as session:
-        yield session
+async def _override_get_db(request: Request = None):
+    factory = _client_session_factory
+    opened = None
+    try:
+        async with _acquire_test_session_with_retry(
+            lambda: request_session(factory, request)
+        ) as session:
+            opened = session
+            yield session
+    finally:
+        if opened is not None:
+            await run_deferred(opened)
 
 
 @pytest.fixture
@@ -2288,23 +2479,35 @@ async def clean_tables(test_db_session):
             ...  # after this test, tables are truncated
     """
     yield
+    await truncate_catalog_tables(test_db_session)
 
-    # Truncate mutable catalog tables in dependency order (CASCADE handles FKs)
-    tables_to_truncate = [
-        "catalog.datasets",
-        "catalog.records",
-        "catalog.collections",
-        "catalog.maps",
-        "catalog.map_share_tokens",
-        "catalog.api_keys",
-    ]
+
+_TRUNCATED_CATALOG_TABLES = [
+    "catalog.datasets",
+    "catalog.records",
+    "catalog.collections",
+    "catalog.maps",
+    "catalog.map_share_tokens",
+    "catalog.api_keys",
+]
+
+
+async def truncate_catalog_tables(session, lock_timeout: str = "10s") -> None:
+    """Empty the mutable catalog tables through ``session``.
+
+    A failed test can leave the session in an aborted transaction, so it is
+    rolled back first. A blocked or failed truncate raises: rows left behind
+    must not pass silently into later tests.
+    """
+    await session.rollback()
     try:
-        for table in tables_to_truncate:
-            await test_db_session.execute(text(f"TRUNCATE TABLE {table} CASCADE"))
-        await test_db_session.commit()
-    except Exception:
-        # Best-effort cleanup; don't mask test failures
-        await test_db_session.rollback()
+        await session.execute(text(f"SET LOCAL lock_timeout = '{lock_timeout}'"))
+        for table in _TRUNCATED_CATALOG_TABLES:
+            await session.execute(text(f"TRUNCATE TABLE {table} CASCADE"))
+        await session.commit()
+    except Exception:  # broad: roll back the session, then re-raise
+        await session.rollback()
+        raise
 
 
 @pytest.fixture(autouse=True)

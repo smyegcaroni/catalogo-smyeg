@@ -6,7 +6,14 @@ import {
   useDatasetRefreshRuns,
   useDatasetVersions,
 } from '@/components/dataset/hooks/use-dataset';
-import { useVrtGenerations, useVrtSources, useVrtStatus } from '@/components/import/hooks/use-vrt';
+import {
+  useRegenerateVrt,
+  useVrtGenerations,
+  useVrtSources,
+  useVrtStatus,
+} from '@/components/import/hooks/use-vrt';
+import { toast } from 'sonner';
+import { ApiError } from '@/api/client';
 import { useAuthStore } from '@/stores/auth-store';
 import { changeTestLanguage } from '@/test/i18n';
 import { useDrawingStore } from '@/stores/drawing-store';
@@ -23,7 +30,10 @@ vi.mock('@/components/import/hooks/use-vrt', () => ({
   useVrtSources: vi.fn(),
   useVrtStatus: vi.fn(),
   useVrtGenerations: vi.fn(),
+  useRegenerateVrt: vi.fn(),
 }));
+
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 function makeDataset(overrides: Partial<DatasetResponse> = {}): DatasetResponse {
   return {
@@ -117,6 +127,10 @@ beforeEach(() => {
   vi.mocked(useVrtGenerations).mockReturnValue({
     data: { generations: [], total: 0 },
   } as unknown as ReturnType<typeof useVrtGenerations>);
+  vi.mocked(useRegenerateVrt).mockReturnValue({
+    mutate: vi.fn(),
+    isPending: false,
+  } as unknown as ReturnType<typeof useRegenerateVrt>);
   vi.mocked(useDatasetRefreshRuns).mockReturnValue({
     data: { runs: [], total: 0 },
     isLoading: false,
@@ -252,6 +266,24 @@ describe('SourcePanel', () => {
     expect(screen.queryByText('Healthy')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Loading scheduled sync')).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Scheduled sync' })).not.toBeInTheDocument();
+  });
+
+  it('names the connection and schema.table of a database source', () => {
+    render(
+      <SourcePanel
+        dataset={makeDataset({
+          origin: 'database',
+          source_format: 'database',
+          origin_ref: { kind: 'database', connection: 'warehouse', schema: 'gis', table: 'parcels' },
+        })}
+      />,
+    );
+
+    expect(screen.getByText('Database connection')).toBeInTheDocument();
+    expect(screen.getByText('warehouse')).toBeInTheDocument();
+    expect(screen.getByText('Source table')).toBeInTheDocument();
+    expect(screen.getByText('gis.parcels')).toBeInTheDocument();
+    expect(screen.getByText(/Imported from a connected database/)).toBeInTheDocument();
   });
 
   it('shows remote-source health fields and the scheduled sync seam for a service source', () => {
@@ -1228,6 +1260,70 @@ describe('SourcePanel', () => {
     });
   });
 
+  describe('blocked database run', () => {
+    function blockedDatabaseRun(binding: Record<string, string>) {
+      vi.mocked(useDatasetRefreshRuns).mockReturnValue({
+        data: {
+          runs: [{
+            id: 'run-db-blocked',
+            dataset_id: 'dataset-1',
+            dataset_version_id: null,
+            ingest_job_id: 'job-1',
+            origin_kind: 'database',
+            trigger: 'api',
+            scheduled_for: null,
+            status: 'blocked',
+            triggered_by: 'user-1',
+            triggered_by_username: 'jdoe',
+            started_at: '2026-08-05T00:00:00Z',
+            claimed_at: '2026-08-05T00:00:01Z',
+            finished_at: '2026-08-05T00:01:00Z',
+            feature_count_before: 10,
+            feature_count_after: 0,
+            schema_diff: null,
+            verification: {
+              decision: 'blocked',
+              source_binding: { kind: 'database', ...binding },
+              source_count: 0,
+              fetched_count: 0,
+              count_status: 'matched',
+              identity_check: 'unavailable',
+              content_digest: 'sha256:x',
+              review_reasons: ['srid_changed'],
+              review_fingerprint: 'fingerprint',
+              accepted_blocked_run_id: null,
+            },
+            error_code: 'review_required',
+            error_message: 'Review the detected changes before publication.',
+          }],
+          total: 1,
+        },
+        isLoading: false,
+        isError: false,
+      } as unknown as ReturnType<typeof useDatasetRefreshRuns>);
+    }
+
+    const ref = { kind: 'database', connection: 'warehouse', schema: 'gis', table: 'parcels' };
+    const dataset = () => makeDataset({ origin: 'database', source_format: 'database', origin_ref: ref });
+
+    it('offers review and retry for the dataset\'s own binding and sends the run id', async () => {
+      const onAcceptBlockedRun = vi.fn();
+      blockedDatabaseRun({ connection: 'warehouse', schema: 'gis', table: 'parcels' });
+      render(<SourcePanel dataset={dataset()} canEdit onAcceptBlockedRun={onAcceptBlockedRun} />);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Review and retry' }));
+
+      expect(onAcceptBlockedRun).toHaveBeenCalledWith({ id: 'run-db-blocked', verificationPolicy: undefined });
+    });
+
+    it('withholds it when the run was against a different table', () => {
+      blockedDatabaseRun({ connection: 'warehouse', schema: 'gis', table: 'zones' });
+      render(<SourcePanel dataset={dataset()} canEdit onAcceptBlockedRun={vi.fn()} />);
+
+      expect(screen.queryByRole('button', { name: 'Review and retry' })).not.toBeInTheDocument();
+    });
+  });
+
   it('offers a blocked-run retry when the bound URL differs only by a trailing slash', () => {
     const serviceUrl = 'https://services.example.com/arcgis/rest/services/Roads/FeatureServer';
     vi.mocked(useDatasetRefreshRuns).mockReturnValue({
@@ -1564,5 +1660,100 @@ describe('SourcePanel', () => {
     } finally {
       useDrawingStore.setState({ targetDatasetId: null, selectedFeature: null });
     }
+  });
+
+  describe('VRT regenerate action', () => {
+    const vrtDataset = (status: 'ready' | 'regenerating') => makeDataset({
+      created_by: 'owner-1',
+      origin: null,
+      origin_ref: null,
+      source_format: null,
+      record_type: 'vrt_dataset',
+      feature_count: null,
+      raster: {
+        epsg: 4326, res_x: 1, res_y: 1, band_count: 1, nodata: null, compression: null,
+        width: 10, height: 10, size_bytes: null, tile_url: null, bands: [], connect: null,
+        status, vrt_type: 'mosaic', source_count: 1, resolution_strategy: 'finest',
+      },
+    });
+    const mockMutate = (outcome: 'ok' | 'busy' | 'lock' | 'error') => {
+      const mutate = vi.fn((_v: undefined, opts: { onSuccess?: () => void; onError?: (e: Error) => void }) => {
+        if (outcome === 'ok') opts.onSuccess?.();
+        else {
+          const errors = {
+            busy: new ApiError('busy', 409, { code: 'dataset_busy' }),
+            lock: new ApiError('locked', 409, { code: 'catalog_lock_conflict' }),
+            error: new ApiError('boom', 500),
+          };
+          opts.onError?.(errors[outcome]);
+        }
+      });
+      vi.mocked(useRegenerateVrt).mockReturnValue({ mutate, isPending: false } as unknown as ReturnType<typeof useRegenerateVrt>);
+      return mutate;
+    };
+
+    const signIn = (id: string, roles: string[]) => useAuthStore.setState({
+      token: 't',
+      user: { id, roles } as never,
+    });
+    beforeEach(() => signIn('owner-1', ['editor']));
+    afterEach(() => useAuthStore.setState({ user: null }));
+
+    it.each([
+      ['an editor who owns it', 'owner-1', ['editor']],
+      ['an owner whose role is viewer', 'owner-1', ['viewer']],
+      ['an admin', 'admin-1', ['admin']],
+    ])('shows the button to %s', (_label, id, roles) => {
+      signIn(id, roles);
+      render(<SourcePanel dataset={vrtDataset('ready')} />);
+      expect(screen.getByRole('button', { name: 'Regenerate' })).toBeInTheDocument();
+    });
+
+    it('hides the button from a non-owner editor', () => {
+      signIn('other-1', ['editor']);
+      render(<SourcePanel dataset={vrtDataset('ready')} canEdit />);
+      expect(screen.queryByRole('button', { name: 'Regenerate' })).not.toBeInTheDocument();
+    });
+
+    it('hides the button from an anonymous reader', () => {
+      useAuthStore.setState({ token: null, user: null });
+      render(<SourcePanel dataset={vrtDataset('ready')} />);
+      expect(screen.queryByRole('button', { name: 'Regenerate' })).not.toBeInTheDocument();
+    });
+
+    it('starts a rebuild and announces it', async () => {
+      const mutate = mockMutate('ok');
+      render(<SourcePanel dataset={vrtDataset('ready')} canEdit />);
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Regenerate' }));
+      expect(mutate).toHaveBeenCalledTimes(1);
+      expect(toast.success).toHaveBeenCalledWith('VRT regeneration started.');
+    });
+
+    it('reports a rebuild that is already running', async () => {
+      mockMutate('busy');
+      render(<SourcePanel dataset={vrtDataset('ready')} canEdit />);
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Regenerate' }));
+      expect(toast.error).toHaveBeenCalledWith('VRT is already regenerating.');
+    });
+
+    it('does not call a catalog lock conflict a running rebuild', async () => {
+      mockMutate('lock');
+      render(<SourcePanel dataset={vrtDataset('ready')} canEdit />);
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Regenerate' }));
+      expect(toast.error).toHaveBeenCalledTimes(1);
+      expect(toast.error).not.toHaveBeenCalledWith('VRT is already regenerating.');
+    });
+
+    it('shows other failures with the generic message', async () => {
+      mockMutate('error');
+      render(<SourcePanel dataset={vrtDataset('ready')} canEdit />);
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Regenerate' }));
+      expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('boom'));
+    });
+
+    it('disables the button while the VRT is regenerating', () => {
+      render(<SourcePanel dataset={vrtDataset('regenerating')} canEdit />);
+      expect(screen.getByRole('button', { name: 'Regenerate' })).toBeDisabled();
+    });
   });
 });

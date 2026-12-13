@@ -214,12 +214,16 @@
     "parquet": "GeoParquet",
     "fgb": "FlatGeobuf",
     "pmtiles": "PMTiles",
+    "kml": "KML",
+    "kmz": "KMZ",
     "duckdbHint": "Consultar con DuckDB",
     "failed": "Exportación fallida"
   },
   "attributes": {
     "noData": "No hay datos disponibles",
-    "showing": "Mostrando {{start}}-{{end}} de ~{{total}} filas",
+    "showing_one": "Mostrando {{start}}-{{end}} de ~{{total}} fila",
+    "showing_many": "Mostrando {{start}}-{{end}} de ~{{total}} de filas",
+    "showing_other": "Mostrando {{start}}-{{end}} de ~{{total}} filas",
     "previous": "Anterior",
     "editSaved": "Celda actualizada",
     "editFailed": "Error al actualizar celda",
@@ -227,8 +231,12 @@
     "filter": "Filtrar...",
     "filterColumn": "Filtrar {{column}}",
     "noResults": "No se encontraron filas coincidentes.",
-    "showingExact": "Mostrando {{start}}-{{end}} de {{total}} filas",
-    "showingAtLeast": "Mostrando {{start}}-{{end}} de más de {{total}} filas",
+    "showingExact_one": "Mostrando {{start}}-{{end}} de {{total}} fila",
+    "showingExact_many": "Mostrando {{start}}-{{end}} de {{total}} de filas",
+    "showingExact_other": "Mostrando {{start}}-{{end}} de {{total}} filas",
+    "showingAtLeast_one": "Mostrando {{start}}-{{end}} de más de {{total}} fila",
+    "showingAtLeast_many": "Mostrando {{start}}-{{end}} de más de {{total}} de filas",
+    "showingAtLeast_other": "Mostrando {{start}}-{{end}} de más de {{total}} filas",
     "rowsPerPage": "Filas por página",
     "columns": "Columnas",
     "loadFailed": "No se pudieron cargar los datos. Inténtalo de nuevo.",
@@ -257,12 +265,42 @@
     "system": "Sistema",
     "changed": "Cambiado:",
     "changedFields": "Cambiado: {{fields}}",
+    "exportFormat": "Formato: {{format}}",
+    "retentionClearedMissing": "Retención desactivada: falta la columna {{column}}",
+    "retentionClearedNotTemporal": "Retención desactivada: la columna {{column}} ya no es una fecha ni una marca de tiempo",
+    "retentionClearedOther": "Retención desactivada: la columna {{column}} ya no se puede usar",
     "actions": {
       "metadataEdit": "Metadatos actualizados",
       "datasetDelete": "Conjunto de datos eliminado",
       "datasetCreate": "Conjunto de datos creado",
       "datasetTransferOwner": "Propietario cambiado",
-      "datasetRetentionPrune": "Limpieza por retención"
+      "datasetRetentionPrune": "Limpieza por retención",
+      "datasetExport": "Conjunto de datos exportado",
+      "datasetDownloadCog": "COG descargado",
+      "datasetPointcloudRead": "Nube de puntos leída",
+      "datasetRestore": "Conjunto de datos restaurado",
+      "datasetBindingRepair": "Vínculos reparados",
+      "datasetPreviousVersionDetached": "Versión anterior desvinculada",
+      "datasetPreviousVersionDropped": "Versión anterior eliminada",
+      "featureInsert": "Entidad añadida",
+      "featureUpdate": "Entidad actualizada",
+      "featureDelete": "Entidad eliminada",
+      "featureBulkInsert": "Entidades añadidas en lote",
+      "featureBulkDelete": "Entidades eliminadas en lote",
+      "featureReplace": "Entidades reemplazadas",
+      "refreshDispatch": "Actualización iniciada",
+      "refreshSucceeded": "Actualización completada",
+      "refreshFailed": "Actualización fallida",
+      "refreshCancelled": "Actualización cancelada",
+      "refreshBlocked": "Actualización bloqueada",
+      "refreshAbandoned": "Actualización abandonada",
+      "reuploadCommit": "Datos reemplazados",
+      "layerAddColumn": "Columna añadida",
+      "layerRenameColumn": "Columna renombrada",
+      "layerDropColumn": "Columna eliminada",
+      "layerAlterColumnType": "Tipo de columna cambiado",
+      "attributeEdit": "Metadatos de atributo editados",
+      "attributeReset": "Metadatos de atributo restablecidos"
     },
     "retentionPruned_one": "{{formattedCount}} fila eliminada",
     "retentionPruned_other": "{{formattedCount}} filas eliminadas",
@@ -350,7 +388,10 @@
     "deleting": "Eliminando...",
     "deleteDataset": "Eliminar conjunto de datos",
     "failed": "Error al eliminar el conjunto de datos",
-    "dependentVrtMessage": "Este conjunto de datos se utiliza como fuente en los siguientes VRTs. Elimínelo de estos VRTs antes de borrarlo."
+    "dependentVrtMessage": "Este conjunto de datos se utiliza como fuente en los siguientes VRTs. Elimínelo de estos VRTs antes de borrarlo.",
+    "hiddenVrts_one": "{{count}} VRT que no puede ver",
+    "hiddenVrts_many": "{{count}} VRTs que no puede ver",
+    "hiddenVrts_other": "{{count}} VRTs que no puede ver"
   },
   "reupload": {
     "title": "Volver a subir conjunto de datos",
@@ -419,6 +460,8 @@
     "reviewReasonsLabel": "Cambios que requieren revisión",
     "warningSchemaChanges": "Advertencia: Esta nueva subida incluye cambios de esquema que pueden afectar consultas existentes.",
     "confirmReupload": "Confirmar nueva subida",
+    "crsInvalid": "Introduzca un código EPSG numérico entero, como 27700.",
+    "crsMissing": "GeoLens no pudo leer un sistema de referencia de coordenadas de este archivo. Introduzca el código EPSG que usan sus coordenadas; la sustitución falla sin él.",
     "committingMessage": "Confirmando nueva subida...",
     "processingMessage": "Procesando nueva subida...",
     "trackingBackground": "El conjunto de datos se está actualizando en segundo plano.",
@@ -687,13 +730,17 @@
     "accessPermissions": "Quién puede acceder a este conjunto de datos",
     "primary": "Primario",
     "copyUrl": "Copiar URL",
-    "downloadUrl": "Descargar",
+    "downloadNamed": "Descargar {{name}}",
+    "downloadTitle": "Descarga de {{format}}",
+    "copyNamedUrl": "Copiar URL de {{name}}",
     "downloadFailed": "Error al descargar.",
     "loadError": "No se pudieron cargar las distribuciones.",
     "setPrimary": "Establecer {{name}} como primario",
     "currentPrimary": "{{name}} es la distribución primaria",
     "primaryUpdated": "Distribución primaria actualizada.",
-    "setPrimaryFailed": "No se pudo establecer la distribución primaria."
+    "setPrimaryFailed": "No se pudo establecer la distribución primaria.",
+    "nameWithFormat": "{{name}} ({{format}})",
+    "nameWithPosition": "{{name}} n.º {{position}}"
   },
   "publish": {
     "publish": "Publicar",
@@ -821,6 +868,10 @@
     "resolution": "Resolución",
     "reviewIssues": "Revisar problemas",
     "source": "Fuente",
+    "derivedFrom": "Derivado de",
+    "derivedWith": "con",
+    "derivedUnknownDataset": "otro conjunto de datos",
+    "derivedOperationUnknown": "Análisis",
     "tagsTitle": "Etiquetas",
     "vrtType": "Tipo VRT",
     "detailsTitle": "Detalles",
@@ -852,7 +903,8 @@
       "stac": "Referencia remota de un catálogo STAC. El recurso de origen debe seguir disponible.",
       "created": "Creado en GeoLens y almacenado como un conjunto de datos propio y editable.",
       "vrt": "Compuesto por otros conjuntos de datos ráster gestionados por GeoLens.",
-      "unknown": "No hay un origen legible por máquina registrado para este conjunto de datos."
+      "unknown": "No hay un origen legible por máquina registrado para este conjunto de datos.",
+      "database": "Importado desde una base de datos conectada. GeoLens conserva una copia propia; una actualización vuelve a copiar la tabla."
     },
     "storage": {
       "upload": "Copia propia",
@@ -861,7 +913,8 @@
       "stac": "Referencia remota",
       "created": "Copia propia",
       "vrt": "Compuesto",
-      "unknown": "No registrado"
+      "unknown": "No registrado",
+      "database": "Copia propia"
     },
     "openInArcgis": "Abrir en ArcGIS",
     "opensInNewTab": "se abre en una pestaña nueva",
@@ -874,7 +927,9 @@
       "endpoint": "URL de la fuente (credenciales eliminadas)",
       "collection": "Colección STAC",
       "asset": "Recurso STAC",
-      "item": "Elemento STAC"
+      "item": "Elemento STAC",
+      "connection": "Conexión de base de datos",
+      "sourceTable": "Tabla de origen"
     },
     "status": {
       "health": {
@@ -920,7 +975,7 @@
     },
     "refresh": {
       "action": "Actualizar desde la fuente",
-      "busyHint": "Ya hay una actualización en curso. Consulta el historial de actualizaciones más abajo.",
+      "busyHint": "Ya hay una actualización, un reemplazo o una restauración en curso. Consulta el historial de actualizaciones más abajo.",
       "featureEditBlockedHint": "Termina la edición o deselecciona la entidad antes de actualizar.",
       "dialogTitle": "Actualizar desde la fuente",
       "dialogDescription": "Vuelve a extraer los datos de este conjunto desde donde se importaron originalmente. El conjunto de datos sigue sirviendo sus datos actuales hasta que los nuevos estén listos.",
@@ -1336,5 +1391,11 @@
     "confirmDescription_other": "{{formattedCount}} filas son anteriores a {{cutoff}}. Las ejecuciones horarias las eliminan por lotes, así que un volumen grande puede llevar varias ejecuciones. No se puede deshacer.",
     "confirmDescription_many": "{{formattedCount}} filas son anteriores a {{cutoff}}. Las ejecuciones horarias las eliminan por lotes, así que un volumen grande puede llevar varias ejecuciones. No se puede deshacer.",
     "confirmAction": "Eliminar y guardar"
+  },
+  "featureIds": {
+    "repeatTitle": "Identificadores de entidad repetidos o ausentes",
+    "repeatDescription": "Algunas filas de esta vista comparten un gid o no tienen ninguno, por lo que los mapas, las listas de entidades y la API OGC pueden mostrar una entidad en lugar de otra u omitirla. Asigne a cada fila un gid propio que no cambie, como la clave de su tabla base, y luego actualice el conjunto de datos.",
+    "unverifiedTitle": "Identificadores de entidad sin verificar",
+    "unverifiedDescription": "GeoLens no pudo terminar de comprobar si cada fila de esta vista tiene un gid propio. Si dos filas comparten uno, o una fila no tiene ninguno, los mapas, las listas de entidades y la API OGC pueden mostrar una entidad en lugar de otra u omitirla."
   }
 }

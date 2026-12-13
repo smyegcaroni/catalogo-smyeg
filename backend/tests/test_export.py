@@ -112,7 +112,13 @@ def mock_export_service(monkeypatch):
 
         return file_path, filename, media
 
-    monkeypatch.setattr("app.processing.export.router.export_dataset", _fake_export)
+    monkeypatch.setattr("app.processing.export.selection.export_dataset", _fake_export)
+
+    async def _no_repair(*args, **kwargs):
+        return False
+
+    # These datasets have no physical table for the KML geometry check to read.
+    monkeypatch.setattr("app.processing.export.selection._kml_needs_repair", _no_repair)
 
     yield _fake_export
 
@@ -633,6 +639,84 @@ class TestExportFormats:
         )
         assert resp.status_code == 200
 
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("fmt", "media"),
+        [
+            ("kml", "application/vnd.google-earth.kml+xml"),
+            ("kmz", "application/vnd.google-earth.kmz"),
+        ],
+    )
+    async def test_export_format_kml_kmz(
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        test_db_session,
+        fmt: str,
+        media: str,
+    ):
+        admin_id = await get_user_id(test_db_session, "admin")
+        ds = await _create_dataset(
+            test_db_session, created_by=admin_id, name=f"{fmt}DS"
+        )
+        resp = await client.get(
+            f"/datasets/{ds.id}/export",
+            params={"format": fmt},
+            headers=admin_auth_header,
+        )
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith(media)
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("fmt", ["kml", "kmz"])
+    async def test_export_kml_kmz_refuse_other_target_crs(
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        test_db_session,
+        fmt: str,
+    ):
+        admin_id = await get_user_id(test_db_session, "admin")
+        ds = await _create_dataset(
+            test_db_session, created_by=admin_id, name=f"{fmt}CrsDS"
+        )
+        refused = await client.get(
+            f"/datasets/{ds.id}/export",
+            params={"format": fmt, "target_crs": "EPSG:3857"},
+            headers=admin_auth_header,
+        )
+        assert refused.status_code == 400
+        assert "4326" in refused.json()["detail"]
+        allowed = await client.get(
+            f"/datasets/{ds.id}/export",
+            params={"format": fmt, "target_crs": "EPSG:4326"},
+            headers=admin_auth_header,
+        )
+        assert allowed.status_code == 200
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("fmt", ["kml", "kmz"])
+    async def test_export_non_spatial_dataset_kml_kmz_returns_400(
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        test_db_session,
+        fmt: str,
+    ):
+        admin_id = await get_user_id(test_db_session, "admin")
+        ds = await _create_dataset(
+            test_db_session,
+            created_by=admin_id,
+            name=f"NonSpatial{fmt}DS",
+            geometry_type=None,
+        )
+        resp = await client.get(
+            f"/datasets/{ds.id}/export",
+            params={"format": fmt},
+            headers=admin_auth_header,
+        )
+        assert resp.status_code == 400
+
 
 # ---------------------------------------------------------------------------
 # Audit tests
@@ -716,9 +800,17 @@ class TestExportParameters:
 
     @pytest.mark.anyio
     async def test_export_with_where(
-        self, client: AsyncClient, admin_auth_header: dict, test_db_session
+        self, client: AsyncClient, admin_auth_header: dict, test_db_session, monkeypatch
     ):
         """Request with where=pop > 1000 returns 200."""
+
+        async def _no_probe(*args, **kwargs):
+            return None
+
+        # The dataset has no table behind it to plan the filter against.
+        monkeypatch.setattr(
+            "app.processing.export.selection.reject_ill_typed_filter", _no_probe
+        )
         admin_id = await get_user_id(test_db_session, "admin")
         ds = await _create_dataset(
             test_db_session, created_by=admin_id, name="WhereParamDS"
@@ -750,9 +842,9 @@ class TestExportFeatureCap:
         """Real 3-row point table + Dataset row, with the cap lowered to 2."""
         from sqlalchemy import text
 
-        from app.processing.export import router as export_router
+        from app.processing.export import selection as export_selection
 
-        monkeypatch.setattr(export_router, "_MAX_EXPORT_FEATURES", 2)
+        monkeypatch.setattr(export_selection, "_MAX_EXPORT_FEATURES", 2)
 
         table_name = f"exp_cap_{uuid.uuid4().hex[:12]}"
         await test_db_session.execute(
@@ -868,9 +960,9 @@ class TestExportFeatureCap:
         """
         from sqlalchemy import text
 
-        from app.processing.export import router as export_router
+        from app.processing.export import selection as export_selection
 
-        monkeypatch.setattr(export_router, "_MAX_EXPORT_FEATURES", 2)
+        monkeypatch.setattr(export_selection, "_MAX_EXPORT_FEATURES", 2)
 
         table_name = f"exp_cap_am_{uuid.uuid4().hex[:12]}"
         await test_db_session.execute(
@@ -950,9 +1042,9 @@ class TestExportFeatureCap:
         them actually intersects: the envelope count is 3 > cap 2 → 413."""
         from sqlalchemy import text
 
-        from app.processing.export import router as export_router
+        from app.processing.export import selection as export_selection
 
-        monkeypatch.setattr(export_router, "_MAX_EXPORT_FEATURES", 2)
+        monkeypatch.setattr(export_selection, "_MAX_EXPORT_FEATURES", 2)
 
         table_name = f"exp_cap_env_{uuid.uuid4().hex[:12]}"
         await test_db_session.execute(
@@ -1036,9 +1128,9 @@ class TestExportWhereColonLiteral:
         bounded filtered COUNT (the code path that 500'd) runs for real."""
         from sqlalchemy import text
 
-        from app.processing.export import router as export_router
+        from app.processing.export import selection as export_selection
 
-        monkeypatch.setattr(export_router, "_MAX_EXPORT_FEATURES", 2)
+        monkeypatch.setattr(export_selection, "_MAX_EXPORT_FEATURES", 2)
 
         table_name = f"exp_colon_{uuid.uuid4().hex[:12]}"
         await test_db_session.execute(
@@ -1130,9 +1222,9 @@ class TestExportWhereWordLiteral:
         """Real 3-row table whose varchar values are ordinary words."""
         from sqlalchemy import text
 
-        from app.processing.export import router as export_router
+        from app.processing.export import selection as export_selection
 
-        monkeypatch.setattr(export_router, "_MAX_EXPORT_FEATURES", 2)
+        monkeypatch.setattr(export_selection, "_MAX_EXPORT_FEATURES", 2)
 
         table_name = f"exp_word_{uuid.uuid4().hex[:12]}"
         await test_db_session.execute(

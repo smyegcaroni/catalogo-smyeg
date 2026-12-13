@@ -29,10 +29,19 @@ from app.standards.distributions import (
     RASTER_TILES_DISTRIBUTION_TYPE,
     TILESET_DISTRIBUTION_TYPE,
     PublishedDistribution,
+    is_uri_template,
     published_distributions,
 )
 from app.standards.ogc.utils import normalize_language_tag
-from app.standards.text import has_text, required_description
+from app.standards.text import (
+    frequency_node,
+    has_text,
+    iri_reference,
+    license_node,
+    mailto,
+    media_type_node,
+    required_description,
+)
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -146,7 +155,7 @@ def record_to_geodcat_ap(
     result["dcterms:publisher"] = {"@type": "foaf:Agent", "foaf:name": publisher_name}
 
     if record.license is not None:
-        result["dcterms:license"] = record.license
+        result["dcterms:license"] = license_node(record.license)
 
     # Lineage → provenance (GeoDCAT-AP: dcterms:provenance / prov:Activity).
     if lineage_summary is not None:
@@ -157,7 +166,7 @@ def record_to_geodcat_ap(
 
     # Maintenance / update frequency (ISO MD_MaintenanceFrequencyCode).
     if record.update_frequency is not None:
-        result["dcterms:accrualPeriodicity"] = record.update_frequency
+        result["dcterms:accrualPeriodicity"] = frequency_node(record.update_frequency)
 
     # Constraints. GeoDCAT-AP maps ISO access/use constraints to
     # dcterms:accessRights and dcterms:rights respectively (free text here).
@@ -188,7 +197,8 @@ def record_to_geodcat_ap(
     )
     if distributions:
         result["dcat:distribution"] = [
-            _distribution_to_geodcat_ap(d, record=record) for d in distributions
+            _distribution_to_geodcat_ap(d, record=record, landing_iri=result["@id"])
+            for d in distributions
         ]
 
     if record.temporal_start or record.temporal_end:
@@ -317,7 +327,7 @@ def _agent_from_contact(contact: RecordContact) -> dict | None:
         return None
     agent: dict = {"@type": "foaf:Agent", "foaf:name": name}
     if contact.email is not None:
-        agent["foaf:mbox"] = _mailto(contact.email)
+        agent["foaf:mbox"] = {"@id": iri_reference(mailto(contact.email))}
     if contact.organization is not None and contact.organization != name:
         agent["foaf:member"] = contact.organization
     return agent
@@ -337,23 +347,31 @@ def _distribution_to_geodcat_ap(
     dist: PublishedDistribution,
     *,
     record: Record,
+    landing_iri: str,
 ) -> dict:
     """Serialize a published distribution to a dcat:Distribution dict."""
-    url = dist.url
+    # A URI template is not an IRI: point at the dataset and keep the template
+    # readable in the description.
+    is_template = is_uri_template(dist.url)
+    url = landing_iri if is_template else iri_reference(dist.url)
+    description = dist.description
+    if is_template:
+        note = f"Tile URL template: {dist.url}"
+        description = f"{note} {description}" if description else note
     result: dict = {"@type": "dcat:Distribution", "dcat:accessURL": {"@id": url}}
 
     if dist.title is not None:
         result["dcterms:title"] = dist.title
-    if dist.description is not None:
-        result["dcterms:description"] = dist.description
-    if dist.distribution_type == "download":
+    if description is not None:
+        result["dcterms:description"] = description
+    if dist.distribution_type == "download" and not is_template:
         result["dcat:downloadURL"] = {"@id": url}
     if dist.media_type is not None:
-        result["dcat:mediaType"] = dist.media_type
+        result["dcat:mediaType"] = media_type_node(dist.media_type)
     if dist.format is not None:
         result["dcterms:format"] = dist.format
     if record.license is not None:
-        result["dcterms:license"] = {"@id": record.license}
+        result["dcterms:license"] = license_node(record.license)
 
     if dist.distribution_type in SERVICE_DISTRIBUTION_TYPES:
         result["dcat:accessService"] = {
@@ -407,9 +425,3 @@ def _crs_uri(dataset: Dataset) -> str | None:
     if srid is None:
         return None
     return f"{_OGC_CRS_URI_BASE}{srid}"
-
-
-def _mailto(value: str) -> str:
-    if value.startswith("mailto:"):
-        return value
-    return f"mailto:{value}"

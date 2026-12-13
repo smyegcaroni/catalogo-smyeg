@@ -274,6 +274,7 @@ class TestOverlappingReplacements:
         # UPDATE genuinely blocks on it in Postgres. The window is generous in
         # the direction that matters: well under the 2s lock_timeout, so a
         # slow machine does not turn this into a false 409 instead of a wait.
+        # test-wait: gives the second upload time to block on the row lock; under the 2 s lock_timeout
         await asyncio.sleep(0.5)
         assert not second.done(), (
             "the second upload was not serialized behind the first"
@@ -343,6 +344,7 @@ class TestOverlappingReplacements:
                 headers=admin_auth_header,
             )
         )
+        # test-wait: gives the second upload time to block on the row lock
         await asyncio.sleep(0.5)
         assert not second.done(), "the second OG upload was not serialized"
 
@@ -579,9 +581,11 @@ def test_every_cleanup_caller_takes_the_row_lock_1778() -> None:
                 callers[f"{path.name}::{node.name}"] = names
 
     assert set(callers) == {
+        "clear_unstamped_images.py::_clear_map",
+        "manifest_apply.py::_apply_map",
         "router.py::delete_map_endpoint",
-        "router.py::upload_thumbnail",
-        "router.py::upload_og_image",
+        "router.py::store_map_image",
+        "service_images.py::touch_maps_after_dataset_delete",
     }, sorted(callers)
     unlocked = [
         where
@@ -1046,11 +1050,10 @@ _LEDGER_PACKAGES = {
         "map_asset_publication",
         {"put"},
         {
-            "router.py::upload_thumbnail",
-            "router.py::upload_og_image",
+            "router.py::store_map_image",
             "sprites.py::create_icon_asset",
         },
-        3,
+        2,
     ),
     "stories": (
         "app/modules/catalog/stories",

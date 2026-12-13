@@ -23,6 +23,7 @@ import {
   vectorTileUrlForClients,
 } from '@/lib/dataset-access';
 import { authenticatedDownload } from '@/api/datasets';
+import { API_BASE } from '@/lib/constants';
 import type { DatasetVisibility, DistributionResponse } from '@/types/api';
 
 interface DistributionsListProps {
@@ -73,12 +74,65 @@ function distributionFilename(distribution: DistributionResponse, datasetTitle?:
   return `${base}.${distribution.format}`;
 }
 
+/** The server names generated downloads in English ("KML Download"); show them in the UI language. Names a person typed stay as written. */
+function distributionDisplayTitle(
+  distribution: DistributionResponse,
+  t: (key: string, options: Record<string, unknown>) => string,
+): string {
+  if (
+    distribution.auto_generated &&
+    distribution.distribution_type === 'download' &&
+    isExportFormat(distribution.format)
+  ) {
+    return t('distributions.downloadTitle', { format: t(`export.${distribution.format}`, {}) });
+  }
+  return distribution.title ?? '';
+}
+
+/** The row's title without a leading or trailing "Download" word, so "GeoParquet Download" reads "Download GeoParquet" in a button name. */
+export function distributionShortName(distribution: DistributionResponse): string {
+  const stripped = (distribution.title ?? '')
+    .replace(/^\s*download\b[\s:-]*/i, '')
+    .replace(/[\s:-]*\bdownload\s*$/i, '')
+    .trim();
+  return stripped || distribution.format || distribution.distribution_type;
+}
+
+/**
+ * Button names for rows in render order: the short name, plus the format where names
+ * collide, then a 1..k position within any set that still collides.
+ */
+function buttonNames(
+  ordered: DistributionResponse[],
+  t: (key: string, options: Record<string, unknown>) => string,
+): Map<string, string> {
+  const shorts = ordered.map(distributionShortName);
+  const withFormat = ordered.map((d, i) =>
+    shorts.filter((n) => n === shorts[i]).length > 1
+      ? t('distributions.nameWithFormat', { name: shorts[i], format: d.format || d.distribution_type })
+      : shorts[i],
+  );
+  const seen = new Map<string, number>();
+  return new Map(
+    ordered.map((d, i) => {
+      const name = withFormat[i];
+      if (withFormat.filter((n) => n === name).length === 1) return [d.id, name];
+      const position = (seen.get(name) ?? 0) + 1;
+      seen.set(name, position);
+      return [d.id, t('distributions.nameWithPosition', { name, position })];
+    }),
+  );
+}
+
 function CopyableUrl({
+  name,
   distribution,
   publicApiUrl,
   datasetTitle,
   className,
 }: {
+  /** Names this row's buttons for assistive technology. */
+  name: string;
   distribution: DistributionResponse;
   datasetTitle?: string;
   publicApiUrl: string | null | undefined;
@@ -86,6 +140,7 @@ function CopyableUrl({
 }) {
   const { t } = useTranslation('dataset');
   const [downloading, setDownloading] = useState(false);
+  const downloadLabel = t('distributions.downloadNamed', { name });
   const resolvedUrl = resolveDistributionUrl(distribution.url, publicApiUrl);
   // Same-origin (relative, or absolute matching this
   // instance's own API) gets the bearer token; a genuinely external url
@@ -98,6 +153,10 @@ function CopyableUrl({
   // COG download route). Neither resolves with a single fetch, so ONLY an
   // actually-fetchable url gets a download action; the rest stay copy-only.
   const isFetchable = isFetchableDistributionUrl(distribution.url);
+  // One of this instance's own API rows (an OGC endpoint) answers with one page
+  // of items, so a save button would not deliver the dataset.
+  const isOwnApiEndpoint =
+    isSameOriginApiResource && getDistributionGroup(distribution.distribution_type) === 'api';
 
   // A plain <a href download> navigation carries no Authorization header, so a
   // private or unpublished dataset's export endpoint rejects it as anonymous.
@@ -107,7 +166,13 @@ function CopyableUrl({
     if (downloading) return;
     setDownloading(true);
     try {
-      await authenticatedDownload(resolvedUrl, distributionFilename(distribution, datasetTitle));
+      // A relative url is fetched through this app's own API base: the public
+      // API URL can name another origin (a different host, or a dev server),
+      // which would make the fetch cross-origin.
+      const target = isAbsoluteUrl(distribution.url)
+        ? resolvedUrl
+        : `${API_BASE}${distribution.url}`;
+      await authenticatedDownload(target, distributionFilename(distribution, datasetTitle));
     } catch (err) {
       toast.error(
         err instanceof Error
@@ -129,10 +194,11 @@ function CopyableUrl({
           private/unpublished datasets); an external URL from a manual
           distribution is a plain link instead — it is not ours to attach a
           bearer token to. A tile-template or bare-storage-key row (see
-          isFetchable above) gets no download action at all — copy remains
-          the only way to get the value, since there is nothing a single
-          fetch or plain navigation could resolve. */}
+          isFetchable above) gets no download action at all, and neither does
+          one of this instance's own API rows: copy remains the only way to
+          get the value, since a single fetch would not return the dataset. */}
       {isFetchable &&
+        !isOwnApiEndpoint &&
         (isSameOriginApiResource ? (
           <Button
             variant="ghost"
@@ -140,8 +206,8 @@ function CopyableUrl({
             className="h-7 w-7 shrink-0"
             onClick={handleAuthenticatedDownload}
             disabled={downloading}
-            aria-label={t('distributions.downloadUrl')}
-            title={t('distributions.downloadUrl')}
+            aria-label={downloadLabel}
+            title={downloadLabel}
           >
             {downloading ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -155,14 +221,14 @@ function CopyableUrl({
               href={resolvedUrl}
               target="_blank"
               rel="noopener noreferrer"
-              aria-label={t('distributions.downloadUrl')}
-              title={t('distributions.downloadUrl')}
+              aria-label={downloadLabel}
+              title={downloadLabel}
             >
               <Download className="h-3.5 w-3.5" />
             </a>
           </Button>
         ))}
-      <CopyButton value={resolvedUrl} label={t('distributions.copyUrl')} />
+      <CopyButton value={resolvedUrl} label={t('distributions.copyNamedUrl', { name })} />
     </div>
   );
 }
@@ -278,6 +344,10 @@ export function DistributionsList({ recordId, canEdit = false, visibility = 'pub
   }
 
   const grouped = groupByType(distributions);
+  const names = buttonNames(
+    TYPE_ORDER.flatMap((type) => grouped.get(type) ?? []),
+    t,
+  );
 
   const parquet = grouped.get('download')?.find((dist) => dist.format === 'parquet');
 
@@ -296,7 +366,7 @@ export function DistributionsList({ recordId, canEdit = false, visibility = 'pub
                     {dist.format}
                   </Badge>
                   {dist.title && (
-                    <span className="text-sm font-medium">{dist.title}</span>
+                    <span className="text-sm font-medium">{distributionDisplayTitle(dist, t)}</span>
                   )}
                   {dist.is_primary && (
                     <Badge variant="secondary" className="text-xs">
@@ -312,6 +382,7 @@ export function DistributionsList({ recordId, canEdit = false, visibility = 'pub
                     />
                   )}
                   <CopyableUrl
+                    name={names.get(dist.id) ?? dist.id}
                     distribution={dist}
                     publicApiUrl={publicApiBaseUrl}
                     datasetTitle={datasetTitle}

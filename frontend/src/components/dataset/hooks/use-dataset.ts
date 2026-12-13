@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient, keepPreviousData, type QueryClient } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/query-keys';
+import { refreshTileToken } from '@/hooks/use-tile-token';
 import { ApiError } from '@/api/client';
 import {
   createDataset,
@@ -31,6 +32,7 @@ import type {
   DatasetOrigin,
   DatasetResponse,
   DatasetUpdateRequest,
+  SearchResponse,
   DatasetRetention,
   AttributeMetadataUpdate,
   ReuploadServicePreviewRequest,
@@ -202,7 +204,34 @@ export function useDeleteDataset() {
         queryKey: queryKeys.datasets.all,
         predicate: (query) => query.queryKey[1] !== variables.datasetId,
       });
+      // Invalidation alone leaves the cached catalog pages in place, and the next
+      // visit to the catalog paints them, deleted dataset included, before the
+      // refetch lands. Drop the row from the cached pages first.
+      qc.setQueriesData<SearchResponse>({ queryKey: queryKeys.search.all }, (cached) => {
+        if (!cached || !Array.isArray(cached.features)) return cached;
+        const features = cached.features.filter((feature) => feature.id !== variables.datasetId);
+        const removed = cached.features.length - features.length;
+        if (removed === 0) return cached;
+        return {
+          ...cached,
+          features,
+          numberReturned: cached.numberReturned - removed,
+          numberMatched: Math.max(0, cached.numberMatched - removed),
+          ...(typeof cached.numberMatchedAllTypes === 'number' && {
+            numberMatchedAllTypes: Math.max(0, cached.numberMatchedAllTypes - removed),
+          }),
+        };
+      });
       qc.invalidateQueries({ queryKey: queryKeys.search.all });
+      qc.invalidateQueries({ queryKey: queryKeys.search.facetsAll });
+      qc.invalidateQueries({ queryKey: queryKeys.search.summary });
+      // Other lists that can name the dataset: collection pages and counts, the
+      // builder's Add-data picker and the typeahead.
+      qc.invalidateQueries({ queryKey: queryKeys.collections.all });
+      qc.invalidateQueries({ queryKey: queryKeys.collections.datasetsAll });
+      qc.invalidateQueries({ queryKey: queryKeys.collections.detailAll });
+      qc.invalidateQueries({ queryKey: queryKeys.datasetSearch.all });
+      qc.invalidateQueries({ queryKey: queryKeys.typeahead.all });
       qc.invalidateQueries({ queryKey: queryKeys.admin.stats });
     },
   });
@@ -228,8 +257,17 @@ export function useReuploadDataset() {
 export function useReuploadPreview() {
   return useMutation({
     // `layerName` picks one layer of a multi-layer file source.
-    mutationFn: ({ datasetId, jobId, layerName }: { datasetId: string; jobId: string; layerName?: string }) =>
-      reuploadPreview(datasetId, jobId, layerName),
+    mutationFn: ({
+      datasetId,
+      jobId,
+      layerName,
+      sridOverride,
+    }: {
+      datasetId: string;
+      jobId: string;
+      layerName?: string;
+      sridOverride?: number;
+    }) => reuploadPreview(datasetId, jobId, layerName, sridOverride),
   });
 }
 
@@ -482,6 +520,8 @@ export function useDatasetRefreshWatch(datasetId: string): DatasetRefreshWatch {
     //     RelatedRecordsPanel section renders, stale after a data replace.
     //   - relationships.listPrefix: every list carries its relationships'
     //     `broken` flag, which a replace of either endpoint changes.
+    //   - tileTokens.token: a raster's token carries its zoom floor, which a
+    //     refresh can change (the signature itself does not).
     //
     // Left alone:
     //   - refreshRunsPrefix: this is the query driving this effect.
@@ -492,12 +532,10 @@ export function useDatasetRefreshWatch(datasetId: string): DatasetRefreshWatch {
     //     aliases these two under the shared 'datasets' root.
     //   - search.facets / search.summary: different roots than search.all, and
     //     no other "this dataset's data changed" mutation touches them.
-    //   - tileTokens.*: the credential doesn't change; the backend busts tile
-    //     caches with a version-bumped URL carried on the (already invalidated)
-    //     detail response.
     //   - everything else in query-keys.ts: different domain.
     queryClient.invalidateQueries({ queryKey: queryKeys.datasets.detail(datasetId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.datasets.versionsPrefix(datasetId) });
+    void refreshTileToken(queryClient, datasetId);
     queryClient.invalidateQueries({ queryKey: queryKeys.datasets.rowsPrefix(datasetId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.datasets.attributes(datasetId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.datasets.validation(datasetId) });

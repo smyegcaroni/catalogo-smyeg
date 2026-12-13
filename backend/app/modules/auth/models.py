@@ -90,6 +90,34 @@ class User(Base):
             unique=True,
             postgresql_where=text("tenant_id IS NOT NULL"),
         ),
+        # Sign-in and SSO look accounts up by lower(username) and lower(email)
+        # and expect one row, so names and emails are also unique in any case.
+        Index(
+            "uq_users_username_lower_global",
+            text("lower(username)"),
+            unique=True,
+            postgresql_where=text("tenant_id IS NULL"),
+        ),
+        Index(
+            "uq_users_username_lower_tenant",
+            "tenant_id",
+            text("lower(username)"),
+            unique=True,
+            postgresql_where=text("tenant_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_users_email_lower_global",
+            text("lower(email)"),
+            unique=True,
+            postgresql_where=text("tenant_id IS NULL"),
+        ),
+        Index(
+            "uq_users_email_lower_tenant",
+            "tenant_id",
+            text("lower(email)"),
+            unique=True,
+            postgresql_where=text("tenant_id IS NOT NULL"),
+        ),
         {"schema": "catalog"},
     )
 
@@ -140,6 +168,12 @@ class User(Base):
     )
     auth_provider: Mapped[str] = mapped_column(
         String(20), server_default="local", nullable=False
+    )
+    # Set only on the first admin when the installer generated its password;
+    # while set, the session may only read the profile, change the password
+    # and sign out.
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
     )
     last_login_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -257,7 +291,7 @@ class ApiKey(Base):
     __table_args__ = (
         CheckConstraint(
             "scope IN ('full', 'read_only', 'dataset_write', 'dataset_append', "
-            "'publish')",
+            "'publish', 'map_author')",
             name="chk_api_keys_scope",
         ),
         CheckConstraint(
@@ -292,8 +326,9 @@ class ApiKey(Base):
     # the bump stop resolving.
     key_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
     # Least-privilege machine credentials. A "read_only" key is limited to
-    # reads (see _read_only_key_may_call) and a "publish" key to reads plus
-    # additive or restorable writes (see _publish_key_may_call); both are
+    # reads (see _read_only_key_may_call), a "publish" key to reads plus
+    # additive or restorable writes (see _publish_key_may_call) and a
+    # "map_author" key to reads plus authoring the maps it created; each is
     # refused elsewhere at the resolution chokepoint (_resolve_api_key).
     scope: Mapped[str] = mapped_column(
         String(20), server_default="full", nullable=False

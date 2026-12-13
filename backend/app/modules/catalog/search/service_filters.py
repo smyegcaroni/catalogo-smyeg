@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import uuid as uuid_mod
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date
+from enum import Enum
 from typing import Literal, TypedDict
 
 from fastapi import HTTPException, status
@@ -27,6 +28,11 @@ from app.modules.catalog.datasets.domain.models import (
     RecordKeyword,
     RecordTranslation,
 )
+from app.modules.catalog.search.temporal_bounds import (
+    _bound,
+    parse_ogc_timestamps,
+)
+from app.standards.ogc.utils import validate_rfc3339_datetime
 
 
 class FacetCounts(TypedDict):
@@ -225,33 +231,52 @@ def _build_text_filter(q: str):
     }
 
 
-def utc_midnight(day: date, days: int = 0) -> datetime:
-    """Midnight UTC starting ``day`` plus ``days``, saturating at year 9999.
+class YearZero(Enum):
+    """A bound in year 0000, before every date Python or PostgreSQL holds here."""
 
-    timestamptz columns compared with a bare ``date`` bind use the database
-    session's TimeZone, which shifts the day on non-UTC servers.
-    """
-    try:
-        shifted = day + timedelta(days=days)
-    except OverflowError:
-        return datetime.max.replace(tzinfo=timezone.utc)
-    return datetime.combine(shifted, time.min, tzinfo=timezone.utc)
+    BOUND = "0000"
 
 
-def parse_ogc_datetime(datetime_str: str) -> tuple[date | None, date | None]:
+YEAR_ZERO = YearZero.BOUND
+
+
+def _parse_year_zero(datetime_str: str) -> tuple[date | None, date | YearZero | None]:
+    sides = validate_rfc3339_datetime(datetime_str, allow_date=True).split("/")
+    start, end = sides[0], sides[-1]
+    dt_start = None if start == ".." or start.startswith("0000") else _bound(start)[0]
+    if end == "..":
+        return dt_start, None
+    if end.startswith("0000"):
+        return dt_start, YEAR_ZERO
+    return dt_start, _bound(end)[0]
+
+
+def open_start_temporal():
+    """Records whose temporal extent is open at the start: the only ones a
+    year-0000 end or instant reaches."""
+    return Record.temporal_start.is_(None) & Record.temporal_end.isnot(None)
+
+
+def parse_ogc_datetime(datetime_str: str) -> tuple[date | None, date | YearZero | None]:
     """Parse an OGC datetime interval string into (start, end) dates.
 
-    Supports an instant, a bounded interval, or ``../end``/``start/..``.
-    Raises HTTP 400 on a malformed value; the single chokepoint for
+    Supports an instant, a bounded interval, or ``../end``/``start/..``. Each
+    bound is its UTC day.
+    A value with a year-0000 bound must be strict RFC 3339 throughout. Such a
+    start reads as open; such an end or instant reads as ``YEAR_ZERO``.
+    Raises HTTP 400 on a value that is not RFC 3339 (a bare date is allowed); the single chokepoint for
     collection_items, search_datasets, and facets.
     """
+    if any(side.startswith("0000") for side in datetime_str.split("/", 1)):
+        return _parse_year_zero(datetime_str)
+    datetime_str = validate_rfc3339_datetime(datetime_str.strip(), allow_date=True)
     try:
         if "/" in datetime_str:
             left, right = datetime_str.split("/", 1)
-            dt_start = None if left == ".." else date.fromisoformat(left[:10])
-            dt_end = None if right == ".." else date.fromisoformat(right[:10])
+            dt_start = None if left == ".." else _bound(left)[0]
+            dt_end = None if right == ".." else _bound(right)[0]
             return dt_start, dt_end
-        instant = date.fromisoformat(datetime_str[:10])
+        instant = _bound(datetime_str)[0]
         return instant, instant
     except ValueError as e:
         raise HTTPException(
@@ -321,14 +346,18 @@ def _apply_common_filters(
         stmt = stmt.where(Dataset.srid == filters.srid)
     if filters.source_organization:
         stmt = stmt.where(Record.source_organization == filters.source_organization)
-    if filters.datetime_param:
+    if filters.datetime_param is not None:
         dt_start, dt_end = parse_ogc_datetime(filters.datetime_param)
+        ts_start, ts_end = parse_ogc_timestamps(filters.datetime_param)
         # Fully null-temporal records compare against created_at (mirrors
         # stac/router.py's _apply_datetime_filter); a bare `.is_(None)` would
         # match every null-temporal record for ANY datetime filter.
         # One-bound-set records keep the open-ended reading on the other
         # bound.
         null_temporal = Record.temporal_start.is_(None) & Record.temporal_end.is_(None)
+        if dt_end is YEAR_ZERO:
+            stmt = stmt.where(open_start_temporal())
+            dt_end = None
         if dt_start is not None:
             stmt = stmt.where(
                 or_(
@@ -336,7 +365,7 @@ def _apply_common_filters(
                     and_(
                         Record.temporal_end.is_(None), Record.temporal_start.isnot(None)
                     ),
-                    and_(null_temporal, Record.created_at >= utc_midnight(dt_start)),
+                    and_(null_temporal, Record.created_at >= ts_start),
                 )
             )
         if dt_end is not None:
@@ -346,10 +375,7 @@ def _apply_common_filters(
                     and_(
                         Record.temporal_start.is_(None), Record.temporal_end.isnot(None)
                     ),
-                    and_(
-                        null_temporal,
-                        Record.created_at < utc_midnight(dt_end, 1),
-                    ),
+                    and_(null_temporal, Record.created_at < ts_end),
                 )
             )
     if filters.collection_id is not None:

@@ -6,7 +6,8 @@
     "url": "URL de archivo",
     "register": "Registrar tabla",
     "service": "URL de servicio",
-    "stac": "Catálogo STAC"
+    "stac": "Catálogo STAC",
+    "database": "Base de datos"
   },
   "vrt": {
     "pageTitle": "Crear Ráster Virtual",
@@ -108,6 +109,13 @@
       "dropped_other": "{{count}} entidades perdieron toda su geometría",
       "clipped_one": "{{count}} entidad se recortó en el límite",
       "clipped_other": "{{count}} entidades se recortaron en el límite"
+    },
+    "zmDropped": {
+      "title": "No se conservaron los valores Z o M",
+      "description": "GeoLens no conservó los valores Z o M de estas entidades. X e Y no cambian. Ocurre cuando el origen mezcla geometrías con y sin Z o M, cuando contiene curvas cuyos valores Z o M no se conservan al convertirlas en líneas (M en curvas circulares y compuestas, Z y M en polígonos curvos) o cuando entidades con M cruzan el límite de latitud de Web Mercator de ±85,06°, lo que elimina su M. Para conservarlos, dé a todas las geometrías las mismas dimensiones, guarde esas curvas como líneas y recorte los datos con M a ese límite en el origen. El recuento se toma en el origen justo antes y después de la copia, por lo que puede incluir una fila escrita durante la importación.",
+      "features_one": "{{count}} entidad perdió sus valores Z o M",
+      "features_many": "{{count}} de entidades perdieron sus valores Z o M",
+      "features_other": "{{count}} entidades perdieron sus valores Z o M"
     },
     "archiveFailed": {
       "title": "Error al archivar el archivo original",
@@ -349,6 +357,31 @@
     "successToast_other": "{{count}} tablas registradas correctamente",
     "registerFailed": "Error al registrar las tablas",
     "internalFailure": "No se pudo registrar la tabla por un motivo que el servidor no pudo comunicar de forma segura. Pide a un operador que revise el registro del servidor.",
+    "failure": {
+      "source_table_name_invalid": "«{{table}}» no es un nombre de tabla válido. Use solo letras minúsculas, dígitos y guiones bajos.",
+      "source_table_staging": "«{{table}}» es una tabla temporal de importación. Pertenece a un único intento de importación y se elimina cuando este termina, por lo que un conjunto de datos registrado sobre ella perdería sus filas. Cambie el nombre de la tabla si quiere conservarla.",
+      "source_table_previous_version": "«{{table}}» tiene el nombre de la versión anterior conservada de un conjunto de datos. Asigne un nombre nuevo a la tabla y regístrela de nuevo.",
+      "source_table_analysis_output": "«{{table}}» está reservada para un trabajo de análisis y no se puede registrar a mano.",
+      "source_table_missing": "«{{table}}» no existe en el esquema data, o el usuario de la base de datos no puede verla.",
+      "source_matview_unpopulated": "No se puede registrar «{{table}}». Es una vista materializada que no se ha rellenado, así que no tiene filas que leer. Ejecute REFRESH MATERIALIZED VIEW sobre ella y luego regístrela.",
+      "source_table_registered": "«{{table}}» ya está registrada como conjunto de datos.",
+      "source_table_name_retired": "«{{table}}» lleva el nombre de un conjunto de datos eliminado y no se puede registrar. Cambie el nombre de la tabla y regístrela de nuevo.",
+      "source_geometry_misnamed": "«{{table}}» guarda su geometría en una columna que no se llama geom, y GeoLens lee la geometría de geom. Cambie el nombre de la columna o vuelva a exportar la tabla con -lco GEOMETRY_NAME=geom.",
+      "source_srid_undeclared": "No se puede registrar «{{table}}». Su columna geom no declara ningún SRID, por lo que GeoLens no sabe dónde están sus coordenadas. Defina el SRID, por ejemplo con UpdateGeometrySRID, y luego regístrela.",
+      "source_view_geom_4326_missing": "No se puede registrar «{{table}}». Una vista, vista materializada o tabla foránea debe seleccionar su propia columna geom_4326, porque GeoLens solo puede añadirla a una tabla.",
+      "source_view_gid_missing": "No se puede registrar «{{table}}». GeoLens identifica las entidades por una columna llamada gid y solo puede añadirla a una tabla. Haga que seleccione un gid entero que nombre una fila cada uno y no cambie, como la clave de su tabla base, y luego regístrela.",
+      "source_view_gid_unusable": "No se puede registrar «{{table}}». GeoLens identifica las entidades por una columna llamada gid, que en una vista, vista materializada o tabla foránea debe ser un entero. Haga que seleccione un gid entero que nombre una fila cada uno y no cambie, y luego regístrela.",
+      "source_gid_unusable": "No se puede registrar «{{table}}». GeoLens identifica las entidades por una columna llamada gid: un entero NOT NULL y único, como una clave primaria, en una tabla de la que no hereda ninguna otra. Añada o corrija la columna gid, o cambie el nombre de una que GeoLens no pueda usar para que añada la suya, y luego registre la tabla.",
+      "source_gid_repeated": "No se puede registrar '{{table}}'. Algunas de sus filas comparten un gid o no tienen ninguno, por lo que GeoLens mostraría una entidad en lugar de otra. Asigne a cada fila un gid propio que no cambie, como la clave de su tabla base, y luego regístrela.",
+      "source_prepare_failed": "GeoLens no pudo preparar «{{table}}» para el registro. El servidor informó:",
+      "source_geom_4326_curved": "No se puede registrar «{{table}}». Su columna geom_4326 contiene geometrías curvas, que rompen las teselas, la lectura de entidades y el análisis. Haga lineal la columna, por ejemplo con ST_CurveToLine, y luego regístrela.",
+      "source_view_srid_undeclared": "No se puede registrar «{{table}}». Su columna geom no declara ningún SRID, por lo que GeoLens no sabe dónde están sus coordenadas. Convierta la columna en el SELECT, por ejemplo geom::geometry(Point, 4326), y luego regístrela."
+    },
+    "kind": {
+      "view": "Vista",
+      "materializedView": "Vista materializada",
+      "foreignTable": "Tabla foránea"
+    },
     "refusal": {
       "source_srid_undeclared": "Su columna geom no declara ningún SRID, así que GeoLens no puede saber dónde están sus coordenadas. Define el SRID, por ejemplo con UpdateGeometrySRID, y luego registra la tabla.",
       "source_gid_unusable": "GeoLens identifica las entidades por una columna llamada gid: un entero NOT NULL y único, como una clave primaria, en una tabla de la que no hereda ninguna otra. Esta tabla no lo cumple. Añade o corrige la columna gid, o cambia el nombre de una que GeoLens no pueda usar para que añada la suya, y luego registra la tabla."
@@ -409,6 +442,7 @@
     "crsPlaceholderDetected": "Deje en blanco para usar el CRS detectado ({{crs}})",
     "crsPlaceholderEmpty": "Código EPSG",
     "crsHelpText": "Anular el CRS detectado (código EPSG). Deje vacío para usar el valor detectado.",
+    "crsUnresolved": "Este archivo declara un CRS que GeoLens no pudo resolver a un código EPSG. Introduzca el código EPSG que usan sus coordenadas; sin él, la importación falla.",
     "temporalStartLabel": "Fecha de inicio",
     "temporalEndLabel": "Fecha de fin",
     "temporalHelpText": "Rango de fechas para este conjunto de datos. Se utiliza para la búsqueda temporal.",
@@ -493,6 +527,7 @@
     "rasterSummary": "{{bands}} · {{width}}×{{height}} · {{crs}}",
     "vectorSummary": "{{geometryType}} · {{features}} · {{crs}}",
     "noCrs": "sin CRS",
+    "pointFromColumns": "Punto (desde columnas)",
     "actionSummary": "{{files}} · {{vectors}} · {{rasters}} · {{tables}}",
     "actionHint": "Importación predeterminada: cada archivo → nuevo conjunto de datos en el Catálogo.",
     "actionHintMultiLayer": "Importación predeterminada: cada archivo → nuevo conjunto de datos en el Catálogo. Los archivos con varias capas solo importan la capa seleccionada, a menos que ingieras todas las capas.",
@@ -658,7 +693,10 @@
     "completePointCloudDesc": "Abre la pestaña Acceso para obtener la URL del archivo COPC.",
     "completeDesc": "Los conjuntos de datos terminados están en el catálogo.",
     "pointcloudLabel": "Nube de puntos COPC",
-    "pointcloudDesc": "disponible para clientes COPC externos; sin vista previa en el mapa."
+    "pointcloudDesc": "disponible para clientes COPC externos; sin vista previa en el mapa.",
+    "databaseHint": "Importar desde una base de datos",
+    "databaseDesc": "Elija una tabla o vista espacial de una base de datos que su administrador haya conectado. GeoLens la copia al catálogo para teselarla y consultarla.",
+    "databaseNote": "Acceso de solo lectura · una actualización vuelve a copiar la tabla"
   },
   "status": {
     "uploading": "Subiendo",
@@ -673,5 +711,31 @@
     "crs": "SRC",
     "pointFormat": "Formato de puntos",
     "size": "Tamaño"
-  }
+  },
+  "database": {
+    "loadingConnections": "Cargando conexiones de base de datos…",
+    "connection": "Conexión",
+    "loadingTables": "Listando tablas espaciales…",
+    "listFailed": "No se pudieron listar las tablas de esta conexión.",
+    "retry": "Reintentar",
+    "noTables": "No se encontraron tablas ni vistas espaciales en {{database}}.",
+    "filterLabel": "Filtrar tablas",
+    "filterPlaceholder": "esquema.tabla",
+    "tablesLegend": "Tablas espaciales en {{database}}",
+    "view": "Vista",
+    "table": "Tabla",
+    "noSrid": "Sin SRID",
+    "noMatches": "Ninguna tabla coincide con el filtro.",
+    "truncated": "Solo se listan las primeras {{limit}} columnas espaciales, así que puede faltar alguna tabla.",
+    "srsNeeded": "Esta tabla no tiene SRID propio. Introduzca en el siguiente paso el código EPSG de sus coordenadas.",
+    "continue": "Continuar",
+    "back": "Volver a las tablas",
+    "reviewing": "Importando {{table}} desde {{connection}}",
+    "importFailed": "No se pudo iniciar la importación.",
+    "crsHint": "Esta tabla no tiene SRID. Introduzca el código EPSG que usan sus coordenadas.",
+    "alreadyImported": "Ya importado: \"{{title}}\"",
+    "notImportable": "Este nombre tiene caracteres que GeoLens no puede importar."
+  },
+  "capabilitiesFailed": "No se pudo comprobar qué conexiones de base de datos hay disponibles, por lo que puede faltar el origen Base de datos.",
+  "capabilitiesRetry": "Reintentar"
 }

@@ -11,8 +11,9 @@ from typing import Any
 import structlog
 from sqlalchemy import select, text
 
+from app.core.failure_reason import FixedReason
 from app.core.geo import crs_columns
-from app.platform.dataset_origin import set_dataset_origin
+from app.platform.dataset_origin import KEEP, SourceBinding, restamp
 from app.platform.jobs.models import UNPUBLISHED_STORAGE_KEYS_FIELD
 from app.processing.raster.probe import RasterProbeError, inspect_raster
 from app.platform.storage.titiler_url import resolve_current_storage_key
@@ -50,6 +51,14 @@ def _friendly_raster_open_failure_message(original_filename: "str | None") -> st
     )
 
 
+RASTER_MULTIPLE_IMAGES = FixedReason(
+    "The file holds {images} images (TIFF pages, a thumbnail page included, or "
+    "subdatasets), so it was not imported: save each image you need as its own "
+    "file and upload it on its own.",
+    code="raster_multiple_images",
+)
+
+
 def inspect_source_raster(
     file_path: str,
     *,
@@ -58,12 +67,15 @@ def inspect_source_raster(
 ) -> dict:
     """``inspect_raster`` on a staged upload, refusing with a message of ours.
 
-    The refusal lands in ``IngestJob.error_message``, so it names the upload
-    by ``original_filename`` alone: never the staging path, and nothing the
+    Refuses a file that holds more than one image. A refusal lands in
+    ``IngestJob.error_message``, so it names the upload by
+    ``original_filename`` alone: never the staging path, and nothing the
     probe read.
     """
     try:
-        return inspect_raster(file_path, expected_compression=expected_compression)
+        inspection = inspect_raster(
+            file_path, expected_compression=expected_compression
+        )
     except RasterProbeError as exc:
         structlog.get_logger().warning(
             "raster source probe failed",
@@ -75,6 +87,12 @@ def inspect_source_raster(
                 _friendly_raster_open_failure_message(original_filename)
             ) from None
         raise ValueError(str(exc)) from None
+    # GDAL opens only the first image, and a lossless conversion lets the
+    # upload be deleted, so importing would silently drop the rest.
+    images = inspection["metadata"].get("subdataset_count", 0)
+    if images > 1:
+        raise ValueError(RASTER_MULTIPLE_IMAGES.fill(images=images))
+    return inspection
 
 
 def _is_manifest_vrt_job(job: Any) -> bool:
@@ -196,7 +214,6 @@ async def create_raster_dataset(
         **({"id": dataset_id} if dataset_id is not None else {}),
         record_id=record.id,
         table_name=table_name,
-        source_format="geotiff",
         source_filename=source_filename,
         srid=meta.get("epsg"),
         # The SRID the uploaded file declared, which under a `srid_override`
@@ -212,8 +229,13 @@ async def create_raster_dataset(
     # the origin is the uploaded file with no remote URI. file_hash is the
     # caller's source_sha256, as in the replace tail's call in
     # tasks_raster_swap.py.
-    set_dataset_origin(
-        dataset, "upload", filename=source_filename, file_hash=source_sha256
+    restamp(
+        dataset,
+        SourceBinding.upload(
+            "geotiff", filename=source_filename, file_hash=source_sha256
+        ),
+        contacted_at=None,
+        refreshed_at=KEEP,
     )
     session.add(dataset)
     await session.flush()

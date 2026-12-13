@@ -1,5 +1,6 @@
 {
   "appName": "Catálogo Geoespacial Cuenca Río Caroní",
+  "institutionLogoAlt": "Ministerium der Volksmacht für Ökosozialismus",
   "pwaInstall": {
     "title": "Geodatenkatalog installieren",
     "description": "Fügen Sie die App Ihrem Mobilgerät oder Desktop hinzu, um den Katalog direkt zu öffnen.",
@@ -20,6 +21,10 @@
   "cancel": "Abbrechen",
   "delete": "Löschen",
   "confirm": "Bestätigen",
+  "newVersion": {
+    "message": "Diese Website wurde aktualisiert. Laden Sie die Seite neu, um die neue Version zu verwenden.",
+    "reload": "Neu laden"
+  },
   "close": "Schließen",
   "search": "Suche",
   "back": "Zurück",
@@ -53,6 +58,10 @@
     "created": {
       "label": "Erstellt",
       "title": "In GeoLens als bearbeitbare Ebene erstellt"
+    },
+    "database": {
+      "label": "Datenbank",
+      "title": "Aus einer Datenbankverbindung importierte Kopie. Aktualisieren Sie sie, um neuere Daten abzurufen"
     }
   },
   "sourceState": {
@@ -160,12 +169,17 @@
     "jobFailureBackfillSettleFailed": "Der Einbettungs-Backfill konnte sein Ergebnis nicht speichern. Details finden Sie in den Serverprotokollen.",
     "jobFailureBackfillStartFailed": "Der Einbettungs-Backfill konnte nicht starten. Es wurde nichts geändert; führen Sie ihn erneut aus.",
     "jobFailureBackfillWorkerShutdown": "Der Einbettungs-Backfill wurde durch das Beenden eines Workers abgebrochen. Bereits erreichte Datensätze haben ihre neuen Vektoren, der Rest ist unverändert; führen Sie ihn erneut aus, um den Rest abzuschließen.",
-    "jobFailureDatasetDeleted": "Der Datensatz wurde gelöscht, während dieser Auftrag lief.",
+    "jobFailureDatasetDeleted": "Der Datensatz wurde gelöscht, bevor dieser Auftrag abgeschlossen war.",
     "jobFailureDispatchInterrupted": "Das Verteilen der Ebenen wurde unterbrochen, bevor eine Ebene eingereiht wurde. Laden Sie die Datei erneut hoch, um ihre Ebenen zu importieren.",
+    "jobFailureDuplicateSource": "Diese Quelle wurde bereits als anderer Datensatz importiert. Aktualisieren Sie stattdessen diesen Datensatz.",
     "jobFailureMissingCrs": "CRS fehlt: Es wurde kein Koordinatensystem erkannt. Stellen Sie sicher, dass die Datei CRS-Informationen enthält (z. B. eine .prj-Datei bei Shapefiles).",
+    "jobFailureMissingCrsDatabase": "CRS fehlt: Die Geometrien der Tabelle haben keine SRID (SRID 0), oder die Tabelle enthält keine Zeilen oder nur leere Geometrien. Importieren Sie sie erneut und wählen Sie ihr Koordinatensystem.",
     "jobFailureMissingCrsRaster": "CRS fehlt: Das Raster hat kein Koordinatenreferenzsystem. Geben Sie beim Import eine CRS-Überschreibung (EPSG-Code) an.",
     "jobFailureMissingCrsReupload": "CRS fehlt: Es wurde kein Koordinatensystem erkannt. Stellen Sie sicher, dass die Datei CRS-Informationen enthält (z. B. eine .prj-Datei bei Shapefiles), oder geben Sie eine SRID-Überschreibung an.",
+    "jobFailureMixedSridDatabase": "Die Geometrien der Tabelle verwenden mehr als eine SRID, daher beschreibt kein einzelnes Koordinatensystem sie. Geben Sie ihnen in einer Ansicht eine einzige SRID und importieren Sie diese.",
+    "jobFailurePublicVisibilityRestricted": "Öffentliche Sichtbarkeit ist auf dieser Instanz Administratoren vorbehalten, daher hat dieser Auftrag nichts geändert. Wählen Sie eine engere Sichtbarkeit oder bitten Sie einen Administrator, diesen Inhalt öffentlich zu machen.",
     "jobFailureRefreshAbandoned": "Die Aktualisierungsaufgabe wurde nie von einem Worker übernommen, oder der Worker ist verschwunden, bevor er ein Ergebnis melden konnte.",
+    "jobFailureRefreshOriginUnsupported": "Diese Aktualisierung wurde nicht gestartet: Nur Dienst-Datensätze werden auf diese Weise aktualisiert.",
     "jobFailureReviewRequired": "Dieser Austausch ändert den Datensatz auf eine Weise, die geprüft werden muss, und wurde daher nicht veröffentlicht. Prüfen Sie die Änderungen auf der Registerkarte „Quellen“ des Datensatzes und akzeptieren Sie sie dort.",
     "jobFailureScheduledClaimExpired": "Die geplante Aktualisierung wurde nicht vor ihrer Frist übernommen.",
     "jobFailureScheduledExecutionTimeout": "Die zugelassene Aktualisierung hat ihr Ausführungszeitlimit überschritten.",
@@ -204,14 +218,18 @@
     "analysisMaskPolygonRequired": "Die Zuschneidemaske muss eine Polygon-Ebene sein.",
     "datasetUnpublishBlockedByMaps": "Diese Karten teilen den Datensatz mit einem Publikum, das ihn verlieren würde, wenn seine Veröffentlichung aufgehoben wird: {{maps}}. Entfernen Sie dort den Layer oder schränken Sie zuerst diese Karten ein.",
     "datasetVisibilityBlockedByMaps": "Diese Karten teilen den Datensatz mit einem Publikum, das ihn verlieren würde: {{maps}}. Entfernen Sie dort den Layer oder schränken Sie zuerst diese Karten ein.",
+    "datasetDeleteBlockedByMaps": "Diese Karten teilen den Datensatz mit einem Publikum, das ihn verlieren würde, wenn er gelöscht wird: {{maps}}. Entfernen Sie dort den Layer oder beenden Sie zuerst die Freigabe dieser Karten.",
     "workflowTransitionDeniedNoneAllowed": "Dieser Datensatz kann im Veröffentlichungs-Workflow nicht von „{{from}}“ zu „{{to}}“ wechseln, und für Sie ist kein anderer Schritt offen. Wenden Sie sich an eine Prüfperson oder einen Administrator mit der nötigen Rolle.",
+    "publicationStatusChanged": "Jemand anderes hat den Veröffentlichungsstatus dieses Datensatzes geändert, während Ihre Änderung gespeichert wurde. Laden Sie den Datensatz neu und versuchen Sie es erneut.",
     "workflowTransitionDenied": "Dieser Datensatz kann im Veröffentlichungs-Workflow nicht von „{{from}}“ zu „{{to}}“ wechseln. Für Sie offene Schritte von hier aus: {{allowed}}.",
     "analysisUnknownDissolveColumn": "Die Spalte „{{column}}“ existiert in diesem Datensatz nicht. Wähle ein anderes Gruppierungsfeld.",
     "columnsNeedRefresh": "Die Spalten {{columns}} gibt es in der Tabelle, GeoLens kennt sie aber noch nicht. Aktualisiere den Datensatz und versuche es dann erneut.",
     "corsWildcardNotAllowed": "Platzhalter-Ursprünge werden nicht akzeptiert. Anfragen mit Anmeldedaten erfordern jeden Ursprung vollständig, zum Beispiel https://example.com.",
     "embedDomainLockUnenforceable": "Diese Installation kann eine Domain-Sperre noch nicht durchsetzen: Ihre öffentliche App-URL ist auf {{resolved}} gesetzt, aufgerufen wurde sie aber über {{origin}}. Eine Einbettung lädt die Karte über GeoLens selbst, die Sperre würde also jeden Betrachter aussperren. Setze PUBLIC_APP_URL auf {{origin}} und erstelle das Token erneut.",
     "duplicateSource": "Ein Datensatz aus dieser Quelle ist bereits registriert ({{title}}).",
+    "duplicateSourceImporting": "Diese Quelle wird bereits importiert. Warten Sie, bis dieser Import abgeschlossen ist, und aktualisieren Sie dann den Datensatz, den er erstellt.",
     "refreshDatasetBusy": "Für diesen Datensatz läuft bereits eine Aktualisierung. Warten Sie, bis sie abgeschlossen ist, und versuchen Sie es erneut.",
+    "datasetRunBusy": "Für diesen Datensatz läuft bereits eine andere Aktualisierung, ein Ersetzen oder eine Wiederherstellung. Warten Sie, bis der Vorgang abgeschlossen ist, und versuchen Sie es erneut.",
     "refreshReviewSuperseded": "Der Datensatz hat sich geändert, nachdem diese Ersetzung zurückgehalten wurde. Laden Sie die Datei erneut hoch.",
     "refreshOriginChanged": "Die Quelle dieses Datensatzes hat sich geändert, während die Aktualisierung in der Warteschlange war. Prüfen Sie die Quelle und versuchen Sie es erneut.",
     "refreshOriginUnavailable": "Die Quellbindung dieses Datensatzes ist unvollständig und kann daher nicht automatisch aktualisiert werden. Importieren oder registrieren Sie die Quelle erneut, um dies zu beheben.",
@@ -230,10 +248,39 @@
     "refreshServiceTokenRequired": "Die Quelle dieses Datensatzes benötigt eine Dienst-Anmeldeinformation zur Aktualisierung. Geben Sie unten eine an, um fortzufahren.",
     "refreshSourceUrlBlocked": "Die gespeicherte Quell-URL dieses Datensatzes hat eine Sicherheitsprüfung nicht bestanden und kann nicht automatisch aktualisiert werden. Wenden Sie sich an einen Administrator.",
     "reuploadGeometryLoss": "Diese Ersetzung enthält keine Geometrie, dieser Datensatz speichert jedoch Geometrie, daher wurde nichts geändert. Importieren Sie die Datei als neuen Datensatz.",
+    "reuploadGeometryColumnsMissing": "Dieser Ersetzung fehlen die Spalten, aus denen die Geometrie dieses Datensatzes erstellt wird ({{columns}}), daher wurde nichts geändert. Fügen Sie sie der Datei hinzu oder importieren Sie die Datei als neuen Datensatz.",
+    "jobFailureGeometryXyNotNumeric": "{{rows}} Zeile(n) haben X- oder Y-Werte, die keine Zahlen sind, daher konnten die Punkte nicht erstellt werden.",
+    "jobFailureGeometryXyOutsideWgs84": "{{rows}} Zeile(n) haben X/Y-Koordinaten außerhalb der Längen- und Breitengradbereiche (EPSG:4326). Prüfen Sie die Spalten oder geben Sie das Koordinatensystem der Werte an.",
+    "jobFailureGeometryXyNotFinite": "{{rows}} Zeile(n) haben X/Y-Koordinaten, die keine endlichen Zahlen sind.",
+    "jobFailureGeometryWktInvalidWgs84": "{{rows}} Zeile(n) haben ungültige WKT-Geometrie oder Koordinaten außerhalb der Längen- und Breitengradbereiche (EPSG:4326).",
+    "jobFailureGeometryWktInvalid": "{{rows}} Zeile(n) haben ungültige WKT-Geometrie oder Koordinaten, die keine endlichen Zahlen sind.",
+    "jobFailureGeometryWktMalformed": "Die WKT-Spalte enthält Text, der keine gültige Geometrie ist.",
+    "jobFailureGeometryWktMixedDimensions": "Die WKT-Spalte mischt Koordinatendimensionen ({{dimensions}}), daher wurde keine Geometrie erstellt. Geben Sie allen Zeilen dieselben Dimensionen.",
+    "jobFailureRasterMultipleImages": "Die Datei enthält {{images}} Bilder (TIFF-Seiten, eine Vorschauseite eingeschlossen, oder Unterdatensätze) und wurde daher nicht importiert: Speichern Sie jedes benötigte Bild als eigene Datei und laden Sie es einzeln hoch.",
+    "jobFailureArcgisLayerTooLarge": "Der ArcGIS-Layer meldet {{count}} Features, mehr als ein Import aufnehmen kann ({{limit}}).",
+    "jobFailureVrtMemberCrsDiffers": "Das VRT wurde nicht erstellt: Mitglied {{first}} hat ein anderes Koordinatenreferenzsystem als diese Mitglieder: {{members}}.",
+    "jobFailureVrtMemberBandCountDiffers": "Das VRT wurde nicht erstellt: Mitglied {{first}} hat eine andere Anzahl von Bändern als diese Mitglieder: {{members}}.",
+    "jobFailureVrtMemberDataTypeDiffers": "Das VRT wurde nicht erstellt: Mitglied {{first}} hat einen anderen Banddatentyp als diese Mitglieder: {{members}}.",
+    "jobFailureVrtMemberColorInterpretationDiffers": "Das VRT wurde nicht erstellt: Mitglied {{first}} hat eine andere Farbinterpretation der Bänder als diese Mitglieder: {{members}}.",
+    "jobFailureVrtMemberColorTableDiffers": "Das VRT wurde nicht erstellt: Mitglied {{first}} hat eine andere Farbtabelle als diese Mitglieder: {{members}}.",
+    "jobFailureVrtMemberNotNorthUp": "Das VRT wurde nicht erstellt: Diese Mitglieder sind nicht nach Norden ausgerichtet und ohne Drehung georeferenziert, wie es jedes Mitglied eines Mosaiks sein muss: {{members}}.",
+    "jobFailureVrtMemberUnreadable": "Das VRT wurde nicht erstellt: Diese Mitglieder konnten nicht geöffnet werden: {{members}}.",
+    "jobFailureVrtMemberBelowOnePixel": "Das VRT wurde nicht erstellt: Diese Mitglieder würden ausgelassen, da ein Mitglied, das bei der gewählten Auflösung kleiner als ein Pixel ist, wegfällt: {{members}}.",
+    "jobFailureVrtMemberRejected": "Das VRT wurde nicht erstellt: Diese Mitglieder lassen sich nicht mit Mitglied {{first}} kombinieren: {{members}}.",
+    "jobFailureGeometryColumnsNotFound": "Die Datei hat keine Spalte namens {{columns}}, daher wurde keine Geometrie erstellt. Wählen Sie Spalten, die die Datei enthält.",
     "serviceLayerNoFeatures": "Diese Ebene enthält keine Features (Gruppen-, Raster-, Annotations-, Topologie- oder Versorgungsnetz-Ebene). Importieren Sie stattdessen eine ihrer Feature-Ebenen oder Tabellen.",
     "serviceGeometryUnsupported": "Diese Ebene enthält Multipatch-Geometrie, die nicht importiert werden kann. Veröffentlichen Sie sie als Feature-Ebene mit einem anderen Geometrietyp.",
+    "serviceAuthRefused": "Der Dienst hat die Anmeldeinformation abgelehnt, während GeoLens diese Sammlung gelesen hat. Prüfen Sie, ob das Token gültig und nicht abgelaufen ist, und versuchen Sie es erneut.",
+    "serviceAnsweredError": "Der Dienst hat statt der Features dieser Sammlung mit einem Fehler geantwortet. Prüfen Sie die Sammlung und die Anfrage und versuchen Sie es erneut.",
+    "serviceEmptyPage": "Der Dienst hat für diese Sammlung eine leere Seite zurückgegeben. Versuchen Sie es in einigen Minuten erneut.",
+    "jobFailureArcgisWfsCountUnavailable": "Die Features dieses ArcGIS-WFS konnten nicht gezählt werden, daher wurde nichts importiert. Versuchen Sie es in einigen Minuten erneut oder importieren Sie die FeatureServer- oder OGC-API-Features-URL der Ebene.",
+    "jobFailureArcgisWfsRepeated": "Der ArcGIS-WFS hat dieselben Features mehrfach zurückgegeben, daher wurde nichts importiert. Importieren Sie stattdessen die FeatureServer- oder OGC-API-Features-URL der Ebene.",
+    "jobFailureArcgisWfsShort": "Der ArcGIS-WFS hat weniger Features zurückgegeben, als die Ebene enthält, daher wurde nichts importiert. Importieren Sie stattdessen die FeatureServer- oder OGC-API-Features-URL der Ebene.",
+    "jobFailureWfsShort": "Der WFS hat weniger Features zurückgegeben, als die Ebene enthält, daher wurde nichts importiert.",
+    "jobFailureSourceCountMismatch": "Die Aktualisierung hat eine andere Anzahl von Features gelesen, als die Quelle angibt, daher wurde nichts veröffentlicht.",
     "reuploadOriginChanged": "Die Quelle dieses Datensatzes hat sich geändert, während die Ersetzung vorbereitet wurde, daher wurde nichts in die Warteschlange gestellt. Prüfen Sie die Quelle des Datensatzes, bevor Sie seine Daten ersetzen.",
     "reuploadPointCloudUnsupported": "Punktwolken-Datensätze können nicht durch erneutes Hochladen ersetzt werden. Laden Sie die neue Punktwolke als neuen Datensatz hoch.",
+    "reuploadRegisteredTableUnsupported": "Dieser Datensatz liest eine aus der Datenbank registrierte Tabelle, daher können seine Daten nicht aus einer Datei oder einem Dienst ersetzt werden. Ändern Sie die Daten in dieser Tabelle, oder fügen Sie die neuen Daten als neuen Datensatz hinzu.",
     "reuploadTilesetUnsupported": "3D-Tiles-Datensätze können nicht durch erneutes Hochladen ersetzt werden. Laden Sie das neue Tileset als neuen Datensatz hoch.",
     "reuploadUnsupported": "Datensätze dieses Typs können nicht durch erneutes Hochladen ersetzt werden. Laden Sie die neuen Daten als neuen Datensatz hoch.",
     "unknownLayers": "Diese Layer wurden in der hochgeladenen Datei nicht gefunden: {{layers}}.",
@@ -246,8 +293,10 @@
     "uploadFileSizeExceeded": "Die Datei ({{size_mb}} MB) überschreitet das zulässige Maximum ({{limit_mb}} MB).",
     "uploadFileSizeLimitExceeded": "Die Datei überschreitet die zulässige Höchstgröße ({{limit_mb}} MB).",
     "uploadServicePreviewFailed": "Die Vorschau der Remote-Ebene ist fehlgeschlagen. Der Dienst ist möglicherweise nicht verfügbar oder das Ebenenformat wird nicht unterstützt.",
+    "uploadServicePreviewTimeout": "Die Vorschau der Ebene hat zu lange gedauert. Der Dienst hat geantwortet, aber die ersten Objekte der Ebene nicht rechtzeitig geliefert.",
     "uploadPreviewFailed": "Die Datei kann nicht in der Vorschau angezeigt werden. Sie ist möglicherweise beschädigt oder nicht unterstützt.",
     "uploadRasterPreviewFailed": "Die Rasterdatei kann nicht in der Vorschau angezeigt werden. Sie ist möglicherweise beschädigt oder nicht unterstützt.",
+    "uploadRasterTooLarge": "Das Raster ist unkomprimiert {{size_mb}} MB groß, berechnet aus seiner angegebenen Breite, Höhe, Bandanzahl und seinem Datentyp, und damit größer als die {{limit_mb}} MB, die dieser Server akzeptiert. Es wurde daher nicht importiert.",
     "uploadFilenameControlCharacters": "Der Dateiname enthält nicht zulässige Steuerzeichen.",
     "uploadFilenameMissingExtension": "Aus der URL konnte kein Dateiname mit Erweiterung ermittelt werden. Geben Sie einen Dateinamen explizit an.",
     "uploadIngestCellLimitExceeded": "Die Datei hat {{cells}} Zellen, mehr als das Limit von {{limit}} Zellen. Teilen Sie die Datei auf oder entfernen Sie nicht benötigte Spalten.",
@@ -316,6 +365,8 @@
     "validationLessThanOrEqual": "{{field}} darf höchstens {{limit}} sein.",
     "validationInvalidChoice": "Wählen Sie einen gültigen Wert für {{field}}.",
     "validationUrlSchemeInvalid": "{{field}} muss eine http- oder https-Adresse sein.",
+    "validationUrlCredentialToken": "Entfernen Sie die Zugangsdaten aus der URL und fügen Sie sie stattdessen in das Token-Feld ein.",
+    "validationUrlCredentialStac": "Entfernen Sie die Zugangsdaten aus der URL; diese Quelle kann nicht über eine URL mit Zugangsdaten importiert werden.",
     "datasetNotFound": "Datensatz nicht gefunden",
     "collectionNotFound": "Sammlung nicht gefunden",
     "mapNotFound": "Karte nicht gefunden",
@@ -405,7 +456,9 @@
     "storyVisibilityUnsupported": "Storys können mit dieser Sichtbarkeit noch nicht veröffentlicht werden.",
     "dashboardTooNew": "Dieses Dashboard wurde mit einer neueren GeoLens-Version gespeichert und kann hier nicht geändert werden.",
     "dashboardTooManyWidgets": "Ein Dashboard enthält höchstens 50 Widgets. Entfernen Sie vor dem Speichern einige.",
+    "dashboardLayerMoveRefused": "Das Dashboard dieser Karte enthält Widgets, die diese GeoLens-Version nicht lesen kann. Daher kann dieser Layer nicht zu einem Datensatz wechseln, der breiter geteilt ist als der aktuelle. Entfernen Sie die Widgets des Layers in der GeoLens-Version, die sie hinzugefügt hat, oder belassen Sie den Layer bei seinem Datensatz.",
     "dashboardWidgetsRefused": "Einige Dashboard-Widgets nutzen Layer, die nicht auf dieser Karte liegen oder die Sie nicht lesen können. Entfernen Sie sie oder wählen Sie andere Layer.",
+    "dashboardWidgetFilterRefused": "Der Filter eines Dashboard-Widgets lässt sich auf seinen Layer nicht anwenden: Der Server hat eine seiner Bedingungen abgelehnt, oder er ist zusammen mit dem Filter des Layers zu groß. Prüfen Sie ihn im Bereich Dashboard.",
     "storyImageUnreadable": "Die Datei ist kein lesbares Bild.",
     "storyImageTooLarge": "Dieses Bild ist zu groß. Laden Sie eine Datei unter 50 MB mit weniger Pixeln hoch.",
     "storyImageUnsupported": "Nur PNG-, JPEG- und WebP-Bilder können hochgeladen werden.",
@@ -414,7 +467,12 @@
     "storyAssetLimit": "Diese Story enthält bereits die maximale Anzahl an Bildern: 200 oder insgesamt 250 MB.",
     "storyAssetOwnerLimit": "Ihre Storys enthalten bereits so viel Bildspeicher, wie ein Admin erlaubt. Entfernen Sie Bilder aus Ihren Storys oder bitten Sie einen Admin, das Limit zu erhöhen.",
     "storyAssetsNotFound": "Einige Bilder dieser Story wurden nicht gefunden. Entfernen Sie diese Bildblöcke und speichern Sie erneut.",
-    "storyFrameHostNotAllowed": "Einige Einbettungen oder Videos verwenden eine Website, die kein Admin freigegeben hat. Korrigieren oder entfernen Sie sie und versuchen Sie es erneut."
+    "storyFrameHostNotAllowed": "Einige Einbettungen oder Videos verwenden eine Website, die kein Admin freigegeben hat. Korrigieren oder entfernen Sie sie und versuchen Sie es erneut.",
+    "databaseConnectionMissing": "Die Datenbankverbindung {{connection}} ist nicht mehr konfiguriert. Bitten Sie eine Administration, sie wiederherzustellen.",
+    "passwordChangeRequired": "Wählen Sie ein neues Passwort, bevor Sie fortfahren.",
+    "passwordChangeThrottled": "Zu viele falsche aktuelle Passwörter für dieses Konto. Warten Sie eine Weile und versuchen Sie es dann erneut.",
+    "currentPasswordIncorrect": "Das aktuelle Passwort ist falsch.",
+    "passwordUnchanged": "Wählen Sie ein neues Passwort, das sich vom aktuellen unterscheidet."
   },
   "settings": {
     "apiKeys": {
@@ -447,6 +505,7 @@
     }
   },
   "footer": {
+    "projectCaroni": "Catálogo de Datos Geoespaciales | Proyecto Caroní",
     "poweredBy": "Betrieben mit GeoLens",
     "community": "Community",
     "docs": "Dokumentation",
@@ -477,9 +536,9 @@
       "other": "Sonstige",
       "sampled": "Bei dieser Zoomstufe wird nur eine Stichprobe angezeigt. Zoomen Sie hinein, um alle Objekte zu sehen.",
       "cluster": {
-        "server": "Server-Cluster",
-        "bounded": "Begrenzter Cluster",
-        "fallback": "Punkt-Fallback",
+        "server": "Beim Herauszoomen zu Clustern zusammengefasst",
+        "bounded": "Beim Herauszoomen zu Clustern zusammengefasst",
+        "fallback": "Als einzelne Punkte dargestellt",
         "pointsPerCluster": "Punkte pro Cluster"
       },
       "geometry": {
@@ -558,6 +617,7 @@
     "linkRecovery": "Bitten Sie den Kartenbesitzer um einen neuen Freigabelink, wenn Sie noch Zugriff benötigen.",
     "mapError": "Kachelfehler — einige Ebenen werden möglicherweise nicht korrekt angezeigt.",
     "openMaps": "Karten öffnen",
+    "opensInNewTab": "(öffnet in einem neuen Tab)",
     "signIn": "Anmelden",
     "tokenError": "Kartenebenentokens konnten nicht geladen werden — einige Ebenen werden möglicherweise nicht angezeigt.",
     "ai": {
@@ -584,7 +644,8 @@
     },
     "anonMapRecovery": "Diese Karte ist möglicherweise privat. Melden Sie sich an, um zu prüfen, ob Ihr Konto sie öffnen kann.",
     "map": {
-      "ariaLabel": "Kartenansicht"
+      "ariaLabel": "Kartenansicht",
+      "bookmarks": "Lesezeichen"
     }
   },
   "maps": {
@@ -769,6 +830,12 @@
       "confirmDescription": "Dies ersetzt alle aktuellen Einstellungen und kann nicht rückgängig gemacht werden. Geben Sie {{keyword}} zur Bestätigung ein."
     }
   },
+  "framedRoute": {
+    "title": "Diese Seite wird außerhalb der Einbettung geöffnet",
+    "description": "Sie kann nicht in einer eingebetteten Karte oder Story angezeigt werden.",
+    "open": "Seite öffnen",
+    "back": "Zurück zur Einbettung"
+  },
   "notFound": {
     "title": "Seite nicht gefunden",
     "description": "Die gesuchte Seite existiert nicht oder wurde verschoben.",
@@ -785,11 +852,13 @@
     "maps": "Karten",
     "collections": "Sammlungen",
     "dataset": "Datensatz",
+    "datasetNotFound": "Datensatz nicht gefunden",
     "collection": "Sammlung",
     "mapBuilder": "Karten-Editor",
     "notFound": "Seite nicht gefunden",
     "sharedMap": "Geteilte Karte",
     "map": "Karte",
+    "mapNotFound": "Karte nicht gefunden",
     "adminOverview": "Admin-Übersicht",
     "adminUsers": "Admin-Benutzer",
     "adminJobs": "Admin-Aufträge",
@@ -800,7 +869,8 @@
     "verifyEmail": "E-Mail bestätigen",
     "signingIn": "Anmeldung läuft",
     "trustBrowser": "Diesen Browser merken",
-    "adminGroups": "Admin-Gruppen"
+    "adminGroups": "Admin-Gruppen",
+    "changePassword": "Neues Passwort wählen"
   },
   "sidebar": {
     "title": "Seitenleiste",
@@ -881,6 +951,9 @@
     "zoomOut": "Verkleinern",
     "terrainEnable": "3D-Gelände aktivieren",
     "terrainDisable": "3D-Gelände deaktivieren",
+    "cooperativeGesturesWindows": "Mit Strg + Scrollen zoomen Sie die Karte",
+    "cooperativeGesturesMac": "Mit ⌘ + Scrollen zoomen Sie die Karte",
+    "cooperativeGesturesMobile": "Mit zwei Fingern verschieben Sie die Karte",
     "title": "Karte"
   }
 }

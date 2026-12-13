@@ -643,6 +643,244 @@ async def test_a_later_attempt_does_not_overwrite_another_writers_edit(
     assert await _stored_name(test_db_session, admin_dataset) == "theirs"
 
 
+@pytest.fixture
+async def view_dataset(client: AsyncClient, admin_auth_header, test_db_session):
+    """A dataset registered on an updatable view of a table with unique ids."""
+    admin_id = await get_user_id(test_db_session, "admin")
+    base = f"idem_base_{uuid.uuid4().hex[:8]}"
+    view = f"idem_view_{uuid.uuid4().hex[:8]}"
+    dataset = await create_dataset(
+        test_db_session,
+        created_by=admin_id,
+        table_name=view,
+        record_type="vector_dataset",
+        geometry_type="Point",
+        feature_count=0,
+        column_info=[{"name": "name", "type": "character varying"}],
+    )
+    await _create_point_table(test_db_session, base)
+    await test_db_session.execute(
+        text(f'CREATE VIEW "data"."{view}" AS SELECT * FROM "data"."{base}"')
+    )
+    await test_db_session.commit()
+    yield dataset
+    await test_db_session.execute(
+        text("DELETE FROM catalog.feature_create_keys WHERE dataset_id = :id"),
+        {"id": dataset.id},
+    )
+    await test_db_session.execute(text(f'DROP VIEW IF EXISTS "data"."{view}"'))
+    await test_db_session.execute(text(f'DROP TABLE IF EXISTS "data"."{base}"'))
+    await test_db_session.commit()
+
+
+async def test_a_keyed_create_on_a_view_repeats_and_applies_a_later_attempt(
+    client: AsyncClient, admin_auth_header, view_dataset, test_db_session
+):
+    sketch = uuid.uuid4().hex
+    created = await _create(client, view_dataset, admin_auth_header, sketch, attempt=1)
+    same = await _create(client, view_dataset, admin_auth_header, sketch, attempt=1)
+    later = await _create(
+        client,
+        view_dataset,
+        admin_auth_header,
+        sketch,
+        attempt=2,
+        properties={"name": "edited"},
+    )
+
+    assert created.status_code == 201, created.text
+    assert same.status_code == 201, same.text
+    assert same.json()["id"] == created.json()["id"]
+    assert later.status_code == 201, later.text
+    assert later.json()["properties"]["name"] == "edited"
+    assert await _row_count(test_db_session, view_dataset) == 1
+    assert await _stored_name(test_db_session, view_dataset) == "edited"
+
+
+async def test_a_later_attempt_on_a_view_does_not_overwrite_another_writers_edit(
+    client: AsyncClient, admin_auth_header, view_dataset, test_db_session
+):
+    sketch = uuid.uuid4().hex
+    created = await _create(client, view_dataset, admin_auth_header, sketch, attempt=1)
+    await _patch_name(
+        client, view_dataset, admin_auth_header, created.json()["id"], "theirs"
+    )
+
+    refused = await _create(
+        client,
+        view_dataset,
+        admin_auth_header,
+        sketch,
+        attempt=2,
+        properties={"name": "edited"},
+    )
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "feature_changed"
+    assert await _stored_name(test_db_session, view_dataset) == "theirs"
+
+
+@pytest.fixture(params=["foreign-table", "foreign-partition"])
+async def foreign_dataset(
+    request, client: AsyncClient, admin_auth_header, test_db_session
+):
+    """A dataset whose rows a postgres_fdw foreign table reads from this database.
+
+    The dataset names the foreign table itself, or a partitioned table whose
+    one partition it is.
+    """
+    session = test_db_session
+    try:
+        async with session.begin_nested():
+            await session.execute(text("CREATE EXTENSION IF NOT EXISTS postgres_fdw"))
+    except Exception as exc:  # broad: the extension or the privilege may be missing
+        pytest.skip(f"postgres_fdw is not available: {type(exc).__name__}")
+    admin_id = await get_user_id(session, "admin")
+    base = f"idem_remote_{uuid.uuid4().hex[:8]}"
+    foreign = f"idem_foreign_{uuid.uuid4().hex[:8]}"
+    server = f"{foreign}_srv"
+    parted = request.param == "foreign-partition"
+    table = f"idem_parted_{uuid.uuid4().hex[:8]}" if parted else foreign
+    dataset = await create_dataset(
+        session,
+        created_by=admin_id,
+        table_name=table,
+        record_type="vector_dataset",
+        geometry_type="Point",
+        feature_count=0,
+        column_info=[{"name": "name", "type": "character varying"}],
+    )
+    await _create_point_table(session, base)
+    port = await session.scalar(text("SELECT current_setting('port')"))
+    database = await session.scalar(text("SELECT current_database()"))
+    user = await session.scalar(text("SELECT current_user"))
+    await session.execute(
+        text(
+            f"CREATE SERVER {server} FOREIGN DATA WRAPPER postgres_fdw "
+            f"OPTIONS (host 'localhost', port '{port}', dbname '{database}')"
+        )
+    )
+    await session.execute(
+        text(
+            f"CREATE USER MAPPING FOR CURRENT_USER SERVER {server} OPTIONS (user '{user}')"
+        )
+    )
+    # postgres_fdw sends no remote default, so the id comes from the base
+    # table's sequence here.
+    columns = (
+        f'gid integer DEFAULT nextval(\'"data"."{base}_gid_seq"\'), '
+        "geom geometry(Point, 4326), geom_4326 geometry(Point, 4326), name text"
+    )
+    remote = f"SERVER {server} OPTIONS (schema_name 'data', table_name '{base}')"
+    if parted:
+        await session.execute(
+            text(f'CREATE TABLE "data"."{table}" ({columns}) PARTITION BY RANGE (gid)')
+        )
+        await session.execute(
+            text(
+                f'CREATE FOREIGN TABLE "data"."{foreign}" PARTITION OF '
+                f'"data"."{table}" FOR VALUES FROM (MINVALUE) TO (MAXVALUE) {remote}'
+            )
+        )
+    else:
+        await session.execute(
+            text(f'CREATE FOREIGN TABLE "data"."{foreign}" ({columns}) {remote}')
+        )
+    await session.commit()
+    dataset_id = dataset.id
+    yield dataset
+    await session.rollback()
+    await session.execute(
+        text("DELETE FROM catalog.feature_create_keys WHERE dataset_id = :id"),
+        {"id": dataset_id},
+    )
+    await session.execute(text(f"DROP SERVER IF EXISTS {server} CASCADE"))
+    if parted:
+        await session.execute(text(f'DROP TABLE IF EXISTS "data"."{table}"'))
+    await session.execute(text(f'DROP TABLE IF EXISTS "data"."{base}"'))
+    await session.commit()
+
+
+async def test_a_later_attempt_on_a_foreign_table_does_not_overwrite_another_writers_edit(
+    client: AsyncClient, admin_auth_header, foreign_dataset, test_db_session
+):
+    """A row read through a foreign table carries xmin 0, so its version is read from the row."""
+    sketch = uuid.uuid4().hex
+    created = await _create(
+        client, foreign_dataset, admin_auth_header, sketch, attempt=1
+    )
+    assert created.status_code == 201, created.text
+    same = await _create(client, foreign_dataset, admin_auth_header, sketch, attempt=2)
+    assert same.status_code == 201, same.text
+    await _patch_name(
+        client, foreign_dataset, admin_auth_header, created.json()["id"], "theirs"
+    )
+
+    refused = await _create(
+        client,
+        foreign_dataset,
+        admin_auth_header,
+        sketch,
+        attempt=3,
+        properties={"name": "edited"},
+    )
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "feature_changed"
+    assert await _row_count(test_db_session, foreign_dataset) == 1
+    assert await _stored_name(test_db_session, foreign_dataset) == "theirs"
+
+
+async def test_a_row_version_is_negative_on_a_view_and_xmin_on_a_table(
+    view_dataset, admin_dataset, test_db_session
+):
+    """The two kinds never share a value, so a stored one can't match the other's."""
+    from app.modules.catalog.features.idempotency import current_row_version
+
+    for dataset in (view_dataset, admin_dataset):
+        await test_db_session.execute(
+            text(
+                f'INSERT INTO "data"."{dataset.table_name}" (gid, name) VALUES (1, \'a\')'
+            )
+        )
+    on_view = await current_row_version(test_db_session, view_dataset.table_name, 1)
+    on_table = await current_row_version(test_db_session, admin_dataset.table_name, 1)
+    xmin = await test_db_session.scalar(
+        text(f'SELECT xmin::text::bigint FROM "data"."{admin_dataset.table_name}"')
+    )
+
+    assert on_view < 0
+    assert on_table == xmin >= 0
+
+
+async def test_a_views_row_version_covers_every_column_when_one_is_named_t(
+    test_db_session,
+):
+    from app.modules.catalog.features.idempotency import current_row_version
+
+    base = f"idem_tcol_{uuid.uuid4().hex[:8]}"
+    view = f"idem_tview_{uuid.uuid4().hex[:8]}"
+    await test_db_session.execute(
+        text(f'CREATE TABLE "data"."{base}" (gid int PRIMARY KEY, name text, t text)')
+    )
+    await test_db_session.execute(
+        text(f'CREATE VIEW "data"."{view}" AS SELECT * FROM "data"."{base}"')
+    )
+    try:
+        await test_db_session.execute(
+            text(f"INSERT INTO \"data\".\"{base}\" VALUES (1, 'a', 'same')")
+        )
+        before = await current_row_version(test_db_session, view, 1)
+        await test_db_session.execute(
+            text(f'UPDATE "data"."{base}" SET name = \'b\' WHERE gid = 1')
+        )
+        after = await current_row_version(test_db_session, view, 1)
+    finally:
+        await test_db_session.rollback()
+
+    assert before != after
+
+
 async def test_an_edit_to_another_feature_does_not_block_a_later_attempt(
     client: AsyncClient, admin_auth_header, admin_dataset, test_db_session
 ):
@@ -1047,7 +1285,7 @@ async def test_the_table_lookups_bind_a_tenant_role_holding_their_privilege(
         current_tenant_var,
     )
     from app.modules.catalog.features.idempotency import (
-        current_row_xmin,
+        current_row_version,
         current_table_oid,
     )
 
@@ -1059,7 +1297,7 @@ async def test_the_table_lookups_bind_a_tenant_role_holding_their_privilege(
     token = current_tenant_var.set(tenant)
     try:
         await current_table_oid(db, "roads")
-        await current_row_xmin(db, "roads", 1, lock=True)
+        await current_row_version(db, "roads", 1, lock=True)
         for call in db.scalar.await_args_list:
             statement, params = call.args
             cursor = MagicMock()
@@ -1072,6 +1310,7 @@ async def test_the_table_lookups_bind_a_tenant_role_holding_their_privilege(
 
     suffix = tenant.replace("-", "_")
     assert roles == [
+        f'SET LOCAL ROLE "geolens_reader_t_{suffix}"',
         f'SET LOCAL ROLE "geolens_reader_t_{suffix}"',
         f'SET LOCAL ROLE "geolens_writer_t_{suffix}"',
     ]

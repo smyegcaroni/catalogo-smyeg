@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.getgeolens.com/arcgis-inventory/v2/schema.json",
+  "$id": "https://getgeolens.com/schemas/arcgis-inventory/v2/schema.json",
   "title": "GeoLens ArcGIS inventory report v2",
   "description": "Read-only inventory of an ArcGIS Online or Portal for ArcGIS organization, written by `geolens arcgis inventory`.",
   "type": "object",
@@ -70,7 +70,7 @@
       "additionalProperties": false,
       "required": ["mode", "user"],
       "properties": {
-        "mode": {"enum": ["token", "generateToken", "anonymous"]},
+        "mode": {"enum": ["token", "generateToken", "oauth", "anonymous"]},
         "user": {"type": ["string", "null"]},
         "role": {
           "description": "The signed-in account's portal role, such as org_admin; null when anonymous or not reported. Only an org_admin sees every group an item is shared with.",

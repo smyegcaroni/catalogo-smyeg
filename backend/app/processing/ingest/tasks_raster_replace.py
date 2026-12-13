@@ -32,7 +32,8 @@ import structlog
 from sqlalchemy import select
 
 from app.core.db.tenant_session import tenant_task
-from app.core.failure_reason import FixedReason
+from app.core.failure_reason import FixedReason, failure_code, redact_failure_reason
+from app.core.runtime.staging import RASTER_SCRATCH_PREFIX
 from app.platform.catalog_locks import CATALOG_LOCK_CONFLICT_CODE, CatalogLockConflict
 from app.platform.jobs.heartbeat import StaleIngestAttempt
 from app.platform.jobs.models import owned_presigned_staging_key
@@ -54,6 +55,7 @@ from app.processing.raster.vrt_members import cog_readers, retain_cog
 
 from app.processing.ingest.tasks_common import (
     _bind_task_log_context,
+    apply_manifest_replacement,
     cleanup_step,
     _job_phase_session,
     task_app,
@@ -98,7 +100,7 @@ def _raster_refresh_error_code(exc: BaseException) -> str:
     """
     if isinstance(exc, CatalogLockConflict):
         return CATALOG_LOCK_CONFLICT_CODE
-    return "raster_refresh_failed"
+    return failure_code(redact_failure_reason(exc)) or "raster_refresh_failed"
 
 
 class RasterReplaceError(Exception):
@@ -302,7 +304,9 @@ class _RasterReplace:
         )
 
         await self._progress("cog_convert", 0.2)
-        self.tmp_dir = tempfile.mkdtemp(dir=_scratch_dir())
+        self.tmp_dir = tempfile.mkdtemp(
+            prefix=RASTER_SCRATCH_PREFIX, dir=_scratch_dir()
+        )
         (
             self.local_cog_path,
             self.cog_status,
@@ -489,6 +493,13 @@ class _RasterReplace:
         )
         session.add(version)
         await session.flush()
+        await apply_manifest_replacement(
+            session,
+            dataset,
+            job_id=self.job_id,
+            user_id=self.user_id,
+            user_metadata=self.options,
+        )
         # The vector swap's action: one user-visible operation, one vocabulary.
         await audit_emit(
             session,
@@ -606,3 +617,13 @@ async def reupload_raster(
         dataset_id=dataset_id,
         attempt_id=attempt_id,
     )
+
+
+# A manifest's raster replacement, under a name earlier workers lack: their
+# body publishes the data without the manifest's record fields.
+reupload_manifest_raster = task_app.task(
+    reupload_raster.func,
+    queue="raster",
+    retry=0,
+    name="app.ingest.tasks.reupload_manifest_raster",
+)

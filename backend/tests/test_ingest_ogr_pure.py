@@ -10,7 +10,7 @@ import asyncio
 
 import pytest
 
-from app.processing.ingest.metadata import _sql_quote_ident
+from app.platform.sql_text import quote_ident_for_text
 from app.processing.ingest.ogr import (
     IngestionError,
     _extract_common_layer_metadata,
@@ -201,6 +201,8 @@ class TestParseTextOgrinfo:
             "geometry_type": None,
             "layer_name": "",
             "feature_count": None,
+            "columns": [],
+            "driver": None,
         }
 
 
@@ -280,26 +282,26 @@ class TestSqlQuoteIdent:
     """SQL identifier quoting helper."""
 
     def test_plain_identifier(self):
-        assert _sql_quote_ident("foo") == '"foo"'
+        assert quote_ident_for_text("foo") == '"foo"'
 
     def test_identifier_with_spaces(self):
-        assert _sql_quote_ident("my col") == '"my col"'
+        assert quote_ident_for_text("my col") == '"my col"'
 
     def test_identifier_with_embedded_double_quote(self):
         # Embedded double quote must be doubled (PostgreSQL standard).
-        assert _sql_quote_ident('foo"bar') == '"foo""bar"'
+        assert quote_ident_for_text('foo"bar') == '"foo""bar"'
 
     def test_non_ascii_identifier_preserved(self):
         # Non-ASCII / mixed-case / CJK must round-trip without escaping.
-        assert _sql_quote_ident("nom_français") == '"nom_français"'
-        assert _sql_quote_ident("名称") == '"名称"'
+        assert quote_ident_for_text("nom_français") == '"nom_français"'
+        assert quote_ident_for_text("名称") == '"名称"'
 
     def test_empty_identifier(self):
         # Empty string is technically valid but unusual — we still quote it.
-        assert _sql_quote_ident("") == '""'
+        assert quote_ident_for_text("") == '""'
 
     def test_identifier_with_multiple_quotes(self):
-        assert _sql_quote_ident('a"b"c') == '"a""b""c"'
+        assert quote_ident_for_text('a"b"c') == '"a""b""c"'
 
 
 class TestExtractCommonLayerMetadata:
@@ -1624,3 +1626,59 @@ class TestSecFu04SanitizeAuthorizationToken:
 
         assert user in variants
         assert other_half in variants
+
+
+class TestCountMismatchSurvivesNamespaceRetry:
+    """A count mismatch on the unqualified retry keeps its code and sentence."""
+
+    @pytest.mark.parametrize(
+        ("imported", "expected", "code"),
+        [
+            (401, 500, "arcgis_wfs_short"),
+            (403, 500, "arcgis_wfs_short"),
+            (500, 403, "arcgis_wfs_repeated"),
+            (500, 401, "arcgis_wfs_repeated"),
+        ],
+    )
+    def test_mismatch_with_auth_digits_is_not_an_auth_error(
+        self, imported, expected, code
+    ):
+        from app.core.failure_reason import failure_code
+        from app.processing.ingest.ogr import (
+            IngestionError,
+            WfsCountMismatchError,
+            refuse_short_arcgis_wfs,
+        )
+
+        async def import_fn(layer_name: str) -> None:
+            if ":" in layer_name:
+                raise IngestionError("qualified failed")
+            refuse_short_arcgis_wfs(imported, expected)
+
+        with pytest.raises(WfsCountMismatchError) as caught:
+            asyncio.run(
+                _run_service_import_with_wfs_fallback(
+                    import_fn,
+                    "ws:roads",
+                    token=None,
+                    auth_error_message="This service needs a token",
+                )
+            )
+        assert failure_code(caught.value.args[0]) == code
+        assert "needs a token" not in str(caught.value)
+
+    def test_real_auth_failure_on_retry_is_still_reported(self):
+        from app.processing.ingest.ogr import IngestionError
+
+        async def import_fn(layer_name: str) -> None:
+            raise IngestionError("HTTP 401 Unauthorized")
+
+        with pytest.raises(IngestionError, match="needs a token"):
+            asyncio.run(
+                _run_service_import_with_wfs_fallback(
+                    import_fn,
+                    "ws:roads",
+                    token=None,
+                    auth_error_message="This service needs a token",
+                )
+            )

@@ -3,6 +3,8 @@
 import asyncio
 import hashlib
 import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
 from datetime import timedelta
 
 import structlog
@@ -15,12 +17,14 @@ from fastapi import (
     Response,
     status,
 )
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import NoInspectionAvailable
 
 from app.core.identity import Identity
+from app.core.db.read_snapshot import release_for_wait
 from app.core.db.sqlstate import is_lock_conflict
 from app.platform.binary_response import binary_response
 from app.platform.catalog_locks import (
@@ -36,12 +40,14 @@ from app.modules.audit.service import (
     query_audit_logs,
     recently_audited,
 )
+from app.modules.auth.permissions import refresh_caller
 from app.modules.auth.dependencies import (
     get_current_active_user,
     get_optional_user,
     require_permission,
 )
 from app.modules.catalog.authorization import (
+    apply_visibility_filter,
     can_view_dataset_provenance,
     check_dataset_access_or_anonymous,
     check_dataset_write_access,
@@ -52,10 +58,16 @@ from app.modules.catalog.authorization import (
     visible_vrt_extents,
 )
 from app.modules.catalog.datasets.domain.helpers import (
+    DatasetInSharedMapsError,
     DatasetNotFoundError,
     WorkflowTransitionDenied,
     dataset_to_response,
     _load_actor_identities,
+)
+from app.modules.catalog.datasets.domain.models import (
+    Dataset,
+    DatasetGrant,
+    Record,
 )
 from app.modules.catalog.datasets.domain.schemas import (
     BulkDeleteRequest,
@@ -73,11 +85,15 @@ from app.modules.catalog.datasets.domain.schemas import (
 )
 from app.platform.refresh.service import list_runs_for_dataset
 from app.platform.cache.provider import get_tile_cache, notify_table_invalidated
-from app.platform.cache.scope import is_publicly_cacheable, public_cache_control
+from app.platform.cache.scope import public_cache_control, shared_cache_may_store
 from app.platform.http.ranges import if_none_match_matches
 from app.platform.cache.tiles import invalidate_catalog_cache
-from app.modules.catalog.collections.service import get_dataset_collections
+from app.modules.catalog.collections.service import (
+    get_dataset_collections,
+    stamp_collections_after_member_delete,
+)
 from app.modules.catalog.features.service import lock_catalog_rows_for_write
+from app.modules.catalog.maps.service import touch_maps_after_dataset_delete
 from app.modules.catalog.write_recheck import refuse_stale_write
 from app.modules.catalog.ownership import (
     require_transfer_admin,
@@ -228,7 +244,6 @@ async def get_single_dataset(
                 ip_address=request.client.host if request.client else None,
             ),
         )
-        await db.commit()
 
     colls = await get_dataset_collections(db, dataset_id)
     collections_data = [{"id": str(c.id), "name": c.name} for c in colls]
@@ -252,6 +267,40 @@ async def get_single_dataset(
 
 
 _QUICKLOOK_READ_ATTEMPTS = 3
+
+
+async def _read_quicklook(
+    db: AsyncSession,
+    user: Identity | None,
+    dataset: Any,
+    uri: str,
+    fetch: Callable[[str], Awaitable[bytes]],
+    *,
+    redrawn: bool,
+) -> tuple[bytes, Any]:
+    """The quicklook image, and the dataset it was read for.
+
+    A redraw may replace and remove the image after the pointer was read. The
+    redraw committed after the request's snapshot, so the pointer is read
+    again in the next one, with the caller and the dataset vetted there first.
+    """
+    for attempt in range(_QUICKLOOK_READ_ATTEMPTS):
+        try:
+            return await fetch(uri), dataset
+        except FileNotFoundError:
+            if not redrawn or attempt == _QUICKLOOK_READ_ATTEMPTS - 1:
+                raise
+            dataset_id = dataset.id
+            await release_for_wait(db)
+            await refresh_caller(db, user)
+            dataset = await get_dataset(db, dataset_id)
+            if dataset is None:
+                raise
+            await check_dataset_access_or_anonymous(db, dataset, dataset_id, user)
+            if dataset.quicklook_256_uri in (None, uri):
+                raise
+            uri = dataset.quicklook_256_uri
+    raise FileNotFoundError(uri)
 
 
 @router.get(
@@ -324,21 +373,15 @@ async def get_quicklook(
         from app.platform.storage.titiler_url import resolve_storage_key
 
         tenant_id = current_tenant_var.get()
-        for attempt in range(_QUICKLOOK_READ_ATTEMPTS):
-            try:
-                data = await storage.get(resolve_storage_key(uri, tenant_id=tenant_id))
-                break
-            except FileNotFoundError:
-                # A redraw may have replaced and removed this image after the read above.
-                if (
-                    record_type != "vector_dataset"
-                    or attempt == _QUICKLOOK_READ_ATTEMPTS - 1
-                ):
-                    raise
-                await db.refresh(dataset, ["quicklook_256_uri"])
-                if dataset.quicklook_256_uri in (None, uri):
-                    raise
-                uri = dataset.quicklook_256_uri
+
+        async def fetch(key: str) -> bytes:
+            return await storage.get(resolve_storage_key(key, tenant_id=tenant_id))
+
+        data, dataset = await _read_quicklook(
+            db, user, dataset, uri, fetch, redrawn=record_type == "vector_dataset"
+        )
+    except HTTPException:
+        raise
     except FileNotFoundError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -350,9 +393,7 @@ async def get_quicklook(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Quicklook temporarily unavailable",
         )
-    # A shared cache keys on the URL alone, so only an image anyone may fetch is public.
-    record = dataset.record
-    if not is_publicly_cacheable(record.visibility, record.record_status):
+    if not await shared_cache_may_store(request, db, dataset):
         headers = {"Cache-Control": "private, no-store"}
     elif record_type in ("vector_dataset", "vrt_dataset"):
         # A vector replacement redraws the image under the same URL, and a VRT
@@ -461,6 +502,11 @@ async def update_dataset_metadata(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Dataset not found",
         )
+    except DatasetInSharedMapsError:
+        # Answered by the handler in app/api/main.py with the sentence as
+        # detail and code, action and shared_maps beside it; the ValueError
+        # catch below must not flatten it back to the bare sentence.
+        raise
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -499,14 +545,15 @@ async def update_dataset_metadata(
         # lock wait is never written back over a peer's commit.
         await bump_tile_cache_version_on(db, dataset)
     await db.commit()
+    if tile_columns_changed:
+        # Before any other await: tile workers serve the old list until this.
+        tile_cache = get_tile_cache()
+        if tile_cache is not None:
+            await tile_cache.invalidate_table(dataset.table_name)
     await defer_metadata_embedding(meta, dataset.record_id, dataset_id)
     await db.refresh(dataset)
     await db.refresh(dataset.record)
     await invalidate_catalog_cache()
-    if tile_columns_changed:
-        tile_cache = get_tile_cache()
-        if tile_cache is not None:
-            await tile_cache.invalidate_table(dataset.table_name)
 
     actors_by_id = await _load_actor_identities(
         db,
@@ -566,6 +613,43 @@ async def _reap(deletions) -> None:
                 table_name=deletion.table_name,
                 prefixes=list(deletion.storage_prefixes),
             )
+
+
+def _detached_details(deletion) -> dict:
+    """The delete audit's record of the relations it left in place, so an operator can find them."""
+    if not deletion.detached_relations:
+        return {}
+    return {"detached_relations": list(deletion.detached_relations)}
+
+
+async def _purge_tiles_after_delete(table_name: str) -> None:
+    """Purge again once the delete commits: its own purge runs before the commit,
+    while another tile worker can still pair the new generation with the row."""
+    if (tile_cache := get_tile_cache()) is not None:
+        await tile_cache.invalidate_table(table_name)
+
+
+async def _dependents_seen_by(
+    db: AsyncSession, exc: DependentVrtError, user: Identity
+) -> DependentVrtError:
+    """The refusal naming only the mosaics ``user`` may read, by their titles now.
+
+    If that lookup fails, every dependent is counted as hidden: the delete is
+    refused either way, and naming them is the optional part.
+    """
+    stmt = (
+        select(Dataset.id, Record.title)
+        .join(Record, Record.id == Dataset.record_id)
+        .where(Dataset.id.in_([d["vrt_dataset_id"] for d in exc.dependents]))
+    )
+    try:
+        roles = await get_user_roles(db, user)
+        stmt = apply_visibility_filter(stmt, user, roles, Record, DatasetGrant)
+        readable = {row.id: row.title for row in await db.execute(stmt)}
+    except Exception:  # broad: a failed lookup still answers the refusal, with every dependent counted as hidden
+        await _rollback_failed_item(db, user)
+        readable = {}
+    return exc.seen_by(readable)
 
 
 async def _rollback_failed_item(db: AsyncSession, user) -> None:
@@ -647,13 +731,15 @@ async def bulk_delete_datasets_endpoint(
                     action="dataset.delete",
                     resource_type="dataset",
                     resource_id=item.dataset_id,
-                    details={"title": item.confirm_title, "table_name": table_name},
+                    details={"title": item.confirm_title, "table_name": table_name}
+                    | _detached_details(deletion),
                     ip_address=request.client.host if request.client else None,
                 ),
             )
             # Commit per item so one item's failure cannot roll back the rows
             # of the items before it.
             await db.commit()
+            await _purge_tiles_after_delete(table_name)
             # The reap is deferred past both invalidations below;
             # awaiting object storage here would delay them per item.
             pending_reaps.append(deletion)
@@ -703,7 +789,14 @@ async def bulk_delete_datasets_endpoint(
                     )
                 )
                 continue
-            if isinstance(exc, (DependentVrtError, DatasetTitleMismatchError)):
+            code = shared_maps = None
+            if isinstance(exc, DatasetInSharedMapsError):
+                detail, code, shared_maps = str(exc), exc.code, exc.shared_maps
+            elif isinstance(exc, DependentVrtError):
+                detail = str(await _dependents_seen_by(db, exc, user))
+            elif isinstance(exc, DatasetTitleMismatchError) or (
+                isinstance(exc, ValueError) and str(exc) == "Dataset not found"
+            ):
                 detail = str(exc)
             else:
                 logger.exception(
@@ -716,15 +809,28 @@ async def bulk_delete_datasets_endpoint(
                     dataset_id=item.dataset_id,
                     status="error",
                     detail=detail,
+                    code=code,
+                    shared_maps=shared_maps,
                 )
             )
 
     if deleted > 0:
         await invalidate_catalog_cache()
 
-    # Last, so no storage round trip can delay or skip the
-    # invalidations above for any item in the batch.
-    await _reap_after_commit(*pending_reaps)
+    try:
+        await touch_maps_after_dataset_delete(
+            db, {m for d in pending_reaps for m in d.map_ids}
+        )
+    finally:
+        # Last, so no storage round trip can delay or skip the invalidations
+        # above for any item in the batch; a cancelled map pass still reaps.
+        await _reap_after_commit(*pending_reaps)
+    # Again once stamped: a read since the first invalidation may have cached
+    # the collections' old times.
+    if await stamp_collections_after_member_delete(
+        db, sorted({c for d in pending_reaps for c in d.collection_ids})
+    ):
+        await invalidate_catalog_cache()
 
     return BulkDeleteResponse(
         deleted=deleted, errors=len(results) - deleted, results=results
@@ -741,7 +847,11 @@ async def delete_dataset_endpoint(
     user: Identity = Depends(require_permission("edit_metadata")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """Delete a dataset with cascade cleanup. Owner or admin only, requires confirm_title."""
+    """Delete a dataset with cascade cleanup. Owner or admin only, requires confirm_title.
+
+    Refused with a 422 `dataset_in_shared_maps` (action `delete`) while one of
+    the owner's shared maps shows it to an audience that would lose it.
+    """
     # Owner-or-admin: destructive op restricted to the dataset's creator or admin.
     dataset = await get_dataset(db, dataset_id)
     if dataset is None:
@@ -755,11 +865,13 @@ async def delete_dataset_endpoint(
         deletion = await delete_dataset(db, dataset_id, body.confirm_title)
         table_name = deletion.table_name
     except DependentVrtError as exc:
+        seen = await _dependents_seen_by(db, exc, user)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
-                "message": str(exc),
-                "dependent_vrts": exc.dependents,
+                "message": str(seen),
+                "dependent_vrts": seen.dependents,
+                "hidden_vrt_count": seen.hidden,
             },
         )
     except DatasetTitleMismatchError as exc:
@@ -772,6 +884,9 @@ async def delete_dataset_endpoint(
             status_code=exc.status_code,
             detail={"code": exc.code, "message": exc.message},
         )
+    except DatasetInSharedMapsError:
+        # The app handler answers it with code, action and shared_maps.
+        raise
     except ValueError as exc:
         if str(exc) == "Dataset not found":
             raise HTTPException(
@@ -794,11 +909,13 @@ async def delete_dataset_endpoint(
             action="dataset.delete",
             resource_type="dataset",
             resource_id=dataset_id,
-            details={"title": body.confirm_title, "table_name": table_name},
+            details={"title": body.confirm_title, "table_name": table_name}
+            | _detached_details(deletion),
             ip_address=request.client.host if request.client else None,
         ),
     )
     await db.commit()
+    await _purge_tiles_after_delete(table_name)
 
     await invalidate_catalog_cache()
     # Only now is the delete visible to a concurrent tile request, so only now
@@ -806,11 +923,21 @@ async def delete_dataset_endpoint(
     # deleted row. That map decides visibility; a stale entry would authorize a
     # successor under the deleted dataset's rules.
     notify_table_invalidated(table_name)
-
-    # After both invalidations: the reap awaits object storage, so a slow
-    # backend or cancellation would delay or skip them and leave search and the
-    # tile map serving a deleted dataset until TTL.
-    await _reap_after_commit(deletion)
+    try:
+        # The images may show the deleted dataset, while their readers are now
+        # authorized against the layers left, and a builder tab that read the
+        # map before the delete must find its version moved.
+        await touch_maps_after_dataset_delete(db, deletion.map_ids)
+    finally:
+        # After both invalidations and the map pass: the reap awaits object
+        # storage, so a slow backend or cancellation would delay or skip them
+        # and leave search and the tile map serving a deleted dataset until
+        # TTL. A cancelled map pass still reaps.
+        await _reap_after_commit(deletion)
+    # Again once stamped: a read since the first invalidation may have cached
+    # the collections' old times.
+    if await stamp_collections_after_member_delete(db, deletion.collection_ids):
+        await invalidate_catalog_cache()
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

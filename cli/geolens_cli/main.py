@@ -25,11 +25,14 @@ from . import analysis as _analysis
 from . import arcgis_inventory as _arcgis_inventory
 from . import arcgis_migrate as _arcgis_migrate
 from . import arcgis_migrate_cutover as _arcgis_cutover
+from . import arcgis_oauth as _arcgis_oauth
 from . import arcgis_plan as _arcgis_plan
+from . import arcgis_portal as _arcgis_portal
 from . import auth as _auth
 from . import config as _config
 from . import export_stac as _export_stac
 from . import manifest_apply as _manifest_apply
+from . import manifest_upload as _manifest_upload
 from . import output as _output
 from . import publish as _publish
 from . import refresh as _refresh
@@ -40,6 +43,7 @@ from ._sdk_helpers import (
     EXIT_BLOCKED,
     EXIT_GENERIC,
     EXIT_NETWORK,
+    EXIT_SERVER,
     EXIT_USAGE,
     call_sdk,
     call_sdk_with_reauth,
@@ -206,6 +210,16 @@ def root(
     )
 
 
+def _require_manifest_version(version: str) -> None:
+    from .manifest.schema import SUPPORTED_VERSIONS
+
+    if version not in SUPPORTED_VERSIONS:
+        raise typer.BadParameter(
+            f"--manifest-version must be one of {', '.join(SUPPORTED_VERSIONS)}, "
+            f"got {version!r}."
+        )
+
+
 @app.command()
 def init(
     ctx: typer.Context,
@@ -217,13 +231,23 @@ def init(
         bool,
         typer.Option("--force", help="Overwrite an existing manifest"),
     ] = False,
+    manifest_version: Annotated[
+        str,
+        typer.Option(
+            "--manifest-version",
+            help='Manifest version to write: "1" (default) or "2" (preview)',
+        ),
+    ] = "1",
 ) -> None:
     """Create a starter geolens.yaml manifest."""
     from .manifest.template import write_minimal_manifest
 
+    _require_manifest_version(manifest_version)
     state: AppState = ctx.obj
     try:
-        created = write_minimal_manifest(path, force=force)
+        created = write_minimal_manifest(
+            path, force=force, manifest_version=manifest_version
+        )
     except FileExistsError:
         state.output.error(
             f"Manifest already exists: {path}. Use --force to overwrite."
@@ -293,11 +317,22 @@ def print_manifest_schema(
             help="Write the versioned manifest JSON Schema to a file",
         ),
     ] = None,
+    manifest_version: Annotated[
+        str,
+        typer.Option(
+            "--manifest-version",
+            help='Manifest version to print: "1" (default) or "2" (preview)',
+        ),
+    ] = "1",
 ) -> None:
     """Print the packaged geolens.yaml JSON Schema without contacting an API."""
-    from .manifest.schema import manifest_schema
+    from .manifest.schema import authoring_schema, manifest_schema
 
-    rendered = json.dumps(manifest_schema(), indent=2, sort_keys=True) + "\n"
+    _require_manifest_version(manifest_version)
+    schema = (
+        authoring_schema() if manifest_version == "2" else manifest_schema(manifest_version)
+    )
+    rendered = json.dumps(schema, indent=2, sort_keys=True) + "\n"
     if output is None:
         typer.echo(rendered, nl=False)
         return
@@ -315,6 +350,119 @@ def _require_wait_sdk(state: "AppState") -> None:
     except _refresh.RefreshRequestError as exc:
         state.output.error(exc.message)
         raise typer.Exit(exc.exit_code)
+
+
+def _upload_manifest_sources(
+    state: "AppState",
+    sdk: Any,
+    document: dict[str, Any],
+    uploads: list[Any],
+    created: list[Any],
+    owners: dict[Any, str],
+) -> dict[str, Any]:
+    from rich.progress import Progress, SpinnerColumn, TextColumn
+
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        disable=state.json_mode or not state.output.is_tty,
+    )
+    with progress:
+        task = progress.add_task("Uploading...", total=None)
+
+        def describe(number: int, total: int, file: Path) -> None:
+            progress.update(
+                task, description=f"Uploading {file.name} ({number}/{total})..."
+            )
+
+        try:
+            return _manifest_upload.upload_local_sources(
+                sdk.client, document, uploads, on_progress=describe, created=created, owners=owners
+            )
+        except (
+            _manifest_upload.ManifestUploadError,
+            typer.Exit,
+            OSError,
+            KeyboardInterrupt,
+        ) as exc:
+            # Nothing was submitted, so the uploads already made are spare.
+            cancelled, failed = _cancel_manifest_uploads(
+                state, sdk.client, list(created)
+            )
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            if isinstance(exc, typer.Exit):
+                _fail_manifest_apply(
+                    state,
+                    f"An upload request failed (exit code {exc.exit_code}).",
+                    exc.exit_code,
+                    cancelled,
+                    failed,
+                    printed=True,
+                )
+            if isinstance(exc, OSError):
+                _fail_manifest_apply(
+                    state,
+                    f"Could not read a source file: {exc}",
+                    EXIT_USAGE,
+                    cancelled,
+                    failed,
+                )
+            _fail_manifest_apply(
+                state,
+                exc.message,
+                exc.exit_code,
+                cancelled,
+                failed,
+                printed=exc.printed,
+            )
+
+
+def _fail_manifest_apply(
+    state: "AppState",
+    message: str,
+    exit_code: int,
+    cancelled: list[Any],
+    failed: list[Any],
+    *,
+    printed: bool = False,
+) -> None:
+    """Report a failure before any entry ran, as one JSON payload or an error line.
+
+    ``printed`` means the message is already on stderr.
+    """
+    if state.json_mode:
+        state.output.json(
+            {
+                "cancelled_uploads": [str(job_id) for job_id in cancelled],
+                "error": message,
+                "ok": False,
+                "uncancelled_uploads": [str(job_id) for job_id in failed],
+            }
+        )
+    elif not printed:
+        state.output.error(message)
+    raise typer.Exit(exit_code)
+
+
+def _cancel_manifest_uploads(
+    state: "AppState", client: Any, job_ids: list[Any]
+) -> tuple[list[Any], list[Any]]:
+    """Cancel uploads nothing will use, and say which. Returns (cancelled, failed)."""
+    if not job_ids:
+        return [], []
+    cancelled, failed = _manifest_upload.cancel_uploads(client, job_ids)
+    if failed and not state.json_mode:
+        state.output.warn(
+            "Could not cancel unused upload(s): "
+            + ", ".join(str(job_id) for job_id in failed)
+        )
+    if cancelled and not state.json_mode:
+        state.output.info(
+            "Cancelled unused upload(s): "
+            + ", ".join(str(job_id) for job_id in cancelled)
+        )
+    return cancelled, failed
 
 
 @app.command("apply")
@@ -359,11 +507,16 @@ def apply_manifest_command(
 ) -> None:
     """Apply a geolens.yaml manifest through the configured GeoLens API.
 
-    NOTE: apply only POSTs the manifest document — it does NOT upload local
-    data files. Manifest sources must reference data the server can already
-    reach (http(s)/s3 URIs, or files pre-staged server-side). To
-    publish a LOCAL file, use `geolens publish <file>` instead. apply warns
-    if any source URI is a local path.
+    A version 1 manifest is only POSTed: apply does NOT upload local data
+    files. Its sources must reference data the server can already reach
+    (http(s)/s3 URIs, or files pre-staged server-side). To publish a LOCAL
+    file, use `geolens publish <file>` instead. apply warns if any source URI
+    is a local path.
+
+    A version 2 manifest (preview) uploads the local files its sources name,
+    paths relative to the manifest, and applies them as `upload:<job_id>`
+    sources. A dry run uploads them too, since the server checks the uploaded
+    file.
 
     Without --timeout, the request's timeout is a heuristic lower bound
     computed from the manifest's own entry count -- not a guarantee a
@@ -381,7 +534,7 @@ def apply_manifest_command(
         format_validation_error_lines,
         validation_report_payload,
     )
-    from .manifest.schema import load_manifest, validate_manifest
+    from .manifest.schema import document_version, load_manifest, validate_manifest
 
     state: AppState = ctx.obj
     try:
@@ -414,7 +567,8 @@ def apply_manifest_command(
     # sources. It only warns (on stderr; --json stays silent so automation isn't
     # broken): if the staging can't see the file the source skips/404s
     # server-side, and `geolens publish <file>` pushes a CLI-local file.
-    local_uris = _manifest_apply.find_local_source_uris(document)
+    version_two = document_version(document) == "2"
+    local_uris = [] if version_two else _manifest_apply.find_local_source_uris(document)
     if local_uris:
         sample = ", ".join(local_uris[:5])
         if len(local_uris) > 5:
@@ -435,9 +589,26 @@ def apply_manifest_command(
         state.output.error(str(exc))
         raise typer.Exit(EXIT_USAGE)
 
+    uploads: list[_manifest_upload.LocalUpload] = []
+    if version_two:
+        try:
+            uploads = _manifest_upload.plan_local_uploads(document, path.parent)
+        except _manifest_upload.ManifestUploadError as exc:
+            _fail_manifest_apply(state, exc.message, exc.exit_code, [], [])
+
+    # A document that asks for a dry run keeps asking for one.
+    dry_run = dry_run or document.get("dry_run") is True
     if wait and not dry_run:
         _require_wait_sdk(state)
     sdk = state.sdk()
+    created_uploads: list[Any] = []
+    upload_owners: dict[Any, str] = {}
+    kept: list[Any] = []
+    original_document = document
+    if uploads:
+        document = _upload_manifest_sources(
+            state, sdk, document, uploads, created_uploads, upload_owners
+        )
     payload = _manifest_apply.build_apply_payload(document, dry_run=dry_run)
     try:
         response = _manifest_apply.post_manifest_apply(
@@ -478,19 +649,58 @@ def apply_manifest_command(
                 )
         raise typer.Exit(exc.exit_code)
     except _manifest_apply.ManifestApplyRequestError as exc:
-        state.output.error(exc.message)
-        raise typer.Exit(exc.exit_code)
+        # A server error may still have used the uploads; any other refusal
+        # did not.
+        cancelled, failed = [], []
+        if exc.exit_code != EXIT_SERVER:
+            cancelled, failed = _cancel_manifest_uploads(
+                state, sdk.client, list(created_uploads)
+            )
+        _fail_manifest_apply(state, exc.message, exc.exit_code, cancelled, failed)
 
+    active_client = sdk.client
+    retry_failure = 0
     if wait and not dry_run and response.get("accepted", False):
+
+        def use_client(replacement: Any) -> None:
+            nonlocal active_client
+            active_client = replacement
+
         response = _manifest_apply.wait_for_apply_jobs(
             sdk.client,
             response,
             instance=state.active_instance(),
             credential_kind=sdk.credential_kind,
             credential_provenance=sdk.credential_provenance,
+            on_client_replaced=use_client,
         )
+        if _manifest_apply.deferred_map_keys(response):
+            response, retry_failure = _manifest_apply.retry_deferred_maps(
+                active_client,
+                original_document,
+                response,
+                timeout=resolved_timeout,
+            )
+
+    cancelled: list[Any] = []
+    uncancelled: list[Any] = []
+    if created_uploads:
+        unused, kept = _manifest_upload.sort_uploads(
+            response, created_uploads, upload_owners, dry_run=dry_run
+        )
+        cancelled, uncancelled = _cancel_manifest_uploads(state, active_client, unused)
+        if kept and not state.json_mode:
+            state.output.warn(
+                "Kept upload(s) the server may still be using; check their "
+                "jobs in the GeoLens web app before cancelling them: "
+                + ", ".join(str(job_id) for job_id in kept)
+            )
 
     report = _manifest_apply.apply_report_payload(path, response)
+    if created_uploads:
+        report["cancelled_uploads"] = [str(job_id) for job_id in cancelled]
+        report["kept_uploads"] = [str(job_id) for job_id in kept]
+        report["uncancelled_uploads"] = [str(job_id) for job_id in uncancelled]
     if state.json_mode:
         state.output.json(report)
     else:
@@ -518,7 +728,12 @@ def apply_manifest_command(
                 f"Accept with: geolens refresh {result.get('dataset_id')} "
                 f"--accept-blocked-run {result.get('run_id')}"
             )
-    code = _manifest_apply.apply_exit_code(response)
+    if not wait and not dry_run and _manifest_apply.deferred_map_keys(response):
+        state.output.info(
+            "Maps answered A052 wait for datasets this request queued. "
+            "Run `geolens apply` again once the jobs finish, or use --wait."
+        )
+    code = retry_failure or _manifest_apply.apply_exit_code(response)
     if code:
         raise typer.Exit(code)
 
@@ -688,14 +903,64 @@ def login(
     state.output.success(f"Logged in to {instance} as {username} ({backend})")
 
 
+def _revoke_server_session(instance: str) -> bool:
+    """Revoke the stored login's session on the server; False if unconfirmed.
+
+    Resolves the stored credential the way ``resolve_active_credential()``
+    does, minus GEOLENS_TOKEN. An API-key profile has no session, so nothing is
+    sent and the result is True. An ambiguous or unreadable identity, a
+    refresh token with no bearer, a network error and any answer but 204 are
+    all unconfirmed: a rejected credential does not prove the refresh family it
+    belonged to is gone. A refresh token is used only when it is paired with the
+    stored bearer; otherwise the bearer's own session is revoked.
+    """
+    from geolens.api.auth import logout_current_session_auth_logout_session_post as _logout
+    from geolens.models.refresh_request import RefreshRequest
+
+    from ._sdk_helpers import make_client
+
+    try:
+        marker = _auth._read_active_kind_marker(instance)
+        if marker == "api_key":
+            return True
+        bearer = _auth._load_stored_bearer_value(instance)
+        if marker is None and _auth.load_api_key_strict(instance):
+            if bearer:
+                return False
+            return True
+        try:
+            refresh = _auth.load_refresh_token_strict(instance)
+            fingerprint = _auth._load_refresh_fingerprint(instance)
+        except _auth.KeyringCredentialUnreadable:
+            if not bearer:
+                return False
+            # Without the pairing proof, fall back to the bearer's own session.
+            refresh = fingerprint = None
+        if not bearer:
+            return not refresh
+        if refresh and fingerprint == _auth._fingerprint_bearer(bearer):
+            resp = _logout.sync_detailed(
+                client=make_client(instance).client,
+                body=RefreshRequest(refresh_token=refresh),
+            )
+        else:
+            resp = _logout.sync_detailed(
+                client=make_client(instance, bearer_token=bearer).client
+            )
+        return int(resp.status_code) == 204
+    except Exception:  # broad: offline or unreadable storage must not block local logout
+        return False
+
+
 @app.command()
 def logout(ctx: typer.Context) -> None:
-    """Tear down credentials for the active instance."""
+    """Revoke the stored session on the server, then delete local credentials."""
     state: AppState = ctx.obj
     instance = state.active_instance()
     if not instance:
         state.output.error("No active instance — nothing to log out from.")
         raise typer.Exit(2)
+    session_revoked = _revoke_server_session(instance)
     try:
         _auth.delete_credentials(instance)
     except _auth.CredentialsFileCorrupt as exc:
@@ -708,6 +973,14 @@ def logout(ctx: typer.Context) -> None:
             "update it. Fix or move the file, then try again."
         )
         raise typer.Exit(EXIT_GENERIC) from exc
+    except _auth.KeyringCredentialUndeletable as exc:
+        state.output.error(
+            f"Could not remove the stored credentials for {instance} from the "
+            "OS keyring, which may be locked or unavailable in this session, "
+            "so they are still stored. Unlock the keyring, or run "
+            "`geolens logout` where it is available, and try again."
+        )
+        raise typer.Exit(EXIT_GENERIC) from exc
     # Only clear config.toml when we are logging out of the DEFAULT
     # instance it stores. With a --instance / GEOLENS_INSTANCE override active,
     # the resolved instance may differ from config.instance — unlinking then
@@ -718,7 +991,21 @@ def logout(ctx: typer.Context) -> None:
             _config.config_path().unlink()
         except FileNotFoundError:
             pass
+    if state.json_mode:
+        state.output.json(
+            {
+                "message": f"Logged out of {instance}",
+                "ok": True,
+                "session_revoked": session_revoked,
+            }
+        )
+        return
     state.output.success(f"Logged out of {instance}")
+    if not session_revoked:
+        state.output.warn(
+            "The server did not confirm the session ended, so it may still be "
+            "active there. Sign out from the web app to end it."
+        )
 
 
 @app.command()
@@ -1187,7 +1474,49 @@ def publish(
         raise typer.Exit(publish_exit_code if publish_failure else EXIT_GENERIC)
 
 
-@app.command()
+_PROMPT_FOR_TOKEN = "\0prompt"
+
+
+class _BareTokenCommand(typer.core.TyperCommand):
+    """Turn a bare ``--token`` into a request for the hidden prompt.
+
+    typer 0.29 dropped click's optional option values, so a bare ``--token``
+    would otherwise take the next argument as its value or fail for lack of
+    one. Bare follows click's rule: last on the line, or followed by another
+    option. Another option's value and anything after ``--`` are left alone.
+    """
+
+    def parse_args(self, ctx, args):  # type: ignore[no-untyped-def]
+        takes_value = {
+            name
+            for param in self.params
+            if param.param_type_name == "option"
+            and not param.is_flag
+            and not getattr(param, "count", False)
+            for name in param.opts
+        }
+        rewritten: list[str] = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            follower = args[i + 1] if i + 1 < len(args) else None
+            if arg == "--":
+                rewritten.extend(args[i:])
+                break
+            if arg == "--token" and (
+                follower is None or (follower.startswith("-") and len(follower) > 1)
+            ):
+                rewritten.append(f"--token={_PROMPT_FOR_TOKEN}")
+            elif arg in takes_value and follower is not None:
+                rewritten += [arg, follower]
+                i += 1
+            else:
+                rewritten.append(arg)
+            i += 1
+        return super().parse_args(ctx, rewritten)
+
+
+@app.command(cls=_BareTokenCommand)
 def refresh(
     ctx: typer.Context,
     dataset_id: Annotated[str, typer.Argument(help="Dataset UUID")],
@@ -1195,8 +1524,6 @@ def refresh(
         Optional[str],
         typer.Option(
             "--token",
-            prompt="Service token",
-            prompt_required=False,
             hide_input=True,
             help=(
                 "Transient protected-service token. Pass --token with no value "
@@ -1242,6 +1569,8 @@ def refresh(
     state by default. Pass ``--timeout`` when automation needs a finite bound.
     """
     state: AppState = ctx.obj
+    if token == _PROMPT_FOR_TOKEN:
+        token = typer.prompt("Service token", hide_input=True)
     try:
         from uuid import UUID
 
@@ -1606,7 +1935,8 @@ def export_stac(
     Output:
       * Default — pretty-printed JSON (indent=2, sorted keys, trailing
         newline) emitted to stdout.
-      * ``-o FILE`` — atomic write (tempfile + os.replace) at mode 0o644.
+      * ``-o FILE`` — atomic write (tempfile + os.replace) with the mode the
+        umask gives a new file, never looser than a file it replaces.
       * ``--compact`` — single-line JSON suitable for piping into ``jq``
         or ``curl --data @-``.
 
@@ -1991,6 +2321,33 @@ def analysis_materialize(
         raise typer.Exit(materialize_exit_code)
 
 
+ClientIdOpt = Annotated[
+    Optional[str],
+    typer.Option(
+        "--client-id",
+        envvar="GEOLENS_ARCGIS_CLIENT_ID",
+        show_envvar=True,
+        help="Sign in through the browser with OAuth, which also works for "
+        "accounts that use SAML or OpenID Connect. The client ID of an OAuth 2.0 "
+        "credentials item registered in your organization. Register "
+        "http://127.0.0.1 (not localhost) as a redirect URL, which matches "
+        "any port, or the exact http://127.0.0.1:<port>/callback with "
+        "--redirect-port. The sign-in is saved in the OS keyring for the "
+        "next run",
+    ),
+]
+RedirectPortOpt = Annotated[
+    Optional[int],
+    typer.Option(
+        "--redirect-port",
+        min=1,
+        max=65535,
+        help="With --client-id, receive the browser sign-in on this port "
+        "of 127.0.0.1 instead of a free one",
+    ),
+]
+
+
 @arcgis_app.command("inventory")
 def arcgis_inventory(
     ctx: typer.Context,
@@ -1998,7 +2355,8 @@ def arcgis_inventory(
         str,
         typer.Option(
             "--portal-url",
-            help="ArcGIS Online organization URL, or https://<host>/portal for a self-hosted portal",
+            help="ArcGIS Online organization URL, or https://<host>/portal for a self-hosted portal. "
+            "Members with a SAML or OpenID Connect login pass their organization's URL.",
         ),
     ] = _arcgis_inventory.DEFAULT_PORTAL_URL,
     token: Annotated[
@@ -2025,6 +2383,8 @@ def arcgis_inventory(
         bool,
         typer.Option("--password-stdin", help="Read the ArcGIS password from stdin"),
     ] = False,
+    client_id: ClientIdOpt = None,
+    redirect_port: RedirectPortOpt = None,
     scope: Annotated[
         _arcgis_inventory.InventoryScope,
         typer.Option(
@@ -2089,6 +2449,8 @@ def arcgis_inventory(
         token_stdin=token_stdin,
         username=username,
         password_stdin=password_stdin,
+        client_id=client_id,
+        redirect_port=redirect_port,
         scope=scope.value,
         max_items=max_items,
         concurrency=concurrency,
@@ -2188,7 +2550,8 @@ def arcgis_migrate(
         typer.Option(
             "--start-fresh",
             help="Run without a state file even though GeoLens already holds "
-            "datasets migrated from the plan's items, importing them again",
+            "datasets migrated from the plan's items: service layers you already "
+            "hold are reused, and data files and web maps are imported again",
         ),
     ] = False,
     unmapped_owner: Annotated[
@@ -2222,6 +2585,8 @@ def arcgis_migrate(
         bool,
         typer.Option("--password-stdin", help="Read the ArcGIS password from stdin"),
     ] = False,
+    client_id: ClientIdOpt = None,
+    redirect_port: RedirectPortOpt = None,
     allow_insecure_http: Annotated[
         bool,
         typer.Option(
@@ -2274,6 +2639,15 @@ def arcgis_migrate(
             help="With --cutover, accept that migrated layers' attachments stay behind",
         ),
     ] = False,
+    accept_layer_property_loss: Annotated[
+        bool,
+        typer.Option(
+            "--accept-layer-property-loss",
+            help="With --cutover, accept that migrated layers' time settings, "
+            "subtype names, M values, time-only types and timestamp offsets "
+            "stay behind",
+        ),
+    ] = False,
     accept_unresolved_users: Annotated[
         bool,
         typer.Option(
@@ -2297,8 +2671,8 @@ def arcgis_migrate(
     you: an editor then migrates their own content, with nothing transferred.
     Items are imported as you, in depends_on order, then transferred to the
     owner the plan maps them to. A rerun also brings the items migrated before
-    up to date. Items that aren't public need an ArcGIS token or a built-in
-    account.
+    up to date. Items that aren't public need an ArcGIS token, a built-in
+    account or a browser sign-in with --client-id.
 
     As an editor, a public item under restrict_public_visibility becomes
     internal, collections are skipped without manage_collections, and an item
@@ -2310,6 +2684,7 @@ def arcgis_migrate(
         _arcgis_cutover.UNFINISHED: accept_unfinished_items,
         _arcgis_cutover.INVENTORY: accept_incomplete_inventory,
         _arcgis_cutover.ATTACHMENTS: accept_attachment_loss,
+        _arcgis_cutover.LAYER_PROPERTIES: accept_layer_property_loss,
         _arcgis_cutover.USERS: accept_unresolved_users,
         _arcgis_cutover.SHARING: accept_under_sharing,
     }
@@ -2325,6 +2700,9 @@ def arcgis_migrate(
         token_stdin=token_stdin,
         username=username,
         password_stdin=password_stdin,
+        client_id=client_id,
+        redirect_port=redirect_port,
+        quiet=state.quiet,
         allow_insecure_http=allow_insecure_http,
         trusted_hosts=trust_service_host or [],
         export_cap_mb=export_cap_mb,
@@ -2339,6 +2717,58 @@ def arcgis_migrate(
     )
     if code:
         raise typer.Exit(code)
+
+
+@arcgis_app.command("logout")
+def arcgis_logout(
+    ctx: typer.Context,
+    portal_url: Annotated[
+        str,
+        typer.Option(
+            "--portal-url",
+            help="The portal the sign-in was saved for, as passed to inventory "
+            "or in the plan's portal.url",
+        ),
+    ] = _arcgis_inventory.DEFAULT_PORTAL_URL,
+    client_id: ClientIdOpt = None,
+) -> None:
+    """Forget the ArcGIS browser sign-in saved for a portal and client ID.
+
+    Deletes the refresh token from the OS keyring and credentials.toml, so the
+    next --client-id run signs in through the browser. Nothing is sent to the
+    portal.
+    """
+    state: AppState = ctx.obj
+    if not client_id:
+        state.output.error("pass --client-id or set GEOLENS_ARCGIS_CLIENT_ID")
+        raise typer.Exit(EXIT_USAGE)
+    try:
+        root = _arcgis_portal.portal_root(portal_url, True)
+    except ValueError as exc:
+        state.output.error(str(exc))
+        raise typer.Exit(EXIT_USAGE) from None
+    removed, left, unreadable = _arcgis_oauth.forget(root, client_id)
+    places = {"keyring": "the OS keyring", "file": "credentials.toml"}
+    if left or unreadable:
+        problems = []
+        if left:
+            problems.append(f"still saved in {', '.join(places[b] for b in left)}")
+        if unreadable:
+            problems.append(
+                f"{', '.join(places[b] for b in unreadable)} could not be read, "
+                "so removal is not confirmed"
+            )
+        state.output.error(
+            f"the ArcGIS sign-in for {client_id} at {root}: {'; '.join(problems)}"
+        )
+        raise typer.Exit(EXIT_GENERIC)
+    if removed:
+        where = " and ".join(places[b] for b in removed)
+        state.output.success(
+            f"Removed the saved ArcGIS sign-in for {client_id} at {root} from {where}"
+        )
+    else:
+        state.output.success(f"No ArcGIS sign-in was saved for {client_id} at {root}")
 
 
 @admin_users_app.command("import")

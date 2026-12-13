@@ -37,6 +37,9 @@ class PreviewResponse:
         sample_rows (list[PreviewResponseSampleRowsItem]): Up to 5 sample rows from the source file for preview
             purposes.
         layer_name (str): Name of the layer being previewed. Defaults to the source filename for single-layer files.
+        crs_unresolved (bool | Unset): True when the file declares a CRS that could not be resolved to an EPSG code,
+            such as a link that was not followed or a name that is not known. crs is then null, and the import needs
+            srid_override. Default: False.
         layers (list[LayerPreview] | None | Unset): List of all layers in multi-layer sources (e.g. GeoPackage). Null
             for single-layer files.
         detected_geometry_columns (None | PreviewResponseDetectedGeometryColumnsType0 | Unset): Auto-detected lat/lon or
@@ -51,6 +54,7 @@ class PreviewResponse:
     feature_count: int | None
     sample_rows: list[PreviewResponseSampleRowsItem]
     layer_name: str
+    crs_unresolved: bool | Unset = False
     layers: list[LayerPreview] | None | Unset = UNSET
     detected_geometry_columns: (
         None | PreviewResponseDetectedGeometryColumnsType0 | Unset
@@ -88,6 +92,8 @@ class PreviewResponse:
 
         layer_name = self.layer_name
 
+        crs_unresolved = self.crs_unresolved
+
         layers: list[dict[str, Any]] | None | Unset
         if isinstance(self.layers, Unset):
             layers = UNSET
@@ -124,6 +130,8 @@ class PreviewResponse:
                 "layer_name": layer_name,
             }
         )
+        if crs_unresolved is not UNSET:
+            field_dict["crs_unresolved"] = crs_unresolved
         if layers is not UNSET:
             field_dict["layers"] = layers
         if detected_geometry_columns is not UNSET:
@@ -191,6 +199,8 @@ class PreviewResponse:
 
         layer_name = d.pop("layer_name")
 
+        crs_unresolved = d.pop("crs_unresolved", UNSET)
+
         def _parse_layers(data: object) -> list[LayerPreview] | None | Unset:
             if data is None:
                 return data
@@ -247,6 +257,7 @@ class PreviewResponse:
             feature_count=feature_count,
             sample_rows=sample_rows,
             layer_name=layer_name,
+            crs_unresolved=crs_unresolved,
             layers=layers,
             detected_geometry_columns=detected_geometry_columns,
         )

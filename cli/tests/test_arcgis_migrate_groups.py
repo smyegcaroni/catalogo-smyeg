@@ -489,6 +489,42 @@ def test_public_is_internal_under_the_policy_for_a_non_admin_owner(
     assert any("restrict_public_visibility" in n for n in payload["items"][0]["notes"])
 
 
+def test_a_pending_commit_settled_first_takes_the_policys_visibility(
+    runner, tmp_path, team
+):
+    service = _service(team)
+    team.routes["GET /settings/feature-flags/"] = {"restrict_public_visibility": True}
+    plan_file = _write(tmp_path, members=[])
+    plan = json.loads(plan_file.read_text())
+    plan["owner_map"]["gis_admin"] = "bob"
+    for item in plan["items"]:
+        if item["id"] == A2:
+            item["target"]["visibility"] = "public"
+    plan_file.write_text(json.dumps(plan))
+    # The first commit is lost, leaving its previewed job pending.
+    service.commit = lambda seen, name: (500, _problem(500, "lost"))
+    assert _run(runner, plan_file)[0].exit_code != 0
+    [pending] = _state(plan_file)["items"][A2]["layer_jobs"].values()
+    del service.commit
+    parcels = DATASETS[0]
+    # The item's own write then fails, after the pass that settles the job.
+    team.routes[f"PATCH /datasets/{parcels}"] = (500, _problem(500, "boom"))
+    service.bodies("POST /ingest/commit/").clear()
+    start = len(team.seen)
+
+    _run(runner, plan_file)
+
+    [commit] = [
+        s.json()
+        for s in team.seen[start:]
+        if s.method == "POST" and s.url.endswith(f"/ingest/commit/{pending}")
+    ]
+    assert commit["visibility"] == "internal"
+    assert commit["title"] == "Parcels (public view) - Parcels"
+    assert _state(plan_file)["items"][A2]["status"] == "failed"
+    assert service.dataset(parcels, OPERATOR)["visibility"] == "internal"
+
+
 def test_cutover_counts_groups_a_non_admin_inventory_may_have_missed(
     runner, tmp_path, team
 ):
@@ -523,6 +559,29 @@ def test_cutover_counts_groups_a_non_admin_inventory_may_have_missed(
         "--accept-under-sharing",
     )
     assert payload["cutover"]["refused"] == []
+
+
+def test_a_cutover_refused_before_the_run_makes_or_changes_no_group(
+    runner, tmp_path, team, monkeypatch
+):
+    service = _service(team)
+    GroupsApi(team, service, existing=[])
+    plan_file = _write(tmp_path, members=["agol_bob"])
+    monkeypatch.setattr(migrate, "inventory_changes", lambda *a: "portal items changed")
+
+    result, payload = _migrate(
+        runner, plan_file, "--cutover", "--token", secrets.token_urlsafe(16)
+    )
+
+    assert result.exit_code == 1, result.output
+    assert payload["cutover"]["refused"] == ["incomplete-inventory"]
+    writes = [
+        f"{s.method} {s.url}"
+        for s in team.seen
+        if s.method != "GET" and "/admin/groups/" in s.url
+    ]
+    assert writes == []
+    assert not (plan_file.parent / "arcgis-migration-state.json").exists()
 
 
 def test_unread_members_and_pending_members_reach_the_cutover_checks(
@@ -1002,7 +1061,11 @@ def test_a_share_reads_the_grants_again_right_before_writing(monkeypatch):
         call=lambda fn, **kwargs: sent.append(kwargs["body"].to_dict())
     )
     ctx = SimpleNamespace(
-        geolens=geolens, save=lambda: None, operator_id=OPERATOR, sharing=None
+        shared_layers=None,
+        geolens=geolens,
+        save=lambda: None,
+        operator_id=OPERATOR,
+        sharing=None,
     )
     entry = ItemState(dataset_ids=[DATASETS[0]])
 
@@ -1099,7 +1162,11 @@ def test_a_dataset_share_follows_the_target_and_keeps_geolens_grants(
         call=lambda fn, **kwargs: puts.append(kwargs["body"].to_dict()["group_ids"])
     )
     ctx = SimpleNamespace(
-        geolens=geolens, save=lambda: None, operator_id=OPERATOR, sharing=None
+        shared_layers=None,
+        geolens=geolens,
+        save=lambda: None,
+        operator_id=OPERATOR,
+        sharing=None,
     )
     ds = DATASETS[0]
     entry = ItemState(
@@ -1136,6 +1203,7 @@ def test_a_dataset_share_follows_the_target_and_keeps_geolens_grants(
 def test_a_dataset_share_never_makes_a_private_dataset_restricted_off_plan(
     monkeypatch, visibility, target, current, granted, wanted, sent
 ):
+    """Each dataset holds the visibility this command last gave it."""
     from geolens_cli import arcgis_migrate_refresh as refresh
 
     monkeypatch.setattr(
@@ -1147,6 +1215,7 @@ def test_a_dataset_share_never_makes_a_private_dataset_restricted_off_plan(
     )
     puts: list[list[str]] = []
     ctx = SimpleNamespace(
+        shared_layers=None,
         geolens=SimpleNamespace(
             call=lambda fn, **kw: puts.append(kw["body"].to_dict()["group_ids"])
         ),
@@ -1156,7 +1225,10 @@ def test_a_dataset_share_never_makes_a_private_dataset_restricted_off_plan(
     )
     ds = DATASETS[0]
     entry = ItemState(
-        dataset_ids=[ds], groups={ds: granted} if granted else {}, granted={ds: granted}
+        dataset_ids=[ds],
+        groups={ds: granted} if granted else {},
+        granted={ds: granted},
+        visibility={ds: visibility},
     )
     item = {
         "id": "i1",
@@ -1172,6 +1244,110 @@ def test_a_dataset_share_never_makes_a_private_dataset_restricted_off_plan(
         assert puts == [sorted(sent)]
 
 
+@pytest.mark.parametrize("recorded", ["restricted", None])
+def test_a_dataset_made_private_in_geolens_is_not_shared_and_the_sharing_is_owed(
+    monkeypatch, recorded
+):
+    """A restricted item's dataset that is private in GeoLens, where this command last made it restricted or an older state file doesn't say, keeps that: its groups aren't put on it, nothing is recorded as shared, and every run returns the sharing as owed instead of failing the item."""
+    from geolens_cli import arcgis_migrate_refresh as refresh
+
+    monkeypatch.setattr(
+        refresh,
+        "get_dataset",
+        lambda ctx, dataset_id: SimpleNamespace(groups=[], visibility="private"),
+    )
+    puts: list = []
+    ctx = SimpleNamespace(
+        shared_layers=None,
+        geolens=SimpleNamespace(call=lambda fn, **kw: puts.append(kw)),
+        save=lambda: None,
+        operator_id=OPERATOR,
+        sharing=None,
+    )
+    ds = DATASETS[0]
+    entry = ItemState(dataset_ids=[ds], visibility={ds: recorded} if recorded else {})
+    item = {
+        "id": "i1",
+        "target": {"visibility": "restricted", "geolens_groups": [C], "groups": ["g1"]},
+    }
+
+    for with_map in (True, False, False):
+        [owed] = share(ctx, item, entry, with_map=with_map)
+
+        assert f"dataset {ds} was made private in GeoLens" in owed
+    assert puts == [] and entry.groups == {} and entry.granted == {}
+
+
+def test_a_share_records_no_visibility_it_did_not_move(monkeypatch):
+    """A group write leaves an internal or public dataset's visibility alone. One that turns internal between this command's read and its write was changed in GeoLens, so the record keeps what this command last wrote."""
+    from geolens_cli import arcgis_migrate_refresh as refresh
+
+    ds = DATASETS[0]
+    monkeypatch.setattr(
+        refresh,
+        "get_dataset",
+        lambda ctx, dataset_id: SimpleNamespace(groups=[], visibility="restricted"),
+    )
+    ctx = SimpleNamespace(
+        shared_layers=None,
+        geolens=SimpleNamespace(
+            call=lambda fn, **kw: SimpleNamespace(visibility="internal")
+        ),
+        save=lambda: None,
+        operator_id=OPERATOR,
+        sharing=None,
+    )
+    entry = ItemState(dataset_ids=[ds], visibility={ds: "restricted"})
+    target = {"visibility": "restricted", "geolens_groups": [C], "groups": ["g1"]}
+
+    assert share(ctx, {"id": "i1", "target": target}, entry) == []
+
+    assert entry.visibility == {ds: "restricted"} and entry.groups == {ds: [C]}
+
+
+def test_a_share_that_moves_a_dataset_to_restricted_records_that_visibility(
+    monkeypatch,
+):
+    """Sharing a private dataset makes it restricted in GeoLens, and removing its last group makes it private again. Both are this command's writes, so the record follows and the next share isn't taken for an edit."""
+    from geolens_cli import arcgis_migrate_refresh as refresh
+
+    ds = DATASETS[0]
+    held = {"groups": [], "visibility": "private"}
+    monkeypatch.setattr(
+        refresh,
+        "get_dataset",
+        lambda ctx, dataset_id: SimpleNamespace(
+            groups=[SimpleNamespace(id=g) for g in held["groups"]],
+            visibility=held["visibility"],
+        ),
+    )
+
+    def put(fn, **kw):
+        held["groups"] = kw["body"].to_dict()["group_ids"]
+        held["visibility"] = "restricted" if held["groups"] else "private"
+        return SimpleNamespace(visibility=held["visibility"])
+
+    ctx = SimpleNamespace(
+        shared_layers=None,
+        geolens=SimpleNamespace(call=put),
+        save=lambda: None,
+        operator_id=OPERATOR,
+        sharing=None,
+    )
+    entry = ItemState(dataset_ids=[ds], visibility={ds: "private"})
+
+    def item(visibility, groups):
+        target = {"visibility": visibility, "geolens_groups": groups, "groups": ["g1"]}
+        return {"id": "i1", "target": target}
+
+    assert share(ctx, item("restricted", [C]), entry) == []
+    assert entry.visibility == {ds: "restricted"} and held["groups"] == [C]
+    assert share(ctx, item("private", []), entry) == []
+    assert entry.visibility == {ds: "private"} and held["groups"] == []
+    assert share(ctx, item("restricted", [C]), entry) == []
+    assert held["groups"] == [C]
+
+
 def test_a_dataset_group_removed_in_geolens_and_shared_again_is_theirs(monkeypatch):
     from geolens_cli import arcgis_migrate_refresh as refresh
 
@@ -1185,6 +1361,7 @@ def test_a_dataset_group_removed_in_geolens_and_shared_again_is_theirs(monkeypat
     )
     puts: list = []
     ctx = SimpleNamespace(
+        shared_layers=None,
         geolens=SimpleNamespace(call=lambda fn, **kw: puts.append(kw)),
         save=lambda: None,
         operator_id=OPERATOR,
@@ -1304,6 +1481,7 @@ def test_a_dataset_changed_between_its_two_reads_isnt_shared(monkeypatch):
     monkeypatch.setattr(refresh, "changed_in_geolens", lambda *args: None)
     puts: list = []
     ctx = SimpleNamespace(
+        shared_layers=None,
         geolens=SimpleNamespace(call=lambda fn, **kw: puts.append(kw)),
         save=lambda: None,
         operator_id=OPERATOR,
@@ -1363,6 +1541,7 @@ def _map_ctx(monkeypatch, found, after=None, *, answers=True):
 
     monkeypatch.setattr(webmaps, "get_map", lambda geolens, map_id: reads["map"])
     ctx = SimpleNamespace(
+        shared_layers=None,
         geolens=SimpleNamespace(write=write, call=write),
         save=lambda: None,
         operator_id=OPERATOR,
@@ -1627,6 +1806,7 @@ def test_a_map_changed_after_the_check_isnt_written(monkeypatch):
     monkeypatch.setattr(webmaps, "get_map", lambda geolens, map_id: next(reads))
     puts: list = []
     ctx = SimpleNamespace(
+        shared_layers=None,
         geolens=SimpleNamespace(call=lambda fn, **kw: puts.append(kw)),
         save=lambda: None,
     )
@@ -1796,6 +1976,49 @@ def test_a_member_still_listed_but_unresolved_is_not_removed(
     assert _state(plan_file)["groups"]["g1"]["joined"] == {BOB: ["agol_bob"]}
 
 
+def _remap(plan_file: Path, name: str, to: str) -> None:
+    plan = json.loads(plan_file.read_text())
+    plan["owner_map"][name] = to
+    plan_file.write_text(json.dumps(plan))
+
+
+def test_a_corrected_owner_map_entry_moves_the_membership(
+    runner, tmp_path, team, up_to_date
+):
+    service = _service(team)
+    api = GroupsApi(team, service, existing=[])
+    plan_file = _write(tmp_path, members=["agol_bob"])
+    assert _run(runner, plan_file)[0].exit_code == 0
+    _remap(plan_file, "agol_bob", "agol_eve")
+
+    result, _ = _run(runner, plan_file)
+
+    assert result.exit_code == 0, result.output
+    assert api.removed == [BOB]
+    assert api.members[CREATED] == [EVE]
+    assert _state(plan_file)["groups"]["g1"]["joined"] == {EVE: ["agol_bob"]}
+
+
+def test_a_user_added_for_two_names_stays_while_one_still_resolves_to_them(
+    runner, tmp_path, team, up_to_date
+):
+    service = _service(team)
+    api = GroupsApi(team, service, existing=[])
+    plan_file = _write(tmp_path, members=["agol_bob", "agol_bob2"])
+    _remap(plan_file, "agol_bob2", "bob")
+    assert _run(runner, plan_file)[0].exit_code == 0
+    assert _state(plan_file)["groups"]["g1"]["joined"] == {
+        BOB: ["agol_bob", "agol_bob2"]
+    }
+    _remap(plan_file, "agol_bob", "agol_eve")
+
+    result, _ = _run(runner, plan_file)
+
+    assert result.exit_code == 0, result.output
+    assert api.removed == []
+    assert sorted(api.members[CREATED]) == [BOB, EVE]
+
+
 def test_a_member_added_in_geolens_stays_after_leaving_the_arcgis_group(
     runner, tmp_path, team, up_to_date
 ):
@@ -1919,7 +2142,7 @@ def test_members_a_v3_state_added_are_reported_once_and_kept(
     assert api.removed == []
     [warning] = [w for w in payload["group_warnings"] if "check them by hand" in w]
     assert "bob" in warning
-    assert _state(plan_file)["schema_version"] == "6"
+    assert _state(plan_file)["schema_version"] == "7"
 
     # A later run that reads the members neither warns again nor removes bob.
     _members_next_run(plan_file, [])
@@ -2025,7 +2248,11 @@ def test_members_without_an_account_print_as_one_line_however_many_groups():
                 "name": "Three",
                 "created": True,
                 "added": [],
-                "pending": [{"member": "d", "reason": "d has another email"}],
+                "pending": [
+                    {"member": "d", "reason": "d has another email"},
+                    # owner_map gives e a GeoLens name nobody has.
+                    {"member": "e", "reason": "renamed is not a GeoLens user yet"},
+                ],
             },
         }
     )
@@ -2036,10 +2263,12 @@ def test_members_without_an_account_print_as_one_line_however_many_groups():
     [summary] = [w for w in say.warn_lines if "aren't GeoLens users" in w]
     assert summary.startswith("3 ArcGIS member(s)") and ": a, b, c." in summary
     assert "admin users import --from-inventory" in summary
-    assert [w for w in say.warn_lines if w.startswith("d:")] == [
-        "d: d has another email (not in GeoLens group Three)"
+    assert [w for w in say.warn_lines if w.startswith(("d:", "e:"))] == [
+        "d: d has another email (not in GeoLens group Three)",
+        "e: renamed is not a GeoLens user yet (not in GeoLens group Three); "
+        "owner_map names that user, so create it or change owner_map",
     ]
-    assert len(say.warn_lines) == 2
+    assert len(say.warn_lines) == 3
 
 
 def test_a_rerun_prints_and_reports_the_groups_it_shared_and_removed(

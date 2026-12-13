@@ -4,7 +4,7 @@ Shared instructions live here; keep `CLAUDE.md` as only `@AGENTS.md`. Retain act
 
 ## Product
 
-GeoLens is a self-hosted spatial data catalog and map builder for one organization. It puts files, database tables, service snapshots and remote assets into one searchable catalog and records where each dataset came from. Teams build and share maps from that catalog and reach the data through open-standard APIs. Context: `README.md`, `EDITIONS.md`, and `CONTEXT.md` for domain vocabulary.
+GeoLens is a self-hosted spatial data catalog and map builder for one organization. It puts files, database tables, managed copies of services and remote assets into one searchable catalog and records where each dataset came from. Teams build and share maps from that catalog and reach the data through open-standard APIs. Context: `README.md`, `EDITIONS.md`, and `CONTEXT.md` for domain vocabulary.
 
 These commitments constrain every change:
 
@@ -17,7 +17,7 @@ These commitments constrain every change:
 
 ## Project Map
 
-Backend: `backend/app/{api,core,modules,platform,processing,standards}/`; migrations: `backend/alembic/`; tests: `backend/tests/`. React/Vite frontend: `frontend/src/` (map builder: `components/builder/`, `builder/` and `lib/builder/`; colocated Vitest tests); Playwright: `e2e/`. CLI: `cli/geolens_cli/`; read-only MCP server: `mcp/geolens_mcp/`; generated SDKs: `sdks/`; operations: `scripts/`, `db/`, `.github/`.
+Backend: `backend/app/{api,core,modules,platform,processing,standards}/`; migrations: `backend/alembic/`; tests: `backend/tests/`. React/Vite frontend: `frontend/src/` (map builder: `components/builder/`, `builder/` and `lib/builder/`; colocated Vitest tests); Playwright: `e2e/`. CLI: `cli/geolens_cli/`; MCP server (catalog reads, and map authoring with a `map_author` key): `mcp/geolens_mcp/`; generated SDKs: `sdks/`; operations: `scripts/`, `db/`, `.github/`.
 
 FastAPI serves catalog, standards and vector tiles; Titiler serves COG tiles. The worker runs Procrastinate jobs using PostgreSQL as its queue. Storage defaults to local files, with S3/MinIO and Azure options; Valkey provides caching. See [.github/ARCHITECTURE.md](.github/ARCHITECTURE.md) for topology and extension seams; manifests/lockfiles own dependency versions.
 
@@ -54,7 +54,7 @@ Commands start at the repository root unless specified. Setup: [.github/CONTRIBU
 - Schema changes: `make migrate`, then `make alembic-check` against a compatible DB at migration heads. `backend/tests/test_migration_upgrade_contract.py` (database-free) checks each `upgrade()` against the rolling-upgrade review rule.
 - Backend: `make test` / `make test-cov` use the API container. Python changes require `cd backend && uv run ruff check . && uv run ruff format --check .`. Coverage floor: 80%; McCabe limit: 15; `backend/pyproject.toml`'s `per-file-ignores` may only shrink.
 - Frontend: `cd frontend && API_PROXY_TARGET=http://localhost:8001 npm run dev`. Gates: `npm run build && npm run lint && npm run typecheck && npm run test:coverage` from `frontend/`; `npx tsc --noEmit` does not check this project. Focused test: `npx vitest run src/path/foo.test.ts`.
-- E2E needs a running stack: `npm run e2e` / `npm run e2e:smoke`; focused: `npx playwright test e2e/foo.spec.ts --project=chromium`. Run relevant smoke groups for user-flow changes: `e2e:smoke:core` gates PRs that touch the stack, and `e2e:smoke:audit` covers accessibility, record detail and the showcase; see the contributor guide. For a manual browser check through the Playwright MCP (sign-in, locators, screenshots, cleanup), read `docs/agents/browser-smoke.md`.
+- E2E needs a running stack: `npm run e2e` / `npm run e2e:smoke`; focused: `npx playwright test e2e/foo.spec.ts --project=chromium`. Run relevant smoke groups for user-flow changes: `e2e:smoke:core` gates PRs that touch the stack, and `e2e:smoke:audit` covers accessibility and record detail, plus the showcase when run as `E2E_SHOWCASE_SEEDED=1 npm run e2e:smoke:audit` on a stack seeded with `scripts/seed-showcase.py`; see the contributor guide. For a manual browser check through the Playwright MCP (sign-in, locators, screenshots, cleanup), read `docs/agents/browser-smoke.md`.
 - Contracts: `make openapi-check`, `make sdks-check` (regenerates files), `make cli-test` (includes DB integration), `make mcp-test`.
 - Rolling upgrades: `scripts/previous-release-compat.sh` (Docker and uv, free ports) runs the newest release and the newest of the previous minor line from their published images, upgrades the schema to this tree's heads under them, and reads a dataset, its OGC items and an ingest. Run it before tagging and for any migration that drops, renames or tightens a column; CI runs it as Previous-Release Compatibility on migration and model changes and on pushes to main.
 - Versions: `make bump VERSION=X.Y.Z`; never edit versions individually. Gate: `make version-check`.
@@ -63,7 +63,7 @@ Commands start at the repository root unless specified. Setup: [.github/CONTRIBU
 
 Run focused tests during development and affected package gates before completion. Documentation-only edits need link/command checks and `git diff --check`, not application suites. Report failed or unrun checks accurately.
 
-Host backend: `make env-test` creates gitignored `.env.test` without overwriting it. DB-backed tests need matching test DB credentials/port (template: 5434). `docker compose up -d --wait db` starts the dev DB; generated dev credentials may differ from the test template.
+Host backend: `make env-test` creates gitignored `.env.test` without overwriting it, copying the database password from the dev stack's `.env` (the main checkout's when run in a worktree). DB-backed tests need matching test DB credentials/port (template: 5434); a `.env.test` made before the dev password changed keeps the old one. `docker compose up -d --wait db` starts the dev DB.
 
 ```bash
 (cd backend && set -a && source ../.env.test && set +a && uv run pytest tests/test_foo.py -v)
@@ -83,6 +83,8 @@ make env-test
 python3 backend/tests/finding_markers.py
 ```
 
+After adding or editing a timer wait in any test (`time.sleep`, `asyncio.sleep`, Playwright `waitForTimeout`, a `setTimeout` sleep), also run `python3 backend/tests/wait_reasons.py`: each needs a `test-wait: <reason>` comment on its line or the line above.
+
 Keep tracked `_MODULE_LOC_CAPS` entries in `test_layering.py` at exact line counts with a brief current rationale, not a history of cap changes; follow its inclusion test for newly oversized modules.
 
 `make ai-evals` costs live provider tokens and needs the dev DB/provider key (normally `ANTHROPIC_API_KEY`). Ensure `.env.test`, if present, does not override working dev credentials.
@@ -97,7 +99,7 @@ Frontend change: from the worktree run `cd frontend && API_PROXY_TARGET=http://l
 
 - API schema changes, including published route docstrings/Pydantic field descriptions, require `make sdks` (refreshes OpenAPI and both SDKs), then `cd frontend && npm run types:generate`. Frontend drift gate: `npm run types:check`. Commit generated changes only when source changes require them.
 - Never hand-edit generated SDK code or `frontend/src/types/api.generated.ts`. SDK auth/entry wrappers (`auth.py`, `__init__.py`, `auth.ts`, `index.ts`) are hand-maintained; CLI and MCP wrap the SDK.
-- New UI strings use `t()` with keys in all five locales (en/es/fr/de/zh); run `cd frontend && npm run test:i18n`. `defaultValue` is insufficient. Keep plural suffixes consistent; `_many` does not fall back to `_other`. French count 0 uses `_one`, so interpolate `{{count}}` instead of hardcoding 1.
+- New UI strings use `t()` with keys in all five locales (en/es/fr/de/zh); run `cd frontend && npm run test:i18n`. `defaultValue` is insufficient. Keep plural suffixes consistent. With i18next 27 a lookup for the many form tries `key_many`, then the base `key`, then `key_other` in the same language, so a missing `_many` shows the base key or the `_other` form. Spanish and French use `_many` for exact millions, so add it where a count can reach a million; otherwise "1000000 de filas" reads "1000000 filas". French count 0 uses `_one`, so interpolate `{{count}}` instead of hardcoding 1.
 - Comments explain non-obvious reasons or constraints; docstrings state contracts. Remove comments that repeat names or nearby code. Prefer a short explanation such as `// Storage may be unavailable; guest browsing must still work.` Describe the current state and its reason rather than instructing the next editor ("this module must only import X"); a maintenance constraint belongs in a test or gate, not in a standing comment.
 - Keep provenance in Git history, issues and PRs. Do not prefix source comments/docstrings with `fix(#1234)`, phase IDs, review rounds, agent names or private finding codes. Retain a reference only when it supplies essential context the local explanation cannot express; state the current constraint first and keep the reference brief.
 - Preserve functional annotations such as `noqa`, `type: ignore`, `eslint-disable`, `@ts-expect-error`, `# broad:` and CodeQL directives. Legacy finding-marker checks permit anchored references but do not require them: remove unnecessary tags rather than adding anchors to satisfy a check. Never remove the safety rationale merely to remove its tag.

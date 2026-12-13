@@ -1,9 +1,9 @@
 """Only ``platform/dataset_origin.py`` writes a dataset's origin pointer.
 
-``origin_uri`` and ``origin_ref`` change only through ``set_dataset_origin`` and
-``set_postgis_origin``, which run ``build_origin_ref``'s allowlist (ADR-002
-invariant 4) and clear the stored probe verdict. This walks every module under
-``backend/app/`` and fails on any other write it can see:
+``origin_uri`` and ``origin_ref`` change only through ``restamp``, whose
+``SourceBinding`` holds only what ``build_origin_ref``'s allowlist builds
+(ADR-002 invariant 4), and which clears the stored probe verdict. This walks
+every module under ``backend/app/`` and fails on any other write it can see:
 
 - ORM attributes: assignment, ``del``, item writes, ``|=`` and mutating methods
   on the stored dict (reached as ``x.origin_ref``, ``getattr(x, "origin_ref")``
@@ -70,12 +70,11 @@ import pytest
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 APP_ROOT = BACKEND_ROOT / "app"
 OWNER = "app/platform/dataset_origin.py"
-# Every write the owner module makes, by enclosing function. set_postgis_origin
-# writes through set_dataset_origin.
+# Every write the owner module makes, by enclosing function.
 OWNER_WRITES = Counter(
     {
-        ("set_dataset_origin", "writes .origin_ref"): 1,
-        ("set_dataset_origin", "writes .origin_uri"): 1,
+        ("restamp", "writes .origin_ref"): 1,
+        ("restamp", "writes .origin_uri"): 1,
     }
 )
 
@@ -950,6 +949,13 @@ NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         2,
         "db.refresh() reloads the columns after the run is reserved",
     ),
+    (
+        "app/modules/catalog/datasets/api/router_refresh_database.py",
+        "dispatch_database_refresh",
+    ): (
+        2,
+        "db.refresh() reloads the columns after the run is reserved",
+    ),
     ("app/modules/catalog/datasets/domain/helpers.py", "dataset_to_response"): (
         2,
         "builds the API response from the stored columns",
@@ -962,6 +968,13 @@ NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "the response field's description",
     ),
+    (
+        "app/modules/catalog/datasets/domain/service_lifecycle.py",
+        "_owns_live_relation",
+    ): (
+        1,
+        "session.refresh() reloads the binding before the DROP decision",
+    ),
     ("app/platform/dataset_origin.py", "build_origin_ref"): (
         1,
         "the allowlist's refusal message names the column",
@@ -970,21 +983,34 @@ NAME_ALLOWLIST: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "an INSERT into dataset_versions that reads origin_ref->>'file_hash'",
     ),
+    ("app/processing/ingest/tasks_database.py", "ingest_database"): (
+        2,
+        "the ref and pointer captured at import, stamped through restamp at commit",
+    ),
+    ("app/processing/ingest/tasks_database.py", "_DatabaseRefresh.write"): (
+        2,
+        "hands the database ref and pointer to _write_reupload_catalog, which "
+        "stamps them through restamp",
+    ),
+    ("app/processing/ingest/tasks_reupload.py", "_hold_live_table"): (
+        1,
+        "session.refresh() reloads the binding the swap's refusal reads",
+    ),
     ("app/processing/ingest/tasks_reupload.py", "_FileReupload.write"): (
         1,
-        "hands the upload ref to _write_reupload_catalog, which stamps it through set_dataset_origin",
+        "hands the upload ref to _write_reupload_catalog, which stamps it through restamp",
     ),
     ("app/processing/ingest/tasks_reupload.py", "_ServiceReupload.write"): (
         1,
-        "hands the service ref to _write_reupload_catalog, which stamps it through set_dataset_origin",
+        "hands the service ref to _write_reupload_catalog, which stamps it through restamp",
     ),
     ("app/processing/ingest/tasks_vector.py", "ingest_file"): (
         1,
-        "the ref captured at import, stamped through set_dataset_origin at commit",
+        "the ref captured at import, stamped through restamp at commit",
     ),
     ("app/processing/ingest/tasks_vector.py", "ingest_service"): (
         1,
-        "the ref captured at import, stamped through set_dataset_origin at commit",
+        "the ref captured at import, stamped through restamp at commit",
     ),
 }
 
@@ -1111,9 +1137,8 @@ def test_only_the_binding_module_writes_origin_columns() -> None:
         for line, _, what in binding_writes(source):
             violations.append(f"{rel}:{line}: {what}")
     assert not violations, (
-        "origin_uri/origin_ref are written only by set_dataset_origin or "
-        "set_postgis_origin in backend/app/platform/dataset_origin.py:\n"
-        + "\n".join(violations)
+        "origin_uri/origin_ref are written only by restamp in "
+        "backend/app/platform/dataset_origin.py:\n" + "\n".join(violations)
     )
 
 
@@ -1137,7 +1162,7 @@ def test_every_name_for_a_column_is_at_an_allowlisted_site() -> None:
     problems = tree_problems(dict(_app_sources(owner=True)), NAME_ALLOWLIST)
     assert not problems, (
         "A string, keyword or attribute naming origin_ref/origin_uri can write "
-        "them. Write through set_dataset_origin, or record the site in "
+        "them. Write through restamp, or record the site in "
         "NAME_ALLOWLIST with its count and why it is no write:\n" + "\n".join(problems)
     )
 
@@ -1222,10 +1247,7 @@ def test_same_named_methods_in_two_classes_are_separate_sites() -> None:
 def test_a_second_mention_in_an_allowlisted_method_fails() -> None:
     rel = "app/processing/ingest/tasks_reupload.py"
     source = (BACKEND_ROOT / rel).read_text(encoding="utf-8")
-    anchor = (
-        '            origin_ref={"filename": self.source_filename, '
-        '"file_hash": self.file_hash},\n'
-    )
+    anchor = "                **self._geometry_fields(),\n            },\n"
     assert source.count(anchor) == 1
     extra = source.replace(anchor, anchor + "            origin_uri=None,\n")
     assert site_problems(rel, source, NAME_ALLOWLIST) == []
@@ -1283,8 +1305,8 @@ def test_the_owner_module_writes_only_inside_its_setter() -> None:
             "def project_unknown(",
         ),
         (
-            "    dataset.origin_uri = uri\n",
-            "    dataset.origin_uri = uri\n    dataset.origin_uri = uri\n",
+            "    dataset.origin_uri = binding.uri\n",
+            "    dataset.origin_uri = binding.uri\n    dataset.origin_uri = binding.uri\n",
         ),
     ],
     ids=["second_function", "second_site_in_the_setter"],

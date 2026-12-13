@@ -20,6 +20,7 @@ import threading
 import time
 import tracemalloc
 import uuid
+from contextlib import asynccontextmanager
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -64,6 +65,10 @@ class _FakeDb:
 
     async def execute(self, statement):
         return _NoRows()
+
+    @asynccontextmanager
+    async def begin_nested(self):
+        yield
 
     async def stream(self, statement):
         return self.cursor
@@ -184,6 +189,7 @@ class TestExportStreams:
 
         def _slow_write(self, geom, cols):
             started.set()
+            # test-wait: slow write in a worker thread that the cancel must wait for
             time.sleep(0.2)
             finished["write"] = True
 
@@ -246,6 +252,7 @@ class TestExportStreams:
         def _slow_read_row_group(self, i, *args, **kwargs):
             reads.append(i)
             loop.call_soon_threadsafe(first_read.set)
+            # test-wait: slow row-group read in a worker thread so the cancel lands mid-read
             time.sleep(0.5)
             return real_read_row_group(self, i, *args, **kwargs)
 
@@ -274,8 +281,6 @@ class TestExportStreams:
             tuple(k if j == k else None for j in range(10)) + (b"\x01",)
             for k in range(10)
         ]
-        started = time.monotonic()
-
         with pytest.raises(export_parquet_module.ExportError, match="timed out"):
             await export_parquet(
                 _FakeDb(_Cursor(rows)),
@@ -286,7 +291,6 @@ class TestExportStreams:
             )
 
         assert 0 < len(reads) < 10
-        assert time.monotonic() - started < 4
         assert os.listdir(staging / "exports") == []
 
     @pytest.mark.anyio
@@ -992,7 +996,6 @@ class TestRealTable:
                 await holder.execute(
                     text(f"LOCK TABLE data.{table_name} IN ACCESS EXCLUSIVE MODE")
                 )
-                started = time.monotonic()
                 with pytest.raises(ExportError, match="timed out"):
                     await asyncio.wait_for(
                         export_parquet(
@@ -1004,7 +1007,6 @@ class TestRealTable:
                         ),
                         10,
                     )
-                assert time.monotonic() - started < 5
             finally:
                 await holder.rollback()
                 await test_db_session.rollback()

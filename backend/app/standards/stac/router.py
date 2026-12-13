@@ -8,11 +8,9 @@ see public + their owned private + any restricted records granted to their roles
 from __future__ import annotations
 
 import json
-import re
 import time
 import uuid
 from collections.abc import Sequence
-from datetime import datetime
 from typing import Any, TypeVar
 
 from urllib.parse import urlencode
@@ -21,14 +19,20 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, or_, select
+import shapely
+from shapely.errors import ShapelyError
+from sqlalchemy import false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.db.read_snapshot import snapshot_read
 from app.modules.catalog.collections.models import Collection, CollectionDataset
+from app.core.temporal import temporal_interval
 from app.core.config import settings
+from app.core.db.pg_ranges import INT8_MAX
 from app.core.identity import Identity
 from app.core.record_types import RASTER_FAMILY_RECORD_TYPES
+from app.core.statement_timeout import bound_anonymous_reads, bound_every_read
 from app.modules.auth.dependencies import (
     get_optional_user,
     get_optional_user_no_security_schema,
@@ -54,13 +58,15 @@ from app.modules.catalog.features.service import parse_bbox
 from app.core.dependencies import get_db
 from app.core.public_urls import get_public_api_url, get_public_app_url
 from app.platform.cache import (
+    fenced_cache_key,
+    prune_older_generations,
     get_cache,
     tenant_cache_context_available,
-    tenant_cache_key,
 )
 from app.platform.extensions import get_catalog_port
 from app.standards.ogc.errors import ERROR_RESPONSES_PUBLIC, NOT_FOUND_RESPONSE
 from app.standards.ogc.utils import (
+    validate_rfc3339_datetime,
     content_language_for_record_languages,
     link_header_value,
     parse_accept_languages,
@@ -91,7 +97,9 @@ from app.standards.stac.serializer import (
 )
 from app.platform.storage import get_storage
 
-stac_router = APIRouter(prefix="/stac", tags=["STAC"])
+stac_router = APIRouter(
+    prefix="/stac", tags=["STAC"], dependencies=[Depends(bound_anonymous_reads)]
+)
 
 
 class GeoJSONResponse(JSONResponse):
@@ -112,6 +120,12 @@ _STAC_MAX_LIMIT = 200
 # Each id becomes a bind parameter, and asyncpg refuses a query with more
 # than 32,767 of them.
 _STAC_MAX_LIST_ITEMS = 1000
+
+# A followed link becomes a request line. nginx's 16 KB header buffers and the
+# 8 KB request-line limits common in other proxies take this length with room
+# to spare. Below it, a POST search keeps GET links, because a client that
+# ignores `method` would page an unfiltered catalog from a POST link's bare href.
+_STAC_GET_LINK_MAX_CHARS = 4096
 
 # STAC Items must be collection-scoped to remain browsable by machine clients.
 # This virtual collection does not create or mutate a catalog Collection; it is
@@ -197,6 +211,18 @@ def _stac_page_url(
     return f"{base_href}?{urlencode(params)}"
 
 
+def _first_day():
+    """First day an item covers, as a date. A record with no bounds is an item
+    at its created_at, so an extent built from these days reaches every item."""
+    created_day = func.date(func.timezone("UTC", Record.created_at))
+    return func.coalesce(Record.temporal_start, Record.temporal_end, created_day)
+
+
+def _last_day():
+    created_day = func.date(func.timezone("UTC", Record.created_at))
+    return func.coalesce(Record.temporal_end, Record.temporal_start, created_day)
+
+
 def _parse_extent_row(
     ext_row: tuple | None,
 ) -> tuple[list[float] | None, list[str | None] | None, str | None]:
@@ -209,9 +235,7 @@ def _parse_extent_row(
     temporal_extent = None
     spatial_extent = rollup_bbox(ext_row[:6]) if ext_row else None
     if ext_row and (ext_row[6] is not None or ext_row[7] is not None):
-        t_start = ext_row[6].isoformat() + "T00:00:00Z" if ext_row[6] else None
-        t_end = ext_row[7].isoformat() + "T00:00:00Z" if ext_row[7] else None
-        temporal_extent = [t_start, t_end]
+        temporal_extent = temporal_interval(ext_row[6], ext_row[7])[0]
     license = _collapse_licenses(ext_row[8]) if ext_row else None
     return spatial_extent, temporal_extent, license
 
@@ -337,6 +361,7 @@ async def _dataset_to_stac_item(
         cog_download=await can_download_raster_cog(
             db, dataset, user, user_roles, may_export=may_export
         ),
+        raster_meta=raster_meta,
     )
 
     if collection_id is None:
@@ -395,64 +420,6 @@ async def _visible_derived_from_id(
     )
     found = (await db.execute(stmt)).scalars().first()
     return str(source_id) if found is not None else None
-
-
-# RFC 3339 date-time as required by the STAC API spec: full date + time with a
-# Z or numeric UTC offset. The shared parse_ogc_datetime is deliberately more
-# lenient (day-granular, bare dates), so STAC validates syntax first.
-_RFC3339_DATETIME_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$"
-)
-
-
-def _validate_stac_datetime(datetime_str: str) -> str:
-    """Enforce STAC's strict RFC 3339 datetime syntax, returning a normalized
-    value (empty open-interval ends become ``..``) for the shared parser."""
-
-    def _parse_side(part: str) -> datetime | None:
-        if part in ("", ".."):
-            return None
-        if not _RFC3339_DATETIME_RE.match(part):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid RFC 3339 datetime: {part!r}",
-            )
-        try:
-            # RFC 3339 allows lowercase t/z; fromisoformat does not.
-            return datetime.fromisoformat(part.upper())
-        except ValueError as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid RFC 3339 datetime: {e}",
-            )
-
-    if "/" in datetime_str:
-        parts = datetime_str.split("/")
-        if len(parts) != 2:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid datetime interval: expected exactly one '/'",
-            )
-        start, end = (_parse_side(p) for p in parts)
-        if start is None and end is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid datetime interval: both ends are open",
-            )
-        if start is not None and end is not None and start > end:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid datetime interval: start is after end",
-            )
-        return f"{parts[0] or '..'}/{parts[1] or '..'}"
-
-    _parse_side(datetime_str)
-    if datetime_str == "..":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid datetime: '..' is only valid inside an interval",
-        )
-    return datetime_str
 
 
 def _base_published_raster_query(
@@ -572,12 +539,14 @@ _stac_stored_keys: dict[str, float] = {}  # key -> expiry (monotonic)
 _M = TypeVar("_M", bound=BaseModel)
 
 
-def _anon_cache_key(name: str, user: Identity | None, stac_api_url: str) -> str | None:
+async def _anon_cache_key(
+    db: AsyncSession, name: str, user: Identity | None, stac_api_url: str
+) -> str | None:
     """Cache key for anonymous callers only; they share one visibility, so the
     API URL is the only varying part."""
     if user is not None or not tenant_cache_context_available():
         return None
-    return tenant_cache_key(f"catalog:stac:{name}:{stac_api_url}")
+    return await fenced_cache_key(db, "catalog", f"catalog:stac:{name}:{stac_api_url}")
 
 
 async def _anon_cache_get(key: str | None, model: type[_M]) -> _M | None:
@@ -590,6 +559,8 @@ async def _anon_cache_put(key: str | None, result: BaseModel) -> None:
         now = time.monotonic()
         for stale in [k for k, t in _stac_stored_keys.items() if t <= now]:
             del _stac_stored_keys[stale]
+        if passed := prune_older_generations(_stac_stored_keys, key):
+            await get_cache().delete_many(*passed)
         if len(_stac_stored_keys) < _STAC_ANON_CACHE_MAX_KEYS:
             _stac_stored_keys[key] = now + _STAC_ANON_CACHE_TTL
             await get_cache().set(
@@ -615,7 +586,7 @@ async def landing_page(
 ) -> StacCatalog:
     """STAC Catalog landing page."""
     stac_api_url, _ = await _resolve_urls(db, request)
-    cache_key = _anon_cache_key("landing", user, stac_api_url)
+    cache_key = await _anon_cache_key(db, "landing", user, stac_api_url)
     if (hit := await _anon_cache_get(cache_key, StacCatalog)) is not None:
         return hit
     result = await _build_landing_page(db, user, stac_api_url)
@@ -692,7 +663,9 @@ async def _build_landing_page(
     )
 
 
-@stac_router.get("/api", include_in_schema=False)
+@stac_router.get(
+    "/api", include_in_schema=False, dependencies=[Depends(bound_every_read)]
+)
 async def service_desc(request: Request) -> Response:
     """The OpenAPI document, served with the media type the landing page's
     service-desc link advertises (the shared /openapi.json route always
@@ -707,6 +680,7 @@ async def service_desc(request: Request) -> Response:
     "/conformance",
     response_model=StacConformance,
     summary="Get the STAC conformance classes",
+    dependencies=[Depends(bound_every_read)],
 )
 async def conformance() -> StacConformance:
     """STAC API conformance classes."""
@@ -728,7 +702,7 @@ async def get_collections(
 ) -> StacCollectionListResponse:
     """List all STAC Collections."""
     stac_api_url, _ = await _resolve_urls(db, request)
-    cache_key = _anon_cache_key("collections", user, stac_api_url)
+    cache_key = await _anon_cache_key(db, "collections", user, stac_api_url)
     if (
         hit := await _anon_cache_get(cache_key, StacCollectionListResponse)
     ) is not None:
@@ -761,8 +735,8 @@ async def _build_collection_list(
             select(
                 CollectionDataset.collection_id,
                 *rollup_bbox_columns(visible_extent_column(user, user_roles)),
-                func.min(Record.temporal_start),
-                func.max(Record.temporal_end),
+                func.min(_first_day()),
+                func.max(_last_day()),
                 func.array_agg(func.distinct(Record.license)),
             )
             .select_from(Record)
@@ -968,8 +942,8 @@ async def get_collection(
         extent_stmt = (
             select(
                 *rollup_bbox_columns(visible_extent_column(user, user_roles)),
-                func.min(Record.temporal_start),
-                func.max(Record.temporal_end),
+                func.min(_first_day()),
+                func.max(_last_day()),
                 func.array_agg(func.distinct(Record.license)),
             )
             .select_from(Record)
@@ -1078,6 +1052,7 @@ async def get_collection_items(
     offset: int = Query(
         0,
         ge=0,
+        le=INT8_MAX,
         description=(
             "Legacy offset-based pagination. The page size is capped at "
             f"{_STAC_MAX_LIMIT}; the rel=next link advances one page at a "
@@ -1099,7 +1074,7 @@ async def get_collection_items(
 
     stmt = _base_published_raster_query(user, user_roles).where(collection_scope)
 
-    if bbox:
+    if bbox is not None:
         try:
             bbox_vals = parse_bbox(bbox)
         except (ValueError, TypeError) as e:
@@ -1109,7 +1084,7 @@ async def get_collection_items(
             )
         stmt = stmt.where(_visible_bbox_filter(user, user_roles, bbox_vals))
 
-    if datetime_param:
+    if datetime_param is not None:
         stmt = _apply_datetime_filter(stmt, datetime_param)
 
     count_stmt = select(func.count()).select_from(
@@ -1185,7 +1160,7 @@ async def get_collection_items(
 
     base_href = f"{stac_api_url}/collections/{collection_id}/items"
     active_params: dict[str, str] = {}
-    if bbox:
+    if bbox is not None:
         active_params["bbox"] = bbox
     if datetime_param:
         active_params["datetime"] = datetime_param
@@ -1380,14 +1355,24 @@ def _build_search_filters(
 ) -> tuple[list, bool]:
     """Build SQLAlchemy filter clauses for STAC search.
 
+    A literally empty ``collections`` or ``ids`` (``""`` or ``[]``) answers 400.
+    A ``collections`` value such as ``","`` or ``[""]`` names IDs that match
+    nothing, so the search returns no items, as for an unknown ID.
+
     Returns:
         A tuple of ``(filter_clauses, ids_empty)``. ``ids_empty`` is true when an ids
         parameter was provided but all values were invalid UUIDs, signaling
-        that the caller should return an empty result immediately.
+        that the caller should return an empty result once ``datetime`` validates.
     """
     filters = []
+    ids_empty = False
 
-    if ids:
+    if ids is not None:
+        if not ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="ids must name at least one item",
+            )
         id_strings = ids.split(",") if isinstance(ids, str) else ids
         parsed_ids = []
         for id_str in id_strings:
@@ -1398,9 +1383,17 @@ def _build_search_filters(
         if parsed_ids:
             filters.append(Dataset.id.in_(parsed_ids))
         else:
-            return [], True
+            # Keep building so a bad intersects or bbox still answers 400.
+            ids_empty = True
 
-    if collections:
+    if collections is not None:
+        # The STAC README asks for "one or more" collections; refusing none
+        # is a choice, since its OpenAPI schema sets no minItems.
+        if not collections:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="collections must name at least one collection",
+            )
         coll_strings = (
             collections.split(",") if isinstance(collections, str) else collections
         )
@@ -1434,19 +1427,29 @@ def _build_search_filters(
             filters.append(Dataset.id.in_([]))
 
     # bbox and intersects are mutually exclusive per the STAC Item Search spec.
-    if intersects and bbox:
+    if intersects is not None and bbox is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only one of bbox and intersects may be specified",
         )
 
-    if intersects:
+    if intersects is not None:
         intersects_str = (
             intersects if isinstance(intersects, str) else json.dumps(intersects)
         )
         try:
+            parsed = json.loads(intersects_str)
+            if isinstance(parsed, dict) and parsed.get("type") in (
+                "Feature",
+                "FeatureCollection",
+            ):
+                raise ValueError("expected a GeoJSON geometry, not a Feature")
+            # PostGIS reads GeoJSON members case-insensitively and honours a
+            # crs member, so it only ever sees what shapely parsed. Doubles and
+            # Z survive the round trip.
+            intersects_str = shapely.to_geojson(shapely.from_geojson(intersects_str))
             check_wrap_turns(json.loads(intersects_str))
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, ShapelyError) as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid intersects geometry: {e}",
@@ -1463,7 +1466,7 @@ def _build_search_filters(
                 ),
             )
         )
-    elif bbox:
+    elif bbox is not None:
         # Filter by bbox (only if intersects not provided). parse_bbox takes the
         # GET string and the POST list, so both spellings validate identically.
         try:
@@ -1475,7 +1478,7 @@ def _build_search_filters(
             )
         filters.append(_visible_bbox_filter(user, user_roles, bbox_vals))
 
-    return filters, False
+    return filters, ids_empty
 
 
 def _build_search_links(
@@ -1489,53 +1492,56 @@ def _build_search_links(
     collections: str | list[str] | None = None,
     ids: str | list[str] | None = None,
     intersects: str | dict | None = None,
+    post: bool = False,
 ) -> list[StacLink]:
-    """Build pagination and navigation links for STAC search results."""
+    """Build pagination and navigation links for STAC search results.
+
+    A POST search whose GET link would be longer than
+    ``_STAC_GET_LINK_MAX_CHARS`` gets a POST link instead, whose ``body``
+    repeats the request with that page's offset.
+    """
     search_href = f"{stac_api_url}/search"
-    active_params: dict[str, str] = {}
-    if bbox:
-        active_params["bbox"] = (
-            bbox if isinstance(bbox, str) else ",".join(str(v) for v in bbox)
-        )
-    if datetime_str:
-        active_params["datetime"] = datetime_str
-    if collections:
-        active_params["collections"] = (
-            collections if isinstance(collections, str) else ",".join(collections)
-        )
-    if ids:
-        active_params["ids"] = ids if isinstance(ids, str) else ",".join(ids)
-    if intersects:
-        active_params["intersects"] = (
-            intersects if isinstance(intersects, str) else json.dumps(intersects)
-        )
+    filters: dict = {
+        "bbox": bbox,
+        "datetime": datetime_str or None,
+        "collections": collections or None,
+        "ids": ids or None,
+        "intersects": intersects,
+    }
+    filters = {key: value for key, value in filters.items() if value is not None}
+
+    params: dict[str, str] = {}
+    for key, value in filters.items():
+        if isinstance(value, str):
+            params[key] = value
+        elif key == "intersects":
+            params[key] = json.dumps(value)
+        else:
+            params[key] = ",".join(str(v) for v in value)
+
+    def page_link(rel: str, page_offset: int) -> StacLink:
+        href = _stac_page_url(search_href, page_offset, limit, params)
+        if post and len(href) > _STAC_GET_LINK_MAX_CHARS:
+            # The full body rather than a token with `merge: true`: a client
+            # that ignores `merge` would otherwise page through unfiltered
+            # results.
+            return StacLink(
+                rel=rel,
+                href=search_href,
+                type="application/geo+json",
+                method="POST",
+                body={**filters, "limit": limit, "offset": page_offset},
+            )
+        return StacLink(rel=rel, href=href, type="application/geo+json")
 
     links = [
-        StacLink(
-            rel="self",
-            href=_stac_page_url(search_href, offset, limit, active_params),
-            type="application/geo+json",
-        ),
+        page_link("self", offset),
         StacLink(rel="root", href=f"{stac_api_url}/", type="application/json"),
     ]
     if offset + limit < matched:
-        links.append(
-            StacLink(
-                rel="next",
-                href=_stac_page_url(search_href, offset + limit, limit, active_params),
-                type="application/geo+json",
-            )
-        )
+        links.append(page_link("next", offset + limit))
     if offset > 0:
-        links.append(
-            StacLink(
-                rel="prev",
-                href=_stac_page_url(
-                    search_href, max(0, offset - limit), limit, active_params
-                ),
-                type="application/geo+json",
-            )
-        )
+        links.append(page_link("prev", max(0, offset - limit)))
 
     return links
 
@@ -1556,6 +1562,7 @@ async def _execute_search(
     offset: int = 0,
     public_app_url: str | None = None,
     preferred_languages: Sequence[str] | None = None,
+    post: bool = False,
 ) -> JSONResponse:
     """Shared STAC Item Search logic for GET and POST endpoints.
 
@@ -1570,6 +1577,13 @@ async def _execute_search(
         ids=ids,
         collections=collections,
     )
+
+    stmt = _base_published_raster_query(user, user_roles)
+    for f in filters:
+        stmt = stmt.where(f)
+
+    if datetime_str is not None:
+        stmt = _apply_datetime_filter(stmt, datetime_str)
 
     if ids_empty:
         result = StacItemCollection(
@@ -1587,13 +1601,6 @@ async def _execute_search(
             context={"limit": limit, "returned": 0, "matched": 0},
         )
         return _item_collection_response(result)
-
-    stmt = _base_published_raster_query(user, user_roles)
-    for f in filters:
-        stmt = stmt.where(f)
-
-    if datetime_str:
-        stmt = _apply_datetime_filter(stmt, datetime_str)
 
     count_stmt = select(func.count()).select_from(
         stmt.with_only_columns(Dataset.id).subquery()
@@ -1698,6 +1705,7 @@ async def _execute_search(
         collections=collections,
         ids=ids,
         intersects=intersects,
+        post=post,
     )
 
     result = StacItemCollection(
@@ -1760,6 +1768,7 @@ async def search_get(
     offset: int = Query(
         0,
         ge=0,
+        le=INT8_MAX,
         description=(
             "Legacy offset-based pagination. The page size is capped at "
             f"{_STAC_MAX_LIMIT}; a high offset is costly to serve."
@@ -1828,6 +1837,7 @@ class StacSearchBody(BaseModel):
     offset: int = Field(
         default=0,
         ge=0,
+        le=INT8_MAX,
         description="Number of items to skip for pagination.",
     )
 
@@ -1851,6 +1861,7 @@ class StacSearchBody(BaseModel):
     response_class=GeoJSONResponse,
     responses=ERROR_RESPONSES_PUBLIC,
     summary="Search STAC items with POST",
+    dependencies=[Depends(snapshot_read)],
 )
 async def search_post(
     body: StacSearchBody,
@@ -1879,6 +1890,7 @@ async def search_post(
         offset=max(0, body.offset),
         public_app_url=public_app_url,
         preferred_languages=parse_accept_languages(request),
+        post=True,
     )
 
 
@@ -1889,47 +1901,46 @@ def _apply_datetime_filter(stmt, datetime_str: str):
     search/service.py so STAC and OGC Records share one implementation.
     Malformed inputs raise HTTP 400 rather than being silently ignored.
     """
-    from app.modules.catalog.search.service import parse_ogc_datetime, utc_midnight
+    from app.modules.catalog.search.service import (
+        YEAR_ZERO,
+        parse_ogc_datetime,
+        parse_ogc_timestamps,
+    )
 
-    datetime_str = _validate_stac_datetime(datetime_str.strip())
+    datetime_str = validate_rfc3339_datetime(datetime_str.strip())
     start, end = parse_ogc_datetime(datetime_str)
+    window_start, window_end = parse_ogc_timestamps(datetime_str)
+    if end is YEAR_ZERO:
+        # Every item with a temporal bound shows a day at or after its bound,
+        # so none lies at or before year 0000.
+        return stmt.where(false())
 
-    # For records without temporal bounds, filter by created_at, matching the
-    # datetime advertised by dataset_to_ogc_record. parse_ogc_datetime truncates
-    # to days, so each bound includes any created_at within that day.
+    # A record with one bound is an item at that instant (STAC requires
+    # start_datetime and end_datetime together), so it spans just that day.
+    # Records without temporal bounds filter by created_at, matching the
+    # datetime the item advertises. The date-typed columns match on each
+    # bound's UTC day; created_at, a timestamp, on the bound's instant (a bare
+    # date bound spans its day).
     null_temporal = Record.temporal_start.is_(None) & Record.temporal_end.is_(None)
+    first_day = func.coalesce(Record.temporal_start, Record.temporal_end)
+    last_day = func.coalesce(Record.temporal_end, Record.temporal_start)
     if "/" in datetime_str:
         if start is not None:
             stmt = stmt.where(
-                (Record.temporal_end >= start)
-                # A missing temporal_end is open-ended. Include it symmetrically with
-                # missing temporal_start so interval and instant queries agree.
-                | (Record.temporal_end.is_(None) & Record.temporal_start.isnot(None))
-                | (Record.temporal_start >= start)
-                | (null_temporal & (Record.created_at >= utc_midnight(start)))
+                (last_day >= start)
+                | (null_temporal & (Record.created_at >= window_start))
             )
         if end is not None:
             stmt = stmt.where(
-                (Record.temporal_start <= end)
-                # temporal_start NULL with temporal_end set = open start (-inf);
-                # always within any end bound. Null-null uses created_at,
-                # day-inclusive on the end bound.
-                | (Record.temporal_start.is_(None) & Record.temporal_end.isnot(None))
-                | (null_temporal & (Record.created_at < utc_midnight(end, 1)))
+                (first_day <= end) | (null_temporal & (Record.created_at < window_end))
             )
     elif start is not None:
-        # Single instant (day-granular) — match records whose temporal range
-        # contains it. Null-temporal records advertise datetime=created_at, so
-        # they match when created_at falls anywhere on the requested day.
-        range_contains = (
-            (Record.temporal_start <= start) | (Record.temporal_start.is_(None))
-        ) & ((Record.temporal_end >= start) | (Record.temporal_end.is_(None)))
         stmt = stmt.where(
-            (range_contains & ~null_temporal)
+            ((first_day <= start) & (last_day >= start))
             | (
                 null_temporal
-                & (Record.created_at >= utc_midnight(start))
-                & (Record.created_at < utc_midnight(start, 1))
+                & (Record.created_at >= window_start)
+                & (Record.created_at < window_end)
             )
         )
     return stmt

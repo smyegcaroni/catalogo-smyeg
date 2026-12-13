@@ -350,7 +350,7 @@ describe('ColorizedGeometryIcon line gradients (fix #1494)', () => {
     expect(gradient).not.toBeNull();
     expect(gradient).toHaveAttribute('gradientUnits', 'userSpaceOnUse');
 
-    const line = container.querySelector('line');
+    const line = container.querySelector('line:not(.hidden)');
     expect(line).toHaveAttribute('stroke', `url(#${gradient!.id})`);
     // The gradient must span the stroke it paints, not default to a unit box.
     expect(gradient).toHaveAttribute('x1', line!.getAttribute('x1')!);
@@ -367,7 +367,7 @@ describe('ColorizedGeometryIcon line gradients (fix #1494)', () => {
     );
 
     expect(container.querySelector('linearGradient')).toBeNull();
-    expect(container.querySelector('line')).toHaveAttribute('stroke', '#ef4444');
+    expect(container.querySelector('line:not(.hidden)')).toHaveAttribute('stroke', '#ef4444');
   });
 });
 
@@ -408,5 +408,246 @@ describe('LayerTypeIcon swatch', () => {
     const [ringed, ringless] = Array.from(container.querySelectorAll('.lucide-circle'));
     expect(ringed).toHaveAttribute('stroke', '#1d4ed8');
     expect(ringless).toHaveAttribute('stroke-width', '0');
+  });
+});
+
+describe('layer icons in forced colors', () => {
+  it('keeps a patterned polygon chip colours and gives it a system edge', () => {
+    const { container } = render(
+      <ColorizedGeometryIcon
+        geometryType="POLYGON"
+        colors={['#ff5a5f']}
+        layerId="x"
+        swatch={legendSwatch({ pattern: { id: 'geolens-fill-dots', tint: null } })}
+      />,
+    );
+    const chip = container.firstElementChild as HTMLElement;
+    expect(chip).toHaveClass('forced-color-adjust-none', 'forced-colors:outline-[CanvasText]');
+  });
+
+  const KEEP = 'forced-color-adjust-none';
+
+  it.each([
+    ['plain polygon', 'POLYGON', ['#ff5a5f'], 'svg.lucide-pentagon'],
+    ['gradient polygon', 'POLYGON', ['#ff5a5f', '#00f'], 'svg.lucide-pentagon'],
+    ['plain point', 'POINT', ['#ff5a5f'], 'svg.lucide-circle'],
+    ['gradient point', 'POINT', ['#ff5a5f', '#00f'], 'svg.lucide-circle'],
+  ])('gives a %s icon a system stroke in forced colors', (_name, geometryType, colors, selector) => {
+    const { container } = render(
+      <ColorizedGeometryIcon geometryType={geometryType} colors={colors} layerId="k" />,
+    );
+    expect(container.querySelector(selector)).toHaveClass(KEEP, 'forced-colors:[stroke:CanvasText]');
+  });
+
+  it('gives a stroke-only polygon icon a halo and leaves its authored ring', () => {
+    const { container } = render(
+      <ColorizedGeometryIcon
+        geometryType="POLYGON"
+        colors={['#ff5a5f']}
+        layerId="k"
+        swatch={legendSwatch({ fillOpacity: 0, stroke: { color: '#ff5a5f', width: 2 } })}
+      />,
+    );
+    const icon = container.querySelector('svg.lucide-pentagon') as SVGElement;
+    // An outline, not a drop shadow: a shadow paints under a translucent fill too.
+    expect(icon).toHaveClass(KEEP, 'forced-colors:outline-[CanvasText]');
+    expect(icon.getAttribute('class')).not.toContain('drop-shadow');
+    expect(icon.getAttribute('stroke')).toBe('#ff5a5f');
+    expect(icon.getAttribute('class')).not.toContain('forced-colors:[stroke:CanvasText]');
+  });
+
+  it.each([
+    ['plain line', ['#ff5a5f']],
+    ['gradient line', ['#ff5a5f', '#00f']],
+  ])('draws a system-coloured underlay under a %s icon', (_name, colors) => {
+    const { container } = render(
+      <ColorizedGeometryIcon geometryType="LINESTRING" colors={colors} layerId="k" />,
+    );
+    const svg = container.querySelector('svg[viewBox="0 0 14 14"]') as SVGElement;
+    expect(svg).toHaveClass(KEEP);
+    expect(svg.firstElementChild).toHaveClass('hidden', 'forced-colors:block', 'stroke-[CanvasText]');
+  });
+
+  it('gives the line underlay the foreground dash pattern', () => {
+    const { container } = render(
+      <ColorizedGeometryIcon
+        geometryType="LINESTRING"
+        colors={['#ff5a5f']}
+        layerId="k"
+        styleHints={{ dashPattern: [2, 1] }}
+      />,
+    );
+    const svg = container.querySelector('svg[viewBox="0 0 14 14"]') as SVGElement;
+    const [underlay, knockout, line] = Array.from(svg.querySelectorAll('line'));
+    expect(underlay).toHaveClass('hidden');
+    expect(knockout).toHaveClass('hidden', 'stroke-[Canvas]');
+    expect(knockout.getAttribute('stroke-dasharray')).toBe('3 1.5');
+    expect(knockout.getAttribute('stroke-width')).toBe(line.getAttribute('stroke-width'));
+    // Dash arrays are in user units, so the same array keeps each halo dash in phase.
+    expect(line.getAttribute('stroke-dasharray')).toBe('3 1.5');
+    expect(underlay.getAttribute('stroke-dasharray')).toBe('3 1.5');
+  });
+
+  it('draws a dashed halo with butt caps so a tight gap stays open', () => {
+    const { container } = render(
+      <ColorizedGeometryIcon
+        geometryType="LINESTRING"
+        colors={['#ff5a5f']}
+        layerId="k"
+        styleHints={{ dashPattern: [4, 2], strokeWidth: 1.5 }}
+      />,
+    );
+    const lines = Array.from(container.querySelectorAll('svg[viewBox="0 0 14 14"] line'));
+    expect(lines.map((l) => l.getAttribute('stroke-linecap'))).toEqual(['butt', 'butt', 'butt']);
+    expect(lines[2].getAttribute('stroke-dasharray')).toBe('6 3');
+  });
+
+  const iconLines = (dashPattern: number[], strokeWidth?: number) => {
+    const { container } = render(
+      <ColorizedGeometryIcon geometryType="LINESTRING" colors={['#ff5a5f']} layerId="k" styleHints={{ dashPattern, strokeWidth }} />,
+    );
+    return Array.from(container.querySelectorAll('svg[viewBox="0 0 14 14"] line'));
+  };
+  const num = (l: Element, name: string) => Number(l.getAttribute(name));
+
+  it('keeps round caps on the halo of a dotted pattern', () => {
+    const lines = iconLines([0, 4]);
+    expect(lines.map((l) => l.getAttribute('stroke-linecap'))).toEqual(['round', 'round', 'round']);
+    expect(lines[2].getAttribute('stroke-dasharray')).toBe('0 6');
+  });
+
+  it('shrinks a tightly spaced dot and its halo so neighbouring halos stay apart', () => {
+    const [underlay, knockout, dot] = iconLines([0, 2], 1.5);
+    const gap = 3;
+    const halo = num(underlay, 'stroke-width');
+    expect(halo).toBeLessThan(gap);
+    expect(gap - halo).toBeGreaterThan(0);
+    expect(num(knockout, 'stroke-width')).toBeCloseTo(halo - 2 * (halo / 4), 5);
+    // Outside forced colors the dot keeps its authored width.
+    expect(dot.getAttribute('stroke-width')).toBe('2');
+    expect((dot as SVGElement).style.getPropertyValue('--dot-width')).toBe(String(num(knockout, 'stroke-width')));
+    expect(dot.getAttribute('class')).toContain('forced-colors:[stroke-width:var(--dot-width)]');
+  });
+
+  it.each([
+    ['single', [0, 2]],
+    ['doubled', [0, 2, 0, 2]],
+  ])('draws a %s dot pattern with a halo of 2 and a dot of 1 at width 1.5', (_name, pattern) => {
+    const lines = iconLines(pattern, 1.5);
+    expect(lines.map((l) => num(l, 'stroke-width'))).toEqual([2, 1, 2]);
+    expect((lines[2] as SVGElement).style.getPropertyValue('--dot-width')).toBe('1');
+  });
+
+  it('scales a pattern with differing gaps against the shortest one', () => {
+    const lines = iconLines([0, 4, 0, 2], 1.5);
+    expect(lines.map((l) => num(l, 'stroke-width'))).toEqual([2, 1, 2]);
+  });
+
+  it('expands an odd-length pattern before measuring its gaps', () => {
+    // [0, 2, 4] repeats as [0, 2, 4, 0, 2, 4]: a dot, a gap of 3, then a dash.
+    const lines = iconLines([0, 2, 4], 1.5);
+    expect(lines).toHaveLength(6);
+    expect(lines[4].getAttribute('stroke-dasharray')).toBe('0 3 6 0 3 6');
+    // Underlay, knockout and foreground, each as a dash stroke then a dot stroke.
+    expect(lines.map((l) => num(l, 'stroke-width'))).toEqual([4, 2, 2, 1, 2, 2]);
+    expect(lines[5].getAttribute('stroke-dasharray')).toBe('0 18');
+  });
+
+  it.each([[0.5], [0.667], [1]])('draws dots a line-width apart or less joined, as the map does: gap %s', (gap) => {
+    const lines = iconLines([0, gap], 3);
+    expect(lines.map((l) => num(l, 'stroke-width'))).toEqual([5, 3, 3]);
+    expect(lines[2].getAttribute('class')).toBeNull();
+  });
+
+  it.each([
+    [1.2, 1.5, 1 / 1.5],
+    [1.2, 3, 1 / 3],
+    [1.5, 3, 1 / 3],
+  ])('keeps a dot at least 1 unit wide: gap %s at width %s', (gap, width, _scale) => {
+    const lines = iconLines([0, gap], width);
+    const svg = width <= 1.5 ? 2 : 3;
+    const widths = lines.map((l) => num(l, 'stroke-width'));
+    expect(widths.every((w) => w > 0)).toBe(true);
+    expect(widths[1]).toBeGreaterThanOrEqual(1 - 1e-9);
+    expect(widths[1]).toBeLessThan(svg + 1e-9);
+  });
+
+  it('leaves a dot with room to spare at its authored size', () => {
+    const lines = iconLines([0, 4], 1.5);
+    expect(lines.map((l) => l.getAttribute('stroke-width'))).toEqual(['4', '2', '2']);
+    expect(lines[2].getAttribute('class')).toBeNull();
+  });
+
+  it('draws the dots and dashes of a mixed pattern with separate caps', () => {
+    const lines = iconLines([0, 2, 4, 2], 3);
+    // Underlays, then knockouts, then foregrounds: a butt dash stroke and a round dot stroke each.
+    expect(lines).toHaveLength(6);
+    const caps = lines.map((l) => l.getAttribute('stroke-linecap'));
+    expect(caps).toEqual(['butt', 'round', 'butt', 'round', 'butt', 'round']);
+    const [dash, dots] = [lines[4], lines[5]];
+    expect(dash.getAttribute('stroke-dasharray')).toBe('0 3 6 3');
+    // The dot stroke paints only zero-length dots: the dash and both gaps merge into its gap.
+    expect(dots.getAttribute('stroke-dasharray')).toBe('0 12');
+    expect(dots.getAttribute('stroke-dashoffset')).toBe('0');
+  });
+
+  it.each([
+    ['a mixed pattern', [0, 0.3, 4, 2]],
+    ['a plain dash', [4, 2]],
+    ['dots', [0, 4]],
+    ['a solid line', undefined],
+  ])('applies a translucent swatch opacity once to %s', (_name, dashPattern) => {
+    const { container } = render(
+      <ColorizedGeometryIcon
+        geometryType="LINESTRING"
+        colors={['#ff5a5f']}
+        layerId="k"
+        swatch={legendSwatch({ fillOpacity: 0.5 })}
+        styleHints={{ dashPattern, strokeWidth: 3 }}
+      />,
+    );
+    const svg = container.querySelector('svg[viewBox="0 0 14 14"]') as SVGElement;
+    const groups = svg.querySelectorAll('g[opacity]');
+    expect(groups).toHaveLength(1);
+    expect(groups[0].getAttribute('opacity')).toBe('0.5');
+    expect(svg.querySelectorAll('[stroke-opacity]')).toHaveLength(0);
+    expect(groups[0].querySelectorAll('line').length).toBe(dashPattern && dashPattern.some((v, i) => i % 2 === 0 && v === 0) && dashPattern.some((v, i) => i % 2 === 0 && v > 0) ? 2 : 1);
+  });
+
+  it('leaves the opacity off for an opaque swatch', () => {
+    const { container } = render(<ColorizedGeometryIcon geometryType="LINESTRING" colors={['#ff5a5f']} layerId="k" />);
+    expect(container.querySelector('svg g[opacity]')).toBeNull();
+  });
+
+  it('keeps a mixed pattern dot in phase when the dot is not first', () => {
+    const lines = iconLines([4, 2, 0, 2], 3);
+    expect(lines[5].getAttribute('stroke-dasharray')).toBe('0 12');
+    expect(lines[5].getAttribute('stroke-dashoffset')).toBe('-9');
+  });
+
+  it('keeps round caps on a solid line halo', () => {
+    const { container } = render(<ColorizedGeometryIcon geometryType="LINESTRING" colors={['#ff5a5f']} layerId="k" />);
+    const lines = Array.from(container.querySelectorAll('svg[viewBox="0 0 14 14"] line'));
+    expect(lines.map((l) => l.getAttribute('stroke-linecap'))).toEqual(['round', 'round', 'round']);
+  });
+
+  it('keeps the colours and edge of a heatmap icon', () => {
+    const { container } = render(<LayerTypeIcon layer={SAVED_LAYERS.heatmapByExpression} iconId="h" />);
+    expect(container.querySelector('svg[viewBox="0 0 14 14"]')).toHaveClass('forced-color-adjust-none', 'forced-colors:outline-[CanvasText]');
+  });
+});
+
+describe('ColorizedGeometryIcon dark-mode edge', () => {
+  const pentagon = (swatch?: ReturnType<typeof legendSwatch>) =>
+    render(<ColorizedGeometryIcon geometryType="POLYGON" colors={['#440154']} layerId="x" swatch={swatch} />)
+      .container.querySelector('.lucide-pentagon') as SVGElement;
+
+  it('edges a ring-less glyph in dark mode only outside forced colours', () => {
+    expect(pentagon()).toHaveClass('dark:not-forced-colors:stroke-white/25');
+  });
+
+  it('leaves a glyph that has its own ring without a dark-mode edge', () => {
+    const glyph = pentagon(legendSwatch({ stroke: { color: '#ec4b7f', width: 1 } }));
+    expect(glyph.getAttribute('class')).not.toContain('dark:');
   });
 });

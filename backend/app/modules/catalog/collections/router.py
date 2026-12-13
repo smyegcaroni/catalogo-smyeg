@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.modules.audit.service import AuditEvent, audit_emit
-from app.platform.cache import get_cache, tenant_cache_key
+from app.platform.cache import fenced_cache_key, get_cache
 from app.platform.cache.tiles import invalidate_catalog_cache
 from app.core.identity import Identity
 from app.modules.auth.dependencies import get_optional_user, require_permission
@@ -40,6 +40,7 @@ from app.modules.catalog.collections.service import (
     get_collection_datasets,
     list_collections,
     lock_collection_for_write,
+    lock_datasets_for_membership,
     remove_dataset_from_collection,
     update_collection,
 )
@@ -155,7 +156,9 @@ async def list_collections_endpoint(
     # Cache admin views only (non-admin results vary by user identity)
     is_admin = "admin" in user_roles
     cache_key = (
-        tenant_cache_key(f"catalog:collections:admin:{skip}:{limit}")
+        await fenced_cache_key(
+            db, "catalog", f"catalog:collections:admin:{skip}:{limit}"
+        )
         if is_admin
         else None
     )
@@ -356,6 +359,7 @@ async def add_datasets_endpoint(
     user_roles = await get_user_roles(db, user)
     await check_datasets_access_bulk(db, body.dataset_ids, user, user_roles)
 
+    await lock_datasets_for_membership(db, body.dataset_ids)
     await lock_collection_for_write(db, collection_id)
     try:
         count = await add_datasets_to_collection(

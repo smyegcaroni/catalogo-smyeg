@@ -1,8 +1,9 @@
-"""A VRT over members without overviews carries an overview image of its own."""
+"""A VRT that GDAL exposes no overviews for carries an overview image of its own."""
 
 from __future__ import annotations
 
 import shutil
+import subprocess
 from pathlib import Path
 from xml.etree.ElementTree import parse
 
@@ -13,6 +14,7 @@ from rasterio.enums import Resampling
 from rasterio.transform import from_origin
 
 from tests.test_raster_replace_1221 import raster_storage as raster_storage
+from app.core.config import settings
 from app.processing.raster.vrt import (
     add_vrt_overview,
     build_vrt,
@@ -26,7 +28,9 @@ needs_gdal_cli = pytest.mark.skipif(
 )
 
 
-def _member(path: Path, *, west: float, overviews: bool, size: int = 500) -> str:
+def _member(
+    path: Path, *, west: float, overviews: bool, size: int = 500, res: float = 0.001
+) -> str:
     profile = {
         "driver": "GTiff",
         "dtype": "uint8",
@@ -34,7 +38,7 @@ def _member(path: Path, *, west: float, overviews: bool, size: int = 500) -> str
         "height": size,
         "count": 1,
         "crs": "EPSG:4326",
-        "transform": from_origin(west, 10.0, 0.001, 0.001),
+        "transform": from_origin(west, 10.0, res, res),
         "tiled": True,
         "blockxsize": 256,
         "blockysize": 256,
@@ -79,7 +83,7 @@ def test_members_without_overviews_get_an_overview_the_vrt_reads(
     with _titiler_env(), rasterio.open(vrt_path) as src:
         assert src.overviews(1) == []
 
-    overview_paths = add_vrt_overview(vrt_path, members)
+    overview_paths = add_vrt_overview(vrt_path)
 
     assert overview_paths == [str(tmp_path / "source.ovr.tif")]
     assert Path(overview_paths[0]).exists()
@@ -93,14 +97,30 @@ def test_members_without_overviews_get_an_overview_the_vrt_reads(
 
 
 @needs_gdal_cli
-def test_members_with_overviews_leave_the_vrt_alone(tmp_path: Path) -> None:
-    vrt_path, members = _vrt(tmp_path, overviews=True)
+def test_one_member_with_overviews_leaves_the_vrt_alone(tmp_path: Path) -> None:
+    members = [_member(tmp_path / "a.tif", west=0.0, overviews=True)]
+    vrt_path = str(tmp_path / "source.vrt")
+    build_vrt("mosaic", members, vrt_path, "finest")
     before = Path(vrt_path).read_bytes()
 
-    assert add_vrt_overview(vrt_path, members) is None
+    assert add_vrt_overview(vrt_path) is None
 
     assert Path(vrt_path).read_bytes() == before
     assert not (tmp_path / "source.ovr.tif").exists()
+
+
+@needs_gdal_cli
+def test_several_members_with_overviews_still_get_an_overview(
+    tmp_path: Path,
+) -> None:
+    vrt_path, members = _vrt(tmp_path, overviews=True)
+    with _titiler_env(), rasterio.open(vrt_path) as src:
+        assert src.overviews(1) == []
+
+    assert add_vrt_overview(vrt_path) is not None
+
+    with _titiler_env(), rasterio.open(vrt_path) as src:
+        assert src.overviews(1)
 
 
 @needs_gdal_cli
@@ -109,7 +129,24 @@ def test_one_member_without_overviews_is_enough(tmp_path: Path) -> None:
     members.append(_member(tmp_path / "c.tif", west=1.0, overviews=False))
     build_vrt("mosaic", members, vrt_path, "finest")
 
-    assert add_vrt_overview(vrt_path, members) is not None
+    assert add_vrt_overview(vrt_path) is not None
+
+
+@needs_gdal_cli
+def test_members_at_different_resolutions_get_an_overview(tmp_path: Path) -> None:
+    members = [
+        _member(tmp_path / "fine.tif", west=0.0, overviews=True),
+        _member(tmp_path / "coarse.tif", west=0.5, overviews=True, res=0.004),
+    ]
+    vrt_path = str(tmp_path / "source.vrt")
+    build_vrt("mosaic", members, vrt_path, "finest")
+    with _titiler_env(), rasterio.open(vrt_path) as src:
+        assert src.overviews(1) == []
+
+    assert add_vrt_overview(vrt_path) is not None
+
+    with _titiler_env(), rasterio.open(vrt_path) as src:
+        assert src.overviews(1)
 
 
 @needs_gdal_cli
@@ -125,7 +162,7 @@ def test_a_failed_overview_build_leaves_the_vrt_as_built(
 
     monkeypatch.setattr("app.processing.raster.vrt.run_gdal", lambda *a, **k: _Failed())
 
-    assert add_vrt_overview(vrt_path, members) is None
+    assert add_vrt_overview(vrt_path) is None
     assert Path(vrt_path).read_bytes() == before
 
 
@@ -142,7 +179,7 @@ def test_a_timed_out_overview_build_leaves_the_vrt_as_built(
 
     monkeypatch.setattr("app.processing.raster.vrt.run_gdal", _timeout)
 
-    assert add_vrt_overview(vrt_path, members) is None
+    assert add_vrt_overview(vrt_path) is None
     assert Path(vrt_path).read_bytes() == before
     assert not (tmp_path / "source.ovr.tif").exists()
 
@@ -443,7 +480,7 @@ def test_bands_with_different_nodata_get_no_overview(tmp_path: Path) -> None:
     vrt_path, members = _band_stack(tmp_path, (0, 255))
     before = Path(vrt_path).read_bytes()
 
-    assert add_vrt_overview(vrt_path, members) is None
+    assert add_vrt_overview(vrt_path) is None
 
     assert Path(vrt_path).read_bytes() == before
 
@@ -452,7 +489,7 @@ def test_bands_with_different_nodata_get_no_overview(tmp_path: Path) -> None:
 def test_bands_with_the_same_nodata_still_get_an_overview(tmp_path: Path) -> None:
     vrt_path, members = _band_stack(tmp_path, (0, 0))
 
-    assert add_vrt_overview(vrt_path, members) is not None
+    assert add_vrt_overview(vrt_path) is not None
 
 
 @needs_gdal_cli
@@ -478,7 +515,7 @@ def test_a_masked_mosaic_gets_no_overview(tmp_path: Path) -> None:
     build_vrt("mosaic", members, vrt_path, "finest")
     assert parse(vrt_path).getroot().find(".//MaskBand") is not None
 
-    assert add_vrt_overview(vrt_path, members) is None
+    assert add_vrt_overview(vrt_path) is None
     assert not (tmp_path / "masked.ovr.tif").exists()
 
 
@@ -504,9 +541,9 @@ async def test_the_overview_build_runs_under_the_scratch_root(
     built_in: list[str] = []
     real = tasks_vrt.add_vrt_overview
 
-    def _spy(vrt_path, source_paths):
+    def _spy(vrt_path):
         built_in.append(vrt_path)
-        return real(vrt_path, source_paths)
+        return real(vrt_path)
 
     monkeypatch.setattr(tasks_vrt, "add_vrt_overview", _spy)
     admin_id = await _admin(test_db_session)
@@ -562,7 +599,7 @@ def test_integer_classes_keep_their_values_in_every_overview_level(
     vrt_path = str(tmp_path / "source.vrt")
     build_vrt("mosaic", members, vrt_path, "finest")
 
-    overview_path = add_vrt_overview(vrt_path, members)[0]
+    overview_path = add_vrt_overview(vrt_path)[0]
 
     with rasterio.open(overview_path) as cog:
         levels = cog.overviews(1)
@@ -595,7 +632,7 @@ def test_bands_with_different_data_types_get_no_overview(tmp_path: Path) -> None
     build_vrt("band_stack", members, vrt_path, "finest")
     before = Path(vrt_path).read_bytes()
 
-    assert add_vrt_overview(vrt_path, members) is None
+    assert add_vrt_overview(vrt_path) is None
 
     assert Path(vrt_path).read_bytes() == before
 
@@ -607,7 +644,7 @@ def test_a_reprojected_read_picks_a_coarse_overview_level(tmp_path: Path) -> Non
     members = [_big_member(tmp_path / "classes.tif", size=4096)]
     vrt_path = str(tmp_path / "source.vrt")
     build_vrt("mosaic", members, vrt_path, "finest")
-    paths = add_vrt_overview(vrt_path, members)
+    paths = add_vrt_overview(vrt_path)
     assert [Path(p).name for p in paths] == [
         "source.ovr.tif",
         "source.ovr4.tif",
@@ -627,18 +664,22 @@ def test_a_reprojected_read_picks_a_coarse_overview_level(tmp_path: Path) -> Non
     assert 30 in set(np.unique(reduced))
 
 
-def test_an_unreadable_member_counts_as_lacking_overviews(
+def test_an_unreadable_vrt_counts_as_needing_an_overview(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.processing.raster import probe
-    from app.processing.raster.vrt import members_lack_overviews
+    from app.processing.raster.vrt import mosaic_needs_overview
 
-    def _unreadable(path):
+    timeouts = []
+
+    def _unreadable(path, *, timeout=None):
+        timeouts.append(timeout)
         raise probe.RasterProbeError("open", timeout=1.0)
 
     monkeypatch.setattr(probe, "read_raster_metadata", _unreadable)
 
-    assert members_lack_overviews(["/missing.tif"]) is True
+    assert mosaic_needs_overview("/missing.vrt") is True
+    assert timeouts == [probe.RENDER_TIMEOUT_SECONDS]
 
 
 @needs_gdal_cli
@@ -653,7 +694,7 @@ def test_a_failed_vrt_rewrite_leaves_the_vrt_and_no_overview_files(
 
     monkeypatch.setattr("app.processing.raster.vrt.os.replace", _full_disk)
 
-    assert add_vrt_overview(vrt_path, members) is None
+    assert add_vrt_overview(vrt_path) is None
     assert Path(vrt_path).read_bytes() == before
     assert (
         sorted(
@@ -676,8 +717,64 @@ def test_an_overview_larger_than_the_free_space_is_skipped(
         lambda path: usage(10, 10, 10),
     )
 
-    assert add_vrt_overview(vrt_path, members) is None
+    assert add_vrt_overview(vrt_path) is None
     assert not any("ovr" in p.name for p in tmp_path.iterdir())
+
+
+@needs_gdal_cli
+def test_an_overview_over_the_raster_size_limit_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def _far_member(path: Path, west: float, north: float) -> str:
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            dtype="uint8",
+            width=64,
+            height=64,
+            count=1,
+            crs="EPSG:4326",
+            transform=from_origin(west, north, 0.0001, 0.0001),
+        ) as dst:
+            dst.write(np.ones((1, 64, 64), dtype="uint8"))
+        return str(path)
+
+    # Far corners at 0.0001 degrees: a grid over a million pixels on each
+    # side from two 64-pixel members.
+    members = [
+        _far_member(tmp_path / "a.tif", -100.0, 85.0),
+        _far_member(tmp_path / "b.tif", 99.9, -84.9),
+    ]
+    vrt_path = str(tmp_path / "source.vrt")
+    build_vrt("mosaic", members, vrt_path, "finest")
+    translated: list[list[str]] = []
+
+    def _record(cmd, **kwargs):
+        translated.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("app.processing.raster.vrt.run_gdal", _record)
+    monkeypatch.setattr(settings, "max_raster_uncompressed_mb", 1000)
+    # Room for it on disk, so the free-space skip can't stand in for this one.
+    from collections import namedtuple
+
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(
+        "app.processing.raster.vrt.shutil.disk_usage",
+        lambda path: usage(2**60, 0, 2**60),
+    )
+
+    with caplog.at_level("INFO", logger="app.processing.raster.vrt"):
+        overviews = add_vrt_overview(vrt_path)
+
+    assert translated == []
+    assert overviews is None
+    assert "over the 1000 MB raster limit" in caplog.text
+    assert parse(vrt_path).getroot().find("VRTRasterBand/Overview") is None
+    assert not any("ovr" in p.name for p in tmp_path.iterdir())
+    with rasterio.open(vrt_path) as src:
+        assert min(src.width, src.height) > 1_000_000
 
 
 @pytest.mark.anyio

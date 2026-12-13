@@ -68,6 +68,15 @@ from .arc_gis_sign_in_response import ArcGISSignInResponse
 from .arcgis_loss_item import ArcgisLossItem
 from .arcgis_loss_report import ArcgisLossReport
 from .arcgis_loss_report_summary import ArcgisLossReportSummary
+from .arcgis_translated_layer import ArcgisTranslatedLayer
+from .arcgis_translated_layer_label_config_type_0 import (
+    ArcgisTranslatedLayerLabelConfigType0,
+)
+from .arcgis_translated_layer_layout_type_0 import ArcgisTranslatedLayerLayoutType0
+from .arcgis_translated_layer_paint_type_0 import ArcgisTranslatedLayerPaintType0
+from .arcgis_translated_layer_style_config_type_0 import (
+    ArcgisTranslatedLayerStyleConfigType0,
+)
 from .arcgis_translated_view import ArcgisTranslatedView
 from .arcgis_unmatched_layer import ArcgisUnmatchedLayer
 from .arcgis_webmap_import_request import ArcgisWebmapImportRequest
@@ -139,6 +148,9 @@ from .bulk_delete_layers_response import BulkDeleteLayersResponse
 from .bulk_delete_request import BulkDeleteRequest
 from .bulk_delete_response import BulkDeleteResponse
 from .bulk_delete_result_item import BulkDeleteResultItem
+from .bulk_delete_result_item_shared_maps_type_0_item import (
+    BulkDeleteResultItemSharedMapsType0Item,
+)
 from .bulk_register_item import BulkRegisterItem
 from .bulk_register_item_visibility import BulkRegisterItemVisibility
 from .bulk_register_request import BulkRegisterRequest
@@ -150,6 +162,7 @@ from .button_config import ButtonConfig
 from .button_widget import ButtonWidget
 from .capabilities_auth import CapabilitiesAuth
 from .capabilities_basemap import CapabilitiesBasemap
+from .capabilities_database_connection import CapabilitiesDatabaseConnection
 from .capabilities_key import CapabilitiesKey
 from .capabilities_me import CapabilitiesMe
 from .capabilities_rate_limits import CapabilitiesRateLimits
@@ -168,6 +181,7 @@ from .catalog_stats_response_users_by_status import CatalogStatsResponseUsersByS
 from .category_selector_config import CategorySelectorConfig
 from .category_selector_widget import CategorySelectorWidget
 from .category_selector_widget_scope import CategorySelectorWidgetScope
+from .category_selector_widget_v import CategorySelectorWidgetV
 from .change_password_request import ChangePasswordRequest
 from .chat_action import ChatAction
 from .chat_action_label_config_type_0 import ChatActionLabelConfigType0
@@ -301,6 +315,13 @@ from .dashboard_config_input_panel_type_0 import DashboardConfigInputPanelType0
 from .dashboard_config_input_theme_type_0 import DashboardConfigInputThemeType0
 from .dashboard_config_panel import DashboardConfigPanel
 from .dashboard_config_theme import DashboardConfigTheme
+from .database_import_request import DatabaseImportRequest
+from .database_import_request_visibility import DatabaseImportRequestVisibility
+from .database_import_response import DatabaseImportResponse
+from .database_table import DatabaseTable
+from .database_table_column_type import DatabaseTableColumnType
+from .database_table_list_response import DatabaseTableListResponse
+from .database_table_object_type import DatabaseTableObjectType
 from .dataset_api_key_create_request import DatasetApiKeyCreateRequest
 from .dataset_api_key_create_request_scope import DatasetApiKeyCreateRequestScope
 from .dataset_api_key_list_item import DatasetApiKeyListItem
@@ -343,6 +364,7 @@ from .derived_from_response_source_filter_type_0 import (
 from .detect_embedding_dims_response import DetectEmbeddingDimsResponse
 from .discover_response import DiscoverResponse
 from .discovered_table import DiscoveredTable
+from .discovered_table_kind import DiscoveredTableKind
 from .distribution_create import DistributionCreate
 from .distribution_list_response import DistributionListResponse
 from .distribution_response import DistributionResponse
@@ -431,6 +453,7 @@ from .feature_list_config import FeatureListConfig
 from .feature_list_config_sort import FeatureListConfigSort
 from .feature_list_widget import FeatureListWidget
 from .feature_list_widget_scope import FeatureListWidgetScope
+from .feature_list_widget_v import FeatureListWidgetV
 from .feature_replace import FeatureReplace
 from .feature_replace_properties import FeatureReplaceProperties
 from .feature_update import FeatureUpdate
@@ -506,6 +529,12 @@ from .get_geolens_sprite_index_endpoint_maps_sprites_geolens_json_get_response_g
 from .get_geolens_sprite_index_endpoint_maps_sprites_geolens_json_get_response_get_geolens_sprite_index_endpoint_maps_sprites_geolens_json_get_additional_property import (
     GetGeolensSpriteIndexEndpointMapsSpritesGeolensJsonGetResponseGetGeolensSpriteIndexEndpointMapsSpritesGeolensJsonGetAdditionalProperty,
 )
+from .get_prefixed_sprite_index_endpoint_maps_sprites_geolens_prefixed_json_get_response_get_prefixed_sprite_index_endpoint_maps_sprites_geolens_prefixed_json_get import (
+    GetPrefixedSpriteIndexEndpointMapsSpritesGeolensPrefixedJsonGetResponseGetPrefixedSpriteIndexEndpointMapsSpritesGeolensPrefixedJsonGet,
+)
+from .get_prefixed_sprite_index_endpoint_maps_sprites_geolens_prefixed_json_get_response_get_prefixed_sprite_index_endpoint_maps_sprites_geolens_prefixed_json_get_additional_property import (
+    GetPrefixedSpriteIndexEndpointMapsSpritesGeolensPrefixedJsonGetResponseGetPrefixedSpriteIndexEndpointMapsSpritesGeolensPrefixedJsonGetAdditionalProperty,
+)
 from .get_single_feature_datasets_dataset_id_features_gid_get_geo_json_feature import (
     GetSingleFeatureDatasetsDatasetIdFeaturesGidGetGeoJSONFeature,
 )
@@ -557,6 +586,7 @@ from .histogram_response import HistogramResponse
 from .histogram_result import HistogramResult
 from .histogram_widget import HistogramWidget
 from .histogram_widget_scope import HistogramWidgetScope
+from .histogram_widget_v import HistogramWidgetV
 from .image_config import ImageConfig
 from .image_widget import ImageWidget
 from .import_configuration_config_ops_import_post_mode import (
@@ -648,15 +678,57 @@ from .list_users_admin_users_get_sort import ListUsersAdminUsersGetSort
 from .manifest_apply_entry_result import ManifestApplyEntryResult
 from .manifest_apply_entry_result_action import ManifestApplyEntryResultAction
 from .manifest_apply_request import ManifestApplyRequest
+from .manifest_apply_request_manifest_version import ManifestApplyRequestManifestVersion
 from .manifest_apply_response import ManifestApplyResponse
+from .manifest_attribute import ManifestAttribute
+from .manifest_attribute_unmatched_detail import ManifestAttributeUnmatchedDetail
+from .manifest_attribute_unmatched_warning import ManifestAttributeUnmatchedWarning
 from .manifest_catalog import ManifestCatalog
+from .manifest_client import ManifestClient
+from .manifest_collection_ref import ManifestCollectionRef
+from .manifest_collection_refused_detail import ManifestCollectionRefusedDetail
+from .manifest_collection_refused_detail_reason import (
+    ManifestCollectionRefusedDetailReason,
+)
+from .manifest_collection_refused_warning import ManifestCollectionRefusedWarning
 from .manifest_contact import ManifestContact
 from .manifest_dataset import ManifestDataset
+from .manifest_dataset_links import ManifestDatasetLinks
+from .manifest_dataset_visibility_type_0 import ManifestDatasetVisibilityType0
+from .manifest_groups_left_off_detail import ManifestGroupsLeftOffDetail
+from .manifest_groups_left_off_detail_reason import ManifestGroupsLeftOffDetailReason
+from .manifest_groups_left_off_warning import ManifestGroupsLeftOffWarning
+from .manifest_loss_item import ManifestLossItem
+from .manifest_loss_report import ManifestLossReport
+from .manifest_loss_report_summary import ManifestLossReportSummary
+from .manifest_map import ManifestMap
+from .manifest_map_layer import ManifestMapLayer
+from .manifest_map_layer_label_config_type_0 import ManifestMapLayerLabelConfigType0
+from .manifest_map_layer_layout_type_0 import ManifestMapLayerLayoutType0
+from .manifest_map_layer_paint_type_0 import ManifestMapLayerPaintType0
+from .manifest_map_layer_popup_config_type_0 import ManifestMapLayerPopupConfigType0
+from .manifest_map_layer_style_config_type_0 import ManifestMapLayerStyleConfigType0
+from .manifest_map_links import ManifestMapLinks
+from .manifest_map_result import ManifestMapResult
+from .manifest_map_result_action import ManifestMapResultAction
+from .manifest_map_result_styling_type_0 import ManifestMapResultStylingType0
+from .manifest_map_styling import ManifestMapStyling
+from .manifest_map_view import ManifestMapView
+from .manifest_map_visibility_type_0 import ManifestMapVisibilityType0
+from .manifest_message import ManifestMessage
+from .manifest_message_severity import ManifestMessageSeverity
 from .manifest_metadata import ManifestMetadata
+from .manifest_public_fallback_detail import ManifestPublicFallbackDetail
+from .manifest_public_fallback_detail_reason import ManifestPublicFallbackDetailReason
+from .manifest_public_fallback_warning import ManifestPublicFallbackWarning
 from .manifest_publication import ManifestPublication
+from .manifest_removed_layer import ManifestRemovedLayer
 from .manifest_source import ManifestSource
 from .manifest_source_type import ManifestSourceType
+from .manifest_widening_kept_detail import ManifestWideningKeptDetail
+from .manifest_widening_kept_warning import ManifestWideningKeptWarning
 from .map_access_response import MapAccessResponse
+from .map_bookmark import MapBookmark
 from .map_create import MapCreate
 from .map_defaults_response import MapDefaultsResponse
 from .map_generate_request import MapGenerateRequest
@@ -803,6 +875,7 @@ from .pie_chart_config import PieChartConfig
 from .pie_chart_config_stat import PieChartConfigStat
 from .pie_chart_widget import PieChartWidget
 from .pie_chart_widget_scope import PieChartWidgetScope
+from .pie_chart_widget_v import PieChartWidgetV
 from .point_cloud_metadata import PointCloudMetadata
 from .point_cloud_preview_response import PointCloudPreviewResponse
 from .point_cloud_preview_response_point_format import (
@@ -824,6 +897,7 @@ from .probe_request import ProbeRequest
 from .probe_response import ProbeResponse
 from .problem_detail import ProblemDetail
 from .problem_detail_detail_type_1 import ProblemDetailDetailType1
+from .problem_detail_shared_maps_item import ProblemDetailSharedMapsItem
 from .provider_health import ProviderHealth
 from .quality_detail import QualityDetail
 from .quality_statement_draft_response import QualityStatementDraftResponse
@@ -1007,6 +1081,7 @@ from .stac_item_summary_data_asset_import_refusal_type_0 import (
     StacItemSummaryDataAssetImportRefusalType0,
 )
 from .stac_link import StacLink
+from .stac_link_body_type_0 import StacLinkBodyType0
 from .stac_next_page import StacNextPage
 from .stac_search_body import StacSearchBody
 from .stac_search_body_intersects_type_0 import StacSearchBodyIntersectsType0
@@ -1060,6 +1135,7 @@ from .table_stat import TableStat
 from .table_stat_stat import TableStatStat
 from .table_widget import TableWidget
 from .table_widget_scope import TableWidgetScope
+from .table_widget_v import TableWidgetV
 from .terrain_config import TerrainConfig
 from .thumbnail_upload_request import ThumbnailUploadRequest
 from .tile_config_response import TileConfigResponse
@@ -1126,6 +1202,8 @@ from .vrt_source_item import VrtSourceItem
 from .vrt_source_list_response import VrtSourceListResponse
 from .vrt_status_response import VrtStatusResponse
 from .vrt_status_response_status import VrtStatusResponseStatus
+from .zm_dropped_detail import ZmDroppedDetail
+from .zm_dropped_warning import ZmDroppedWarning
 
 __all__ = (
     "AddColumnRequest",
@@ -1182,6 +1260,11 @@ __all__ = (
     "ArcgisLossReportSummary",
     "ArcGISSignInRequest",
     "ArcGISSignInResponse",
+    "ArcgisTranslatedLayer",
+    "ArcgisTranslatedLayerLabelConfigType0",
+    "ArcgisTranslatedLayerLayoutType0",
+    "ArcgisTranslatedLayerPaintType0",
+    "ArcgisTranslatedLayerStyleConfigType0",
     "ArcgisTranslatedView",
     "ArcgisUnmatchedLayer",
     "ArcgisWebmapImportRequest",
@@ -1235,6 +1318,7 @@ __all__ = (
     "BulkDeleteRequest",
     "BulkDeleteResponse",
     "BulkDeleteResultItem",
+    "BulkDeleteResultItemSharedMapsType0Item",
     "BulkRegisterItem",
     "BulkRegisterItemVisibility",
     "BulkRegisterRequest",
@@ -1246,6 +1330,7 @@ __all__ = (
     "ButtonWidget",
     "CapabilitiesAuth",
     "CapabilitiesBasemap",
+    "CapabilitiesDatabaseConnection",
     "CapabilitiesKey",
     "CapabilitiesMe",
     "CapabilitiesRateLimits",
@@ -1260,6 +1345,7 @@ __all__ = (
     "CategorySelectorConfig",
     "CategorySelectorWidget",
     "CategorySelectorWidgetScope",
+    "CategorySelectorWidgetV",
     "ChangePasswordRequest",
     "ChatAction",
     "ChatActionLabelConfigType0",
@@ -1357,6 +1443,13 @@ __all__ = (
     "DashboardConfigInputThemeType0",
     "DashboardConfigPanel",
     "DashboardConfigTheme",
+    "DatabaseImportRequest",
+    "DatabaseImportRequestVisibility",
+    "DatabaseImportResponse",
+    "DatabaseTable",
+    "DatabaseTableColumnType",
+    "DatabaseTableListResponse",
+    "DatabaseTableObjectType",
     "DatasetApiKeyCreateRequest",
     "DatasetApiKeyCreateRequestScope",
     "DatasetApiKeyListItem",
@@ -1394,6 +1487,7 @@ __all__ = (
     "DerivedFromResponseSourceFilterType0",
     "DetectEmbeddingDimsResponse",
     "DiscoveredTable",
+    "DiscoveredTableKind",
     "DiscoverResponse",
     "DistributionCreate",
     "DistributionListResponse",
@@ -1449,6 +1543,7 @@ __all__ = (
     "FeatureListConfigSort",
     "FeatureListWidget",
     "FeatureListWidgetScope",
+    "FeatureListWidgetV",
     "FeatureReplace",
     "FeatureReplaceProperties",
     "FeatureUpdate",
@@ -1484,6 +1579,8 @@ __all__ = (
     "GetFeaturesGeojsonZEndpointDatasetsDatasetIdFeaturesGeojsonGetResponse200Type",
     "GetGeolensSpriteIndexEndpointMapsSpritesGeolensJsonGetResponseGetGeolensSpriteIndexEndpointMapsSpritesGeolensJsonGet",
     "GetGeolensSpriteIndexEndpointMapsSpritesGeolensJsonGetResponseGetGeolensSpriteIndexEndpointMapsSpritesGeolensJsonGetAdditionalProperty",
+    "GetPrefixedSpriteIndexEndpointMapsSpritesGeolensPrefixedJsonGetResponseGetPrefixedSpriteIndexEndpointMapsSpritesGeolensPrefixedJsonGet",
+    "GetPrefixedSpriteIndexEndpointMapsSpritesGeolensPrefixedJsonGetResponseGetPrefixedSpriteIndexEndpointMapsSpritesGeolensPrefixedJsonGetAdditionalProperty",
     "GetSingleFeatureDatasetsDatasetIdFeaturesGidGetGeoJSONFeature",
     "GetSingleFeatureDatasetsDatasetIdFeaturesGidGetGeoJSONFeatureGeoJSONGeometry",
     "GetSingleFeatureDatasetsDatasetIdFeaturesGidGetGeoJSONFeatureGeoJSONGeometryCollection",
@@ -1519,6 +1616,7 @@ __all__ = (
     "HistogramResult",
     "HistogramWidget",
     "HistogramWidgetScope",
+    "HistogramWidgetV",
     "ImageConfig",
     "ImageWidget",
     "ImportConfigurationConfigOpsImportPostMode",
@@ -1578,15 +1676,55 @@ __all__ = (
     "ManifestApplyEntryResult",
     "ManifestApplyEntryResultAction",
     "ManifestApplyRequest",
+    "ManifestApplyRequestManifestVersion",
     "ManifestApplyResponse",
+    "ManifestAttribute",
+    "ManifestAttributeUnmatchedDetail",
+    "ManifestAttributeUnmatchedWarning",
     "ManifestCatalog",
+    "ManifestClient",
+    "ManifestCollectionRef",
+    "ManifestCollectionRefusedDetail",
+    "ManifestCollectionRefusedDetailReason",
+    "ManifestCollectionRefusedWarning",
     "ManifestContact",
     "ManifestDataset",
+    "ManifestDatasetLinks",
+    "ManifestDatasetVisibilityType0",
+    "ManifestGroupsLeftOffDetail",
+    "ManifestGroupsLeftOffDetailReason",
+    "ManifestGroupsLeftOffWarning",
+    "ManifestLossItem",
+    "ManifestLossReport",
+    "ManifestLossReportSummary",
+    "ManifestMap",
+    "ManifestMapLayer",
+    "ManifestMapLayerLabelConfigType0",
+    "ManifestMapLayerLayoutType0",
+    "ManifestMapLayerPaintType0",
+    "ManifestMapLayerPopupConfigType0",
+    "ManifestMapLayerStyleConfigType0",
+    "ManifestMapLinks",
+    "ManifestMapResult",
+    "ManifestMapResultAction",
+    "ManifestMapResultStylingType0",
+    "ManifestMapStyling",
+    "ManifestMapView",
+    "ManifestMapVisibilityType0",
+    "ManifestMessage",
+    "ManifestMessageSeverity",
     "ManifestMetadata",
     "ManifestPublication",
+    "ManifestPublicFallbackDetail",
+    "ManifestPublicFallbackDetailReason",
+    "ManifestPublicFallbackWarning",
+    "ManifestRemovedLayer",
     "ManifestSource",
     "ManifestSourceType",
+    "ManifestWideningKeptDetail",
+    "ManifestWideningKeptWarning",
     "MapAccessResponse",
+    "MapBookmark",
     "MapCreate",
     "MapDefaultsResponse",
     "MapGenerateRequest",
@@ -1691,6 +1829,7 @@ __all__ = (
     "PieChartConfigStat",
     "PieChartWidget",
     "PieChartWidgetScope",
+    "PieChartWidgetV",
     "PointCloudMetadata",
     "PointCloudPreviewResponse",
     "PointCloudPreviewResponsePointFormat",
@@ -1708,6 +1847,7 @@ __all__ = (
     "ProbeResponse",
     "ProblemDetail",
     "ProblemDetailDetailType1",
+    "ProblemDetailSharedMapsItem",
     "ProviderHealth",
     "QualityDetail",
     "QualityStatementDraftResponse",
@@ -1841,6 +1981,7 @@ __all__ = (
     "StacItemSummary",
     "StacItemSummaryDataAssetImportRefusalType0",
     "StacLink",
+    "StacLinkBodyType0",
     "StacNextPage",
     "StacSearchBody",
     "StacSearchBodyIntersectsType0",
@@ -1892,6 +2033,7 @@ __all__ = (
     "TableStatStat",
     "TableWidget",
     "TableWidgetScope",
+    "TableWidgetV",
     "TerrainConfig",
     "ThumbnailUploadRequest",
     "TileConfigResponse",
@@ -1950,4 +2092,6 @@ __all__ = (
     "VrtSourceListResponse",
     "VrtStatusResponse",
     "VrtStatusResponseStatus",
+    "ZmDroppedDetail",
+    "ZmDroppedWarning",
 )

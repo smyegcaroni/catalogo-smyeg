@@ -159,7 +159,7 @@ describe('DashboardPanel', () => {
     );
     expect(fetchMock).toHaveBeenCalledWith(
       datasetId,
-      { op: 'value_counts', column: 'land_use', limit: 5, filter },
+      { op: 'value_counts', column: 'land_use', limit: 5, blank_text_as_null: true, filter },
       expect.objectContaining({ embedToken: 'embed-abc' }),
     );
     expect(screen.queryByText(/layer's filter can't be applied/)).not.toBeInTheDocument();
@@ -369,7 +369,7 @@ describe('DashboardPanel', () => {
 
     // A widget that covers the whole layer doesn't follow the view.
     expect(requestedBodies().filter((body) => body.op === 'value_counts')).toEqual([
-      { op: 'value_counts', column: 'land_use', limit: 5 },
+      { op: 'value_counts', column: 'land_use', limit: 5, blank_text_as_null: true },
     ]);
   });
 
@@ -390,6 +390,40 @@ describe('DashboardPanel', () => {
     ).toBeInTheDocument();
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     expect(requestedBodies()).toEqual([{ op: 'count' }]);
+  });
+
+  it("sends a widget's own filter after the layer's, and asks for nothing when it cannot be sent", async () => {
+    const own = { ...countWidget, v: 3, filter: ['==', ['get', 'land_use'], 'Residential'] };
+    const { unmount } = render(
+      <DashboardPanel
+        config={dashboard([own])}
+        layers={[layer({ filter: ['has', 'land_use'] as never })]}
+        map={null}
+        mapId="map-1"
+      />,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(requestedBodies()).toEqual([
+      {
+        op: 'count',
+        filter: {
+          op: 'and',
+          args: [
+            { op: 'not', args: [{ op: 'isNull', args: [{ property: 'land_use' }] }] },
+            { op: '=', args: [{ property: 'land_use' }, 'Residential'] },
+          ],
+        },
+      },
+    ]);
+    unmount();
+    fetchMock.mockClear();
+
+    // An embed's narrowed columns leave out the one the filter reads.
+    render(<DashboardPanel config={dashboard([own])} layers={[layer({ column_info: [] })]} map={null} mapId="map-1" />);
+    expect(
+      await screen.findByText("This widget's own filter can't be applied here, so it shows no numbers."),
+    ).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('asks the reader to zoom in when the view holds too many rows, with no retry or empty value', async () => {
@@ -492,6 +526,57 @@ describe('DashboardPanel', () => {
     expect(screen.getAllByText(/this dashboard hides its map/)).toHaveLength(1);
   });
 
+  describe('view-scope notes', () => {
+    const viewCount = { ...countWidget, scope: 'view' };
+    const viewChart = { ...chartWidget, scope: 'view' };
+    const subtitle = (name: string) => within(screen.getByRole('article', { name })).queryByText(/Whole layer/);
+
+    it('says once at the top that numbers follow the view, and not on any card', async () => {
+      const { map } = movableMap([-10, -5, 10, 5]);
+      render(<DashboardPanel config={dashboard([viewCount, viewChart])} layers={[layer()]} map={map} mapId="map-1" />);
+      expect(screen.getAllByText('Numbers follow the map view')).toHaveLength(1);
+      expect(screen.queryByText(/Follows the map view/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Whole layer/)).not.toBeInTheDocument();
+    });
+
+    it('labels a card that reads its whole layer when others follow the view', async () => {
+      const { map } = movableMap([-10, -5, 10, 5]);
+      render(
+        <DashboardPanel
+          config={dashboard([{ ...viewCount, title: 'Followed' }, { ...countWidget, id: '3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f', title: 'Everything' }])}
+          layers={[layer()]}
+          map={map}
+          mapId="map-1"
+        />,
+      );
+      expect(screen.getAllByText('Numbers follow the map view')).toHaveLength(1);
+      expect(subtitle('Followed')).not.toBeInTheDocument();
+      const whole = within(screen.getByRole('article', { name: 'Everything' }));
+      expect(whole.getByText('City parcels').parentElement).toHaveTextContent('City parcels · Whole layer');
+    });
+
+    it('prints nothing when no widget follows the view', async () => {
+      render(<DashboardPanel config={dashboard([countWidget, chartWidget])} layers={[layer()]} map={null} mapId="map-1" />);
+      await screen.findByText('1,234');
+      expect(screen.queryByText('Numbers follow the map view')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Whole layer/)).not.toBeInTheDocument();
+    });
+
+    it('shows only the hidden-map line when the dashboard hides its map', async () => {
+      render(
+        <DashboardPanel
+          config={{ ...dashboard([viewCount, countWidget]), map_hidden: true } as DashboardConfig}
+          layers={[layer()]}
+          map={null}
+        />,
+      );
+      await screen.findAllByText('1,234');
+      expect(screen.getAllByText(/this dashboard hides its map/)).toHaveLength(1);
+      expect(screen.queryByText('Numbers follow the map view')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Whole layer/)).not.toBeInTheDocument();
+    });
+  });
+
   it('stays quiet about the hidden map when every widget reads its layer', async () => {
     render(
       <DashboardPanel
@@ -502,6 +587,53 @@ describe('DashboardPanel', () => {
     );
     await screen.findByText('1,234');
     expect(screen.queryByText(/this dashboard hides its map/)).not.toBeInTheDocument();
+  });
+
+  it('heads a hidden-map dashboard with the map name and description', async () => {
+    const config = { ...dashboard([countWidget]), map_hidden: true } as DashboardConfig;
+    const { rerender } = render(
+      <DashboardPanel config={config} layers={[layer()]} map={null} mapName="Land and zoning" mapDescription="Parcels by district" />,
+    );
+    await screen.findByText('1,234');
+    expect(screen.getByRole('heading', { level: 1, name: 'Land and zoning' })).toBeInTheDocument();
+    // A long description scrolls with the widgets instead of squeezing them out.
+    const scroller = screen.getByText('Parcels by district').parentElement!;
+    expect(scroller).toHaveClass('overflow-y-auto');
+    expect(scroller).toContainElement(screen.getByText('1,234'));
+    expect(screen.queryByRole('heading', { level: 2, name: 'Dashboard' })).not.toBeInTheDocument();
+
+    rerender(<DashboardPanel config={dashboard([countWidget])} layers={[layer()]} map={null} mapName="Land and zoning" />);
+    expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 2, name: 'Dashboard' })).toBeInTheDocument();
+  });
+
+  it('scrolls a hidden-map description with the message that every widget layer is hidden', () => {
+    const config = { ...dashboard([countWidget]), map_hidden: true } as DashboardConfig;
+    render(
+      <DashboardPanel
+        config={config}
+        layers={[layer()]}
+        hiddenLayers={new Set([layerId])}
+        map={null}
+        mapName="Land and zoning"
+        mapDescription="Parcels by district"
+      />,
+    );
+    const scroller = screen.getByText('Parcels by district').parentElement!;
+    expect(scroller).toHaveClass('overflow-y-auto');
+    expect(scroller).toContainElement(screen.getByText(/The layers these widgets summarize are hidden/));
+  });
+
+  it('gives a widget titled with its layer name no second line saying so', async () => {
+    render(
+      <DashboardPanel
+        config={dashboard([{ ...countWidget, title: 'City parcels' }, { ...countWidget, id: chartId, title: 'Parcel count' }])}
+        layers={[layer({ display_name: 'City parcels ' })]}
+        map={null}
+      />,
+    );
+    await screen.findAllByText('1,234');
+    expect(screen.getAllByText('City parcels')).toHaveLength(2);
   });
 
   it('dims the last numbers while a pan\'s new ones load', async () => {
@@ -573,7 +705,7 @@ describe('DashboardPanel', () => {
       />,
     );
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(datasetId, { op: 'count' }, expect.anything()));
-    expect(screen.queryByText('Follows the map view')).not.toBeInTheDocument();
+    expect(screen.queryByText('Numbers follow the map view')).not.toBeInTheDocument();
   });
 
   it('keeps the open button labelled when a bottom panel is collapsed', async () => {
@@ -685,5 +817,29 @@ describe('DashboardPanel text widget', () => {
     await screen.findByText(/after/);
     expect(container.querySelector('script, img, [onerror]')).toBeNull();
     expect(container.textContent).toContain('<script>');
+  });
+
+  it('gives widgets the value labels of the layer\'s columns', async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        ({
+          op: 'value_counts',
+          approximate: false,
+          cached: false,
+          result: { values: [{ value: 1, count: 40 }], other_count: 0 },
+        }) as never,
+    );
+    render(
+      <DashboardPanel
+        config={dashboard([chartWidget])}
+        layers={[
+          layer({ column_info: [{ name: 'land_use', type: 'integer', value_labels: { '1': 'City' } }] }),
+        ]}
+        map={null}
+        mapId="map-1"
+      />,
+    );
+    expect((await screen.findAllByText(/^City( \(1\))?$/, undefined, { timeout: 3000 })).length).toBeGreaterThan(0);
+    expect(screen.queryByText('1', { selector: 'th' })).toBeNull();
   });
 });

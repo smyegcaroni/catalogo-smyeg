@@ -27,6 +27,7 @@ from .arcgis_migrate_layers import (
     _apply_target,
     _commit_body,
     _item_link,
+    _record_target,
     _title,
     _wait_for_dataset,
 )
@@ -36,9 +37,12 @@ from .arcgis_migrate_session import (
     ItemResult,
     MigrationContext,
     StopRun,
+    refuse_credentials,
 )
+from .arcgis_inventory import added_by_url
+from .arcgis_migrate_export import export_item
 from .arcgis_migrate_state import SKIPPED, ItemState
-from .arcgis_portal import PortalError
+from .arcgis_portal import NO_FILE, PortalError
 
 # ArcGIS item type -> the extension GeoLens recognises the file by.
 EXTENSIONS = {
@@ -108,6 +112,10 @@ class _Skipped(Exception):
     """The item is left for the operator; the message is the reason."""
 
 
+class _NoFile(Exception):
+    """The portal says the item has no file to download."""
+
+
 def _download(ctx: MigrationContext, item_id: str, dest: Path, limit: int) -> None:
     """Fetch the item's data into *dest*. ``_Skipped`` when it is over *limit*;
     ``ItemFailed`` / ``StopRun`` when the portal refuses."""
@@ -125,6 +133,8 @@ def _download(ctx: MigrationContext, item_id: str, dest: Path, limit: int) -> No
             raise _Skipped(
                 f"the file is over the instance's upload limit of {_megabytes(limit)}"
             ) from None
+        if exc.kind == NO_FILE:
+            raise _NoFile from None
         if exc.http_status in _TOKEN_STATUSES:
             raise StopRun(
                 f"the portal refused the ArcGIS token ({exc}); it may have "
@@ -217,6 +227,7 @@ def _fan_out(
     from geolens.models.fan_out_layer_request import FanOutLayerRequest
 
     titles = {name: _title(base, name) for name in layers}
+    refuse_credentials(ctx, {"title": [base, *titles.values()], "layer_name": layers})
     # Recorded before the request goes out: if its answer is lost, a rerun
     # knows this job was fanned out and does not upload the file again.
     entry.fan_out = {
@@ -249,7 +260,7 @@ def _fan_out(
                 f"layer not imported, {layer.layer_name}: {layer.error or layer.status}"
             )
     ctx.save()
-    unknown = _wait_for_layers(ctx, entry, base)
+    unknown = _wait_for_layers(ctx, entry, base, titles)
     if not entry.layer_datasets:
         if not unknown:
             # Every outcome is known and none imported, so a rerun uploads
@@ -260,7 +271,10 @@ def _fan_out(
         raise ItemFailed(f"{base}: {'; '.join(entry.notes)}")
     for name, dataset in entry.layer_datasets.items():
         _apply_target(
-            ctx, entry, dataset, _commit_body(titles[_layer_name(name)], visibility)
+            ctx,
+            entry,
+            dataset,
+            _commit_body(titles[_layer_name(name)], visibility),
         )
     return list(entry.notes)
 
@@ -334,9 +348,15 @@ def _layer_name(key: str) -> str:
     return key.removeprefix(LAYER_PREFIX)
 
 
-def _wait_for_layers(ctx: MigrationContext, entry: ItemState, base: str) -> int:
+def _wait_for_layers(
+    ctx: MigrationContext,
+    entry: ItemState,
+    base: str,
+    sent: Mapping[str, str] | None = None,
+) -> int:
     """Wait for the fan-out jobs an earlier call queued and pin their datasets.
-    A job that ended without a dataset becomes a note on the item.
+    A job that ended without a dataset becomes a note on the item. A dataset's
+    title is recorded from *sent*, the titles this process sent, else unknown.
 
     Returns how many jobs GeoLens no longer had, whose outcome is unknown, and
     remembers that in the fan-out record. When the last job ends and every
@@ -347,9 +367,15 @@ def _wait_for_layers(ctx: MigrationContext, entry: ItemState, base: str) -> int:
     names = [n for n in entry.layer_jobs if n.startswith(LAYER_PREFIX)]
     for position, name in enumerate(names):
         try:
-            entry.layer_datasets[name] = _wait_for_dataset(
+            dataset = _wait_for_dataset(
                 ctx, UUID(entry.layer_jobs[name]), _title(base, _layer_name(name))
             )
+            entry.layer_datasets[name] = dataset
+            # Titles sent by this process only: the stored ones may be masked.
+            if sent and _layer_name(name) in sent:
+                _record_target(entry, dataset, sent[_layer_name(name)], None)
+            else:
+                entry.title_baseline[dataset] = {}
         except _JobEnded as exc:
             entry.notes.append(f"layer not imported, {exc}")
         except GeoLensError as exc:
@@ -420,14 +446,19 @@ def import_file(
         return ItemResult(
             status=SKIPPED,
             notes=[
-                f"{item['type']} items hold ArcGIS JSON, not a file GeoLens can "
-                "read; export the layer to a file and upload it"
+                f"{item['type']} items are not a data file GeoLens can import "
+                f"({', '.join(sorted(FILE_TYPES))}); set the action to export_only "
+                "to keep the item"
             ],
         )
     row = ctx.inventory.get(item["id"])
     if row is None:
         raise ItemFailed("the item is not in the inventory the plan was built from")
     base = item["target"]["title"] or item["title"]
+    # The upload's file name is made from the portal's title.
+    refuse_credentials(
+        ctx, {"title": [base, item["title"], _filename(item, extension)]}
+    )
     visibility = item["target"]["visibility"]
     link = _item_link(ctx, item["id"])
     # Layers of a fan-out an earlier run queued but did not wait for.
@@ -475,6 +506,9 @@ def import_file(
             ctx.save()
             job_id = None
     if job_id is None:
+        # Only once nothing an earlier run sent GeoLens is left to resume.
+        if added_by_url(row["type"], row.get("url"), size):
+            return _as_reference(ctx, item, entry)
         try:
             if isinstance(size, int) and size > limit:
                 raise _Skipped(
@@ -484,6 +518,8 @@ def import_file(
             job_id = _upload_fresh(ctx, item, extension, limit)
         except _Skipped as skipped:
             return ItemResult(status=SKIPPED, notes=[f"skipped: {skipped}"])
+        except _NoFile:
+            return _as_reference(ctx, item, entry)
         entry.job_ids.append(str(job_id))
         entry.pending_upload = str(job_id)
         ctx.save()
@@ -517,8 +553,26 @@ def import_file(
         notes.append("no geometry column found; imported as a table")
     _commit(ctx, job_id, base, visibility, {**columns, **link})
     dataset = _wait_for_dataset(ctx, job_id, base)
+    _record_target(entry, dataset, base, visibility)
     del entry.layer_jobs[JOB_KEY]
     return _pinned(entry, dataset, notes)
+
+
+def _as_reference(
+    ctx: MigrationContext, item: Mapping[str, Any], entry: ItemState
+) -> ItemResult:
+    """Skip an item that has no file, added by URL, and save its record in
+    the export bundle as ``export_only`` would."""
+    exported = export_item(ctx, item, entry)
+    return ItemResult(
+        status=SKIPPED,
+        notes=[
+            "skipped: the item was added by URL and has no file to import; its "
+            "record is saved in the export bundle. Set its action to export_only "
+            "so later runs stop trying to import it",
+            *exported.notes,
+        ],
+    )
 
 
 def _pinned(

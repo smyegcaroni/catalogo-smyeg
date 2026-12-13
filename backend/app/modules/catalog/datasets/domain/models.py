@@ -357,12 +357,12 @@ class Dataset(Base):
         CheckConstraint(
             # The accepted source formats; a .kmz normalizes to 'kml', a
             # zipped .gdb to 'fgdb' (see ingest/source_format.py). Migration
-            # 0070 is the source of truth.
+            # 0103 is the source of truth.
             "source_format IS NULL OR source_format IN ("
             "'geojson', 'shapefile', 'shp', 'gpkg', 'csv', 'kml', 'gml', "
             "'wfs', 'arcgis_featureserver', 'fgdb', 'created', 'geotiff', "
             "'ogcapi_features', 'stac', 'parquet', 'json', 'xlsx', 'xls', "
-            "'fgb', '3dtiles', 'copc')",
+            "'fgb', '3dtiles', 'copc', 'database')",
             name="chk_datasets_source_format",
         ),
         CheckConstraint(
@@ -384,6 +384,11 @@ class Dataset(Base):
         CheckConstraint(
             "schema_drift_status IS NULL OR schema_drift_status IN ('none', 'drifted')",
             name="chk_datasets_schema_drift_status",
+        ),
+        CheckConstraint(
+            "feature_id_issue IS NULL OR feature_id_issue IN "
+            "('feature_ids_repeat', 'feature_ids_unverified')",
+            name="chk_datasets_feature_id_issue",
         ),
         # Migration 0085 is the source of truth.
         CheckConstraint(
@@ -543,6 +548,9 @@ class Dataset(Base):
     # staleness — because the pre-refresh schema is gone once the swap
     # commits, so drift has no live inputs to recompute from.
     schema_drift_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # Set only on a view, materialized view or foreign table, whose gid no
+    # constraint proves present and unique.
+    feature_id_issue: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     # Dormant tenant_id — nullable, no FK enforcement.
     tenant_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -969,7 +977,7 @@ class DetachedRelation(Base):
     the operator later drops it, the name goes free unrecorded. Separate
     table rather than a flag on retired_table_names, because that table's
     API is set membership (a name in it is never handed out again) and a
-    still-standing relation is not a prohibition. Nothing reads this yet.
+    still-standing relation is not a prohibition. Analysis cleanup reads it.
     """
 
     __tablename__ = "detached_relations"

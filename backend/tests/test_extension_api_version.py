@@ -147,11 +147,63 @@ class TestExtensionApiVersionConstant:
         ``BrandingExtension``. An overlay that replaces the ``branding`` key
         without it serves story and dashboard pages no reader theme.
 
+        v23 adds the required ``queue_ingest_job`` and ``refresh_database_task``
+        methods to ``CatalogPort``. An overlay that replaces the ``catalog_port``
+        key without them fails every database import and refresh.
+
+        v24 adds the required ``resolve_manifest_collection``,
+        ``add_dataset_to_manifest_collection``, ``apply_manifest_attributes``
+        and ``apply_manifest_maps`` methods to ``ProcessingPort``. An overlay
+        that replaces the ``processing_port`` key without them fails manifest
+        v2 applies.
+
+        v25 adds the required ``manifest_v2_reupload_task`` method to
+        ``CatalogPort``. An overlay that replaces the ``catalog_port`` key
+        without it fails every manifest version 2 replacement.
+
+        v26 adds the required keyword-only ``dataset_ids_by_key`` and
+        ``pending_dataset_keys`` to ``ProcessingPort.apply_manifest_maps``.
+
+        v27 makes ``ProcessingPort.apply_manifest_maps`` write maps outside a
+        dry run, replaces ``pending_dataset_keys`` with the required
+        ``pending_datasets`` mapping, and adds the required keyword-only
+        ``unsettled_dataset_ids``, ``public_fallback``, ``client`` and
+        ``ip_address``. An overlay that
+        replaces the ``processing_port`` key with the old signature gets a
+        TypeError on every manifest with maps.
+
+        v28 adds the required ``plan_manifest_groups``,
+        ``apply_manifest_groups`` and ``manifest_dataset_group_names``
+        methods to ``ProcessingPort``. An overlay that replaces the
+        ``processing_port`` key without them fails every manifest version 2
+        entry that names groups, and every version 2 response.
+
+        v29 makes each value of ``ProcessingPort.apply_manifest_maps``'s
+        ``pending_datasets`` a ``PendingManifestDataset``, which adds the
+        entry's title, groups and role grant to the visibility and status.
+        An overlay port that unpacks the old two-item tuples fails on every
+        dry run whose maps name a dataset the request publishes. It also
+        adds the optional ``group_ids`` to ``RecordAudienceQuery``: an
+        overlay ``record_audience`` that reads group grants itself must
+        answer for the stated groups. ``plan_manifest_groups`` takes the
+        optional ``planned_from``, ``granted_at_plan`` and ``record_status``,
+        and ``ProcessingPort`` gains the required
+        ``manifest_publication_refusal``.
+
+        v30 makes a GET or HEAD request's session a read-only snapshot, so an
+        extension that writes on it during one fails. ProcessingPort gains the
+        required ``refresh_caller`` and the optional ``embedding`` keyword on
+        ``search_datasets``.
+
+        v31 adds the required ``recheck_after_locks`` method to
+        ``ProcessingPort``. An overlay that replaces the ``processing_port``
+        key without it fails every generated map and every VRT source change.
+
         Update this pin, and the note above it, whenever the constant moves.
         """
         from app.platform.extensions.version import EXTENSION_API_VERSION
 
-        assert EXTENSION_API_VERSION == 22
+        assert EXTENSION_API_VERSION == 31
 
 
 class TestCheckExtensionApiVersion:

@@ -13,9 +13,20 @@ from fastapi import (
     Request,
     status,
 )
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError
 
+from app.platform.request_credential import (
+    ApiKeyCredential,
+    api_key_credential,
+    record_api_key,
+)
+from app.modules.auth.permissions import refresh_caller
+from app.core.db.read_snapshot import (
+    release_for_wait,
+    run_when_released,
+    side_session,
+)
 from app.core.db.pg_ranges import INT8_MAX
 from app.core.db.sqlstate import BAD_QUERY_INPUT, sqlstate
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,8 +48,12 @@ from app.modules.catalog.authorization import (
     may_read_dataset,
     readable_columns,
 )
-from app.modules.catalog.datasets.domain.helpers import WorkflowTransitionDenied
-from app.modules.catalog.datasets.domain.models import Dataset as DatasetModel
+from app.modules.catalog.datasets.domain.helpers import (
+    DatasetInSharedMapsError,
+    PublicationStatusChanged,
+    WorkflowTransitionDenied,
+)
+from app.modules.catalog.datasets.domain.models import Dataset as DatasetModel, Record
 from app.modules.catalog.datasets.domain.schemas import (
     DatasetRowsResponse,
     RelatedDatasetsResponse,
@@ -66,6 +81,7 @@ from app.core.persistent_config import (
     REQUIRE_METADATA_FOR_PUBLISH,
     get_cached_semantic_search_rate_limit,
 )
+from app.platform.cache.tiles import invalidate_catalog_cache
 from app.platform.ratelimit import limiter
 from app.platform.extensions import get_catalog_port, get_workflow_extension
 from app.platform.extensions.defaults import DefaultWorkflowExtension
@@ -279,9 +295,10 @@ async def get_dataset_rows_endpoint(
     table_name = dataset.table_name
     # Read now: an absent data table rolls the session back and expires `dataset`.
     has_geometry = bool(dataset.geometry_type)
-    # Read before the rows: each statement takes its own snapshot, so a table
-    # swapped in between can only make a later write's table_id check refuse,
-    # never label old rows with the new table's id.
+    # Read before the rows. On the request's snapshot both come from one
+    # table; on a session that reads per statement, a table swapped in between
+    # can only make a later write's table_id check refuse, never label old
+    # rows with the new table's id.
     table_oid = await current_table_oid(db, table_name)
     try:
         rows, total, total_kind, columns, next_cursor = await get_dataset_rows(
@@ -389,10 +406,22 @@ async def validate_dataset(
             db, dataset.table_name, dataset.column_info or [], dataset
         )
         if refresh:
-            await _store_refreshed_quality(db, dataset, quality)
+            # The owner's write answers 403 if it is refused, so it runs now,
+            # once the request's snapshot has let go of its connection.
+            credential = api_key_credential(db)
+            replaces = dataset.quality_detail
+            await release_for_wait(db)
+            await _store_quality(
+                dataset_id, user, quality, replaces, credential=credential
+            )
         else:
-            _fill_quality_cache(dataset, quality)
-        await db.commit()
+            # A reader's fill: the response doesn't wait on it, and it only
+            # fills a score nobody has stored since this request read the row.
+            seen_version = dataset.tile_cache_version
+            await run_when_released(
+                db,
+                lambda: _fill_quality_cache(dataset_id, quality, seen_version),
+            )
     else:
         quality = dataset.quality_detail
 
@@ -457,25 +486,77 @@ ALLOWED_TRANSITIONS = {
 }
 
 
+async def _store_quality(
+    dataset_id: uuid.UUID,
+    user: Identity | None,
+    quality: dict,
+    replaces: dict | None,
+    *,
+    credential: ApiKeyCredential | None = None,
+) -> None:
+    """Store the owner's recomputed score on a session of its own, since the
+    request reads on a read-only snapshot. A caller whose session or key
+    ended since the request began gets 401, whether or not the dataset is
+    still there."""
+    async with side_session() as own:
+        if credential is not None:
+            record_api_key(own, credential)
+        await refresh_caller(own, user)
+        dataset = await get_dataset(own, dataset_id)
+        if dataset is None:
+            return
+        await _store_refreshed_quality(own, dataset, user, quality, replaces)
+        await own.commit()
+
+
 async def _store_refreshed_quality(
-    db: AsyncSession, dataset: DatasetModel, quality: dict
+    db: AsyncSession,
+    dataset: DatasetModel,
+    user: Identity | None,
+    quality: dict,
+    replaces: dict | None,
 ) -> None:
     """The owner's forced recompute: a write, taken under the catalog rows and
-    re-checked there."""
+    re-checked there.
+
+    ``replaces`` is the score the request read before computing this one. The
+    new score is stored only while the row still holds it: a score stored
+    since, by a replacement or a column change, came from newer data.
+    """
+    await check_dataset_write_access(db, dataset, dataset.id, user)
     await lock_dataset_rows_for_write(db, dataset)
-    dataset.quality_detail = quality
+    stored = await db.scalar(
+        select(DatasetModel.quality_detail).where(DatasetModel.id == dataset.id)
+    )
+    if stored == replaces:
+        dataset.quality_detail = quality
 
 
-def _fill_quality_cache(dataset: DatasetModel, quality: dict) -> None:
-    """A reader's first-read fill of the cached score.
+async def _fill_quality_cache(
+    dataset_id: uuid.UUID, quality: dict, seen_version: int
+) -> None:
+    """A reader's first-read fill of the cached score, on a session of its own.
 
     It writes the datasets row alone and acts for no caller, so it takes
-    neither the records row nor a re-check.
+    neither the records row nor a re-check. It fills only an empty score on
+    the version the score was computed from, so it never replaces a newer one.
     """
-    dataset.quality_detail = quality
+    async with side_session() as own:
+        await own.execute(
+            update(DatasetModel)
+            .where(
+                DatasetModel.id == dataset_id,
+                DatasetModel.quality_detail.is_(None),
+                DatasetModel.tile_cache_version == seen_version,
+            )
+            .values(quality_detail=quality)
+        )
+        await own.commit()
 
 
-async def _roll_publication_version(db: AsyncSession, dataset: DatasetModel) -> None:
+async def _roll_publication_version(
+    db: AsyncSession, dataset: DatasetModel, planned_from: str
+) -> None:
     """Retire the tile signatures minted under the status being left.
 
     A signed tile template binds the dataset's ``publication_version``, so
@@ -483,22 +564,48 @@ async def _roll_publication_version(db: AsyncSession, dataset: DatasetModel) -> 
     reach the stateless tile path. Takes both catalog rows in house
     order first, since the roll makes the caller a two-row writer; call it
     immediately before the writes, with every workflow query already done.
+
+    Raises :class:`PublicationStatusChanged` before any write when the locked
+    record is no longer in ``planned_from``, the status the workflow plan and
+    its transition contexts were built from.
     """
     from app.modules.catalog.features.service import lock_catalog_rows_for_write
     from app.platform.catalog_locks import bump_publication_version_on
 
     await lock_catalog_rows_for_write(db, dataset)
+    locked_status = await db.scalar(
+        select(Record.record_status).where(Record.id == dataset.record_id)
+    )
+    if locked_status != planned_from:
+        raise PublicationStatusChanged()
     await bump_publication_version_on(db, dataset)
 
 
 async def _refuse_stranding(
-    db: AsyncSession, dataset: DatasetModel, target: str
+    db: AsyncSession, dataset: DatasetModel, target: str, planned_from: str
 ) -> None:
-    """422 when moving to ``target`` strands one of the owner's shared maps."""
+    """422 when moving to ``target`` strands one of the owner's shared maps.
+
+    Asked holding the catalog rows, which a map write that widens the map
+    waits on, so a map shared meanwhile is either seen here or waits.
+    Raises :class:`PublicationStatusChanged` first when the locked record is
+    no longer in ``planned_from``.
+    """
+    from app.modules.catalog.features.service import lock_catalog_rows_for_write
+
+    await lock_catalog_rows_for_write(db, dataset)
+    await db.refresh(dataset.record, ["visibility", "record_status", "created_by"])
+    if dataset.record.record_status != planned_from:
+        raise PublicationStatusChanged()
     try:
         await refuse_stranding_shared_maps(
             db, dataset.record, dataset.id, record_status=target
         )
+    except DatasetInSharedMapsError:
+        # Answered by the handler in app/api/main.py with the sentence as
+        # detail and code, action and shared_maps beside it; the ValueError
+        # catch below must not flatten it back to the bare sentence.
+        raise
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
@@ -577,12 +684,12 @@ async def update_publication_status(
             detail=WorkflowTransitionDenied(current, target, allowed).detail,
         )
     await check_vrt_audiences_after_change(db, dataset, record_status=target)
-    await _refuse_stranding(db, dataset, target)
+    await _refuse_stranding(db, dataset, target, current)
 
     # The transition rolls the signed-scope counter, so this handler dirties the
     # datasets row too and must take both in house order: after the workflow
     # query, immediately before the writes.
-    await _roll_publication_version(db, dataset)
+    await _roll_publication_version(db, dataset, current)
     if target == "published" and current != "published":
         await _require_publishable(db, dataset)
         dataset.record.published_at = func.now()
@@ -595,6 +702,7 @@ async def update_publication_status(
         db, dataset.record, dataset_id, actor=user
     )
     await db.commit()
+    await invalidate_catalog_cache()
     await db.refresh(dataset)
     return StatusUpdateResponse(
         id=str(dataset.id),
@@ -685,10 +793,10 @@ async def set_target_status(
     enters_published = any(next_status == "published" for next_status, _ in chain)
 
     await check_vrt_audiences_after_change(db, dataset, record_status=target)
-    await _refuse_stranding(db, dataset, target)
+    await _refuse_stranding(db, dataset, target, current)
 
     # Once for the whole chain, immediately before its writes.
-    await _roll_publication_version(db, dataset)
+    await _roll_publication_version(db, dataset, current)
     if enters_published:
         await _require_publishable(db, dataset)
 
@@ -705,6 +813,7 @@ async def set_target_status(
         db, dataset.record, dataset_id, actor=user
     )
     await db.commit()
+    await invalidate_catalog_cache()
     await db.refresh(dataset)
     return StatusUpdateResponse(
         id=str(dataset.id),

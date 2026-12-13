@@ -22,6 +22,7 @@ x-auth-env: &auth-env
   JWT_SECRET_KEY: ${JWT_SECRET_KEY}
   GEOLENS_ADMIN_USERNAME: ${GEOLENS_ADMIN_USERNAME}
   GEOLENS_ADMIN_PASSWORD: ${GEOLENS_ADMIN_PASSWORD}
+  GEOLENS_ADMIN_PASSWORD_GENERATED: "${GEOLENS_ADMIN_PASSWORD_GENERATED:-false}"
   SECRET_ENCRYPTION_KEY: "${SECRET_ENCRYPTION_KEY:-}"
   SECRET_ENCRYPTION_KEY_PREVIOUS: "${SECRET_ENCRYPTION_KEY_PREVIOUS:-}"
   JWT_ALGORITHM: "${JWT_ALGORITHM:-HS256}"
@@ -47,6 +48,7 @@ x-db-ssl-env: &db-ssl-env
   DB_POOL_RECYCLE: "${DB_POOL_RECYCLE:-1800}"
   # Every backend process loads it through app.core.config; only get_db applies it.
   DB_STATEMENT_TIMEOUT_SECONDS: "${DB_STATEMENT_TIMEOUT_SECONDS:-300}"
+  DB_ANONYMOUS_READ_TIMEOUT_SECONDS: "${DB_ANONYMOUS_READ_TIMEOUT_SECONDS:-30}"
 
 x-storage-env: &storage-env
   STORAGE_PROVIDER: "${STORAGE_PROVIDER:-local}"
@@ -55,6 +57,7 @@ x-storage-env: &storage-env
   S3_BUCKET:
   S3_ACCESS_KEY_ID:
   S3_SECRET_ACCESS_KEY:
+  AWS_USE_INSTANCE_PROFILE: "${AWS_USE_INSTANCE_PROFILE:-false}"
   S3_REGION: "${S3_REGION:-us-east-1}"
   S3_ALLOW_HTTP: "${S3_ALLOW_HTTP:-false}"
   S3_ADDRESSING_STYLE: "${S3_ADDRESSING_STYLE:-auto}"
@@ -292,8 +295,12 @@ services:
       - ./scripts/flatten_openapi_defs.py:/app/scripts/flatten_openapi_defs.py:ro
       - ./scripts/init-db.sh:/app/scripts/init-db.sh:ro
       - ./scripts/lib:/app/scripts/lib:ro
+      - ./scripts/prepare-showcase-tiles3d.py:/app/scripts/prepare-showcase-tiles3d.py:ro
       - ./scripts/restore.sh:/app/scripts/restore.sh:ro
       - ./scripts/seed-showcase.py:/app/scripts/seed-showcase.py:ro
+      - ./scripts/seed_showcase_cambridge.py:/app/scripts/seed_showcase_cambridge.py:ro
+      - ./scripts/cambridge_trees_webmap.json:/app/scripts/cambridge_trees_webmap.json:ro
+      - ./scripts/cambridge_story_assets:/app/scripts/cambridge_story_assets:ro
       - ./scripts/tests:/app/scripts/tests:ro
       - ./sdks:/app/sdks:ro
       # api, worker and titiler must see the same files at the fixed /app/staging.
@@ -333,9 +340,11 @@ services:
       PRESIGNED_MULTIPART_THRESHOLD_MB: "${PRESIGNED_MULTIPART_THRESHOLD_MB:-100}"
       TILE_CACHE_TTL: "${TILE_CACHE_TTL:-3600}"
       TILE_SIGNING_SECRET:
+      SESSION_SECRET_KEY:
       UPLOAD_MAX_SIZE_MB: "${UPLOAD_MAX_SIZE_MB:-500}"
       MAX_TILESET_UNPACKED_MB: "${MAX_TILESET_UNPACKED_MB:-20480}"
       MAX_TILESET_ENTRIES: "${MAX_TILESET_ENTRIES:-100000}"
+      MAX_RASTER_UNCOMPRESSED_MB: "${MAX_RASTER_UNCOMPRESSED_MB:-20480}"
       # Pinned to the upload_staging mount target; not operator-tunable.
       UPLOAD_STAGING_DIR: "/app/staging"
       UPLOAD_ALLOWED_EXTENSIONS: "${UPLOAD_ALLOWED_EXTENSIONS:-.zip,.gpkg,.geojson,.json,.csv,.tif,.tiff,.xlsx,.xls,.parquet,.fgb,.kml,.kmz,.3tz,.laz}"
@@ -352,6 +361,8 @@ services:
       # Passed to ogr2ogr as GDAL_HTTP_TIMEOUT; slow ArcGIS Online layers need 300s.
       INGEST_HTTP_TIMEOUT_SECONDS: "${INGEST_HTTP_TIMEOUT_SECONDS:-300}"
       SERVICE_CREDENTIALS_ALLOW_HTTP_HOSTS:
+      # SQL Server connections, as JSON; read by the listing and the import.
+      DATABASE_SOURCES:
       # 0 keeps terminal ingest_jobs history forever.
       INGEST_JOBS_RETENTION_DAYS: "${INGEST_JOBS_RETENTION_DAYS:-30}"
       PROCRASTINATE_SCHEMA: "${PROCRASTINATE_SCHEMA:-catalog}"
@@ -410,11 +421,15 @@ services:
       WORKER_QUEUES: "${WORKER_QUEUES:-priority,ingest,raster,download,ingest-auth-v2}"
       INGEST_HTTP_TIMEOUT_SECONDS: "${INGEST_HTTP_TIMEOUT_SECONDS:-300}"
       SERVICE_CREDENTIALS_ALLOW_HTTP_HOSTS:
+      # SQL Server connections, as JSON; read by the listing and the import.
+      DATABASE_SOURCES:
       # The URL-import fetch clock runs in this container.
       URL_IMPORT_FETCH_MAX_SECONDS: "${URL_IMPORT_FETCH_MAX_SECONDS:-1800}"
       # The tileset worker rechecks these caps before its first put.
       MAX_TILESET_UNPACKED_MB: "${MAX_TILESET_UNPACKED_MB:-20480}"
       MAX_TILESET_ENTRIES: "${MAX_TILESET_ENTRIES:-100000}"
+      # The raster worker rechecks this before converting.
+      MAX_RASTER_UNCOMPRESSED_MB: "${MAX_RASTER_UNCOMPRESSED_MB:-20480}"
       PROCRASTINATE_SCHEMA: "${PROCRASTINATE_SCHEMA:-catalog}"
       # The worker purges expired queue jobs on the same retention and reads
       # admin-editable settings, which ENV_ONLY_CONFIG locks to the env.
@@ -443,7 +458,7 @@ services:
     # Held at 2.x without contract testing. Upstream ships security fixes as plain
     # bugfix releases with no advisory, so only a deliberate bump is a control. The
     # rasterio wheel, not this tag, pins GDAL (3.12.4 on 2.4.0).
-    image: ghcr.io/developmentseed/titiler:2.4.0
+    image: ghcr.io/developmentseed/titiler:2.5.1
     init: true
     restart: unless-stopped
     stop_grace_period: 15s
@@ -501,9 +516,8 @@ services:
       # Sizes the default concurrency cap to the API's raster render slots.
       TILE_POOL_MAX_SIZE: "${TILE_POOL_MAX_SIZE:-10}"
       UVICORN_WORKERS: "${UVICORN_WORKERS:-1}"
-      # Capping glibc arenas slows TiTiler's RSS ratchet under concurrent reads but
-      # does not stop it; size TITILER_MEM_LIMIT for the catalog.
-      MALLOC_ARENA_MAX: "${TITILER_MALLOC_ARENA_MAX:-2}"
+      # No glibc arena cap: measured, MALLOC_ARENA_MAX=2 grows TiTiler's RSS faster.
+      # Size TITILER_MEM_LIMIT for the catalog.
       GDAL_CACHEMAX: "200"                              # GDAL block cache in MB (default 5 — raise for concurrent tile requests)
       GDAL_DISABLE_READDIR_ON_OPEN: "EMPTY_DIR"         # Skip directory listing on S3/HTTP — avoids slow LIST calls per tile
       CPL_VSIL_CURL_ALLOWED_EXTENSIONS: ".tif,.tiff,.cog,.vrt"  # Only fetch these extensions via /vsicurl
@@ -618,6 +632,7 @@ services:
       S3_BUCKET: ${S3_BUCKET:-}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      AWS_USE_INSTANCE_PROFILE: ${AWS_USE_INSTANCE_PROFILE:-false}
       S3_REGION: ${S3_REGION:-us-east-1}
       # No S3_ALLOW_HTTP: awscli follows the scheme in S3_ENDPOINT.
       S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-auto}
@@ -710,7 +725,7 @@ services:
 
   azurite:
     # Azure Blob emulator. Pinned by digest.
-    image: mcr.microsoft.com/azure-storage/azurite:3.37.0@sha256:830430c1da1a2d537e08f3e6764dd1f5ae00cf0346bcaf625b968ec3f0971fd5
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
     profiles: ["cloud-dev"]
     security_opt:
       - no-new-privileges=true
@@ -729,7 +744,7 @@ services:
       start_period: 5s
 
   valkey:
-    image: valkey/valkey:9.1.2-alpine
+    image: valkey/valkey:9.2.0-alpine
     profiles: ["cloud-dev"]
     # cap_drop ALL breaks the entrypoint's setpriv; a non-root user skips it.
     user: "valkey"

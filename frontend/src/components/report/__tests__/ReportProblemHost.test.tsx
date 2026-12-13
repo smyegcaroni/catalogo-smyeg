@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@/test/test-utils';
+import { act, render, screen, fireEvent } from '@/test/test-utils';
 import { ReportProblemHost } from '../ReportProblemHost';
 import { useAuthStore } from '@/stores/auth-store';
 import { clearReportEntries, pushReportEntry, useReportDialog } from '@/lib/report';
@@ -64,6 +64,21 @@ describe('ReportProblemHost', () => {
     expect(screen.getByText('1')).toBeInTheDocument();
   });
 
+  it('takes its right offset from the page it floats over', async () => {
+    render(<ReportProblemHost />);
+    pushReportEntry({ severity: 'error', source: 'console', message: 'boom' });
+    const button = await screen.findByRole('button', { name: /report a problem/i });
+    expect(button).toHaveClass('[@media(min-height:32rem)]:right-[var(--report-button-right,1rem)]');
+  });
+
+  it('keeps its corner in a window too short for the builder rail to hold it', async () => {
+    render(<ReportProblemHost />);
+    pushReportEntry({ severity: 'error', source: 'console', message: 'boom' });
+    const button = await screen.findByRole('button', { name: /report a problem/i });
+    expect(button).toHaveClass('right-4');
+    expect(button).not.toHaveClass('right-[var(--report-button-right,1rem)]');
+  });
+
   it('opens the wizard from the floating button', async () => {
     signIn();
     render(<ReportProblemHost />);
@@ -77,5 +92,48 @@ describe('ReportProblemHost', () => {
     render(<ReportProblemHost />);
     useReportDialog.getState().openReport();
     expect(await screen.findByText('What happened?')).toBeInTheDocument();
+  });
+
+  function typeDraft(text: string) {
+    act(() => useReportDialog.getState().openReport());
+    fireEvent.change(screen.getByLabelText(/what went wrong\?/i), { target: { value: text } });
+    act(() => useReportDialog.getState().closeReport());
+  }
+
+  function reopenedDraft() {
+    act(() => useReportDialog.getState().openReport());
+    return screen.getByLabelText(/what went wrong\?/i);
+  }
+
+  it('starts the next account on a clean report after a sign-out in the same tab', () => {
+    act(() => useAuthStore.getState().setAuth('tok-a', 'r', 900, { id: 'user-a' } as never));
+    render(<ReportProblemHost />);
+    typeDraft('Private parcels layer went blank');
+
+    act(() => useAuthStore.getState().logout());
+    act(() => useAuthStore.getState().setAuth('tok-b', 'r', 900, { id: 'user-b' } as never));
+
+    expect(reopenedDraft()).toHaveValue('');
+  });
+
+  it('drops the draft of a session whose profile never loaded when it signs out', () => {
+    act(() => useAuthStore.getState().setAuth('tok-a', 'r', 900, null));
+    render(<ReportProblemHost />);
+    typeDraft('Private parcels layer went blank');
+
+    act(() => useAuthStore.getState().logout());
+
+    expect(reopenedDraft()).toHaveValue('');
+  });
+
+  it('keeps the draft through a profile load and a token refresh', () => {
+    act(() => useAuthStore.getState().setAuth('tok-a', 'r', 900, null));
+    render(<ReportProblemHost />);
+    typeDraft('The map went blank');
+
+    act(() => useAuthStore.setState({ user: { id: 'user-a' } as never }));
+    act(() => useAuthStore.getState().setTokens('tok-a2', 'r2', 900));
+
+    expect(reopenedDraft()).toHaveValue('The map went blank');
   });
 });

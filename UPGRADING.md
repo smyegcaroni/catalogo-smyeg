@@ -4,7 +4,7 @@ An upgrade pulls the new images, backs up the database, runs the migrations
 (fail-closed), and brings the stack up behind a health gate. A failure before
 the migrations leaves the database untouched; fix it and re-run. If you need to
 roll back after the migrations ran, re-pin the old version and restore the
-pre-upgrade dump. The
+pre-upgrade dump, or your own backup of an external database. The
 [upgrade guide](https://docs.getgeolens.com/guides/quickstart/upgrade/) has the
 full procedure, the manual and source-build flows, and the notes for each release.
 
@@ -37,12 +37,34 @@ From your install directory:
 ./scripts/upgrade.sh 1.2.4      # or an explicit target version
 ```
 
+In a git checkout the script first fetches the target release tag so the
+compose files and mounted scripts match it. If that fetch fails, the script
+stops before changing anything; retry once the network is back. To upgrade with
+the compose files, scripts and `db/postgresql.conf` already on disk instead, add
+`--keep-current-files` (`./scripts/upgrade.sh --keep-current-files 1.2.4`) and
+review those files against the release afterwards.
+
 The script pulls the images while the app keeps serving, stops `api` and
 `worker`, takes a verified `pg_dump -Fc` to
 `backups/pre-upgrade/<db>_pre_<old>_to_<new>_<timestamp>.dump`, runs the
 migrations, pins the new `GEOLENS_VERSION` in `.env`, and starts the stack. Those
 last steps are an outage. [RUNBOOK.md § 10](RUNBOOK.md#10-routine-version-upgrade-outage-and-rollback)
 covers how long it lasts and what to do if the script dies part-way.
+
+That dump reads only `POSTGRES_DB` in the bundled `db` container. When
+`MIGRATION_DATABASE_URL_OVERRIDE` or `DATABASE_URL_OVERRIDE`, from your shell or
+`.env`, points the migration at another server or database, the script takes no
+dump and stops before changing anything. Stop `api` and `worker`, back that
+database up (or rely on your provider's point-in-time recovery), then rerun with
+`--external-db-backup-taken`; a rollback restores from that backup. The API
+also migrates `DATABASE_URL_OVERRIDE` when it starts, unless
+`GEOLENS_API_RUN_MIGRATIONS=false` or `GEOLENS_RUNTIME_DB_ROLE` is set, so the
+script stops when that names a different database from the migration URL. When
+both name the same database through different hosts or ports, such as a pooler
+and a direct connection, it says so without printing either: if they are in
+fact two databases, both are migrated, and `GEOLENS_API_RUN_MIGRATIONS=false`
+leaves the migration to the migrate step. The script does not see these variables when a Compose
+override file sets them.
 
 Datasets keep their last three previous versions by default, where earlier
 releases kept one, so the database can grow to about three times a replaced
@@ -78,6 +100,19 @@ imported earlier hold those fields as text. Their next refresh is held for
 review once, with the type changes listed. Accept it to switch to bigint,
 date and timestamptz columns. TimeOnly fields stay text.
 
+ArcGIS web maps imported or migrated with `geolens arcgis migrate` before this
+release stack their layers upside down: the layer that draws at the bottom in
+ArcGIS draws on top in GeoLens. The upgrade doesn't change them. Reorder their
+layers in the map builder. A map imported through
+`POST /maps/import/arcgis-webmap` can instead be deleted and imported again.
+A rerun of `geolens arcgis migrate` translates a map it created again, in the
+new order, when the web map changed in the portal since the last run or a
+layer is still owed, as long as the map wasn't edited in GeoLens since then;
+otherwise it leaves the layers as they are. Don't delete a migrated map to
+redo it: a rerun reports it as gone and doesn't create it again. A
+`style.json` exported earlier lists layers in the reverse of their draw order;
+export it again.
+
 Every existing map starts with "Readers can open the attribute table" on. While
 it is on, the map's embed tokens can page its layers' rows through
 `GET /datasets/{id}/rows/`, within each dataset's `tile_columns` allowlist
@@ -98,24 +133,527 @@ saved through a 1.29 instance drops the story's reader settings (navigation,
 layout, theme), so set them again once every instance is on 1.30. Chapters,
 blocks and scenes without a transition are kept.
 
+Migrations 0104 and 0105 add nullable columns and widen the API key scope
+check, and 1.31 reads none of them, so a rolling upgrade from 1.31 keeps
+working. A `map_author` key is refused by an instance still on 1.31.
+
+From 1.32, an admin transfer of a map revokes that map's embed tokens, and
+while public visibility is restricted to admins, embed tokens a non-admin
+minted on a private or internal map stop working. Mint new ones as the new
+owner or an admin where a map needs them. Reads by a caller with no sign-in or
+API key (OGC API, STAC, catalog search) now stop after 30 seconds of database
+time and answer 503; set `DB_ANONYMOUS_READ_TIMEOUT_SECONDS` to change it.
+
+`SESSION_SECRET_KEY` is a new optional signing key for the OAuth sign-in
+session cookie. Unset, it falls back to `JWT_SECRET_KEY`. If you set it, use at
+least 32 characters that differ from the JWT secret and the tile signing key,
+or the API refuses to start, and use the same value on every API replica. New installs get one generated; an
+existing `.env` keeps what it has. `install.sh` and `upgrade.sh` now keep the
+mode of an existing `.env` and create a new one with mode 600.
+
+During a rolling upgrade to 1.32, an instance still on 1.31 answers 403 to a
+tile URL that a 1.32 instance signed for an embedded map. Embedded maps can
+miss tiles until every instance is on 1.32, and a map opened during the upgrade
+recovers on reload. After a rollback to 1.31 the same happens for up to 16
+minutes, until the URLs signed by 1.32 expire. Single-instance installs are not
+affected.
+
+1.33 has no migrations. Upgrade the Python SDK to 1.33 before you read job
+status with it: a SQL Server import or refresh can now report a `zm_dropped`
+warning, and the 1.32 SDK raises on a warning kind it doesn't know. A SQL
+Server dataset imported earlier gains its Z and M values, and a point table
+its `Point` type, at its next refresh, which publishes without a review. A
+remote COG with a colour table imported before 1.33 keeps its stretched
+rendering; delete it and import it again to draw it from the table. The new
+import is a new dataset, so add it back to the maps that showed the old one:
+the delete is refused while one of your own shared maps shows it, and it
+removes the layer from other users' maps. An
+existing DEM mosaic keeps nearest-neighbour resampling until you run
+**Regenerate** on its Source tab.
+
+1.34 runs two migrations that only add nullable columns and two partial
+indexes, so instances still on 1.33 keep serving while they run. A map update
+that leaves out `bookmarks`, as a 1.33 SDK or client sends it, keeps the
+bookmarks the map has. Publish manifest version 2 is a preview: finish
+upgrading every worker before you send a version 2 publish. During a rolling
+upgrade a version 2 job waits for an upgraded worker, and a worker still on
+1.33 that takes it first leaves it to fail at the stale-job sweep. To publish
+again after that, upload the file again and apply with the new
+`upload:<job_id>`, because the first upload is used up. Version 1 manifests
+are not affected. Overlay authors: `EXTENSION_API_VERSION` is 26.
+
+1.35 runs one migration, 0108, which replaces the worker's job-fetch function
+in place with the body procrastinate 3.11 ships. Its signature and result are
+unchanged, so workers still on 1.34 keep fetching jobs while it runs.
+Finish upgrading every worker before you republish a raster through a publish
+manifest, version 1 or 2, or send a version 2 publish that names `groups`. A
+1.34 worker doesn't know the raster replacement job, so the job is left to
+fail at the stale-job sweep and the dataset's publish run stays held until
+then. A 1.34 worker that takes a version 2 job ignores its groups: the dataset
+publishes without being shared, and a replacement whose entry drops a group
+(`groups: []`) still reaches the groups the dataset has. A manifest raster
+republish replaces the raster, and the old one can't be restored.
+
+Upgrade the Python SDK and CLI to 1.35 before you read the status of a version
+2 job with them: the job can now report a `manifest_groups_left_off` or
+`manifest_widening_kept` warning, and the 1.34 SDK raises on a warning kind it
+doesn't know.
+
+A finished upload that nothing has claimed yet now waits 24 hours, or
+`PENDING_JOB_TIMEOUT_SECONDS` plus an hour if that is longer, before the stale
+sweep cancels it, when its file is staged on disk. That is every upload unless
+storage is S3, which holds the file in the bucket and already used that cutoff.
+It includes a file uploaded for a publish manifest that hasn't been applied
+yet, even when the manifest will replace an existing dataset, and a URL import
+that has finished downloading. On disk, a file sent to an existing dataset's own
+replace upload is held by that dataset from the start and keeps the ordinary
+timeout. The staging directory can hold unclaimed files for that long. An API
+instance or worker still on 1.34 cancels a finished upload after
+`PENDING_JOB_TIMEOUT_SECONDS` itself, an hour by default, so finish upgrading
+every instance, API and worker, before you upload a large version 2 batch.
+
+A plain upload or URL import at the account's dataset cap is now accepted and
+refused at commit, with the same 422, where it used to be refused at upload.
+
+A dataset export's `where` filter now accepts one condition in a stated
+filter language, and anything else answers 400: comparisons, `AND`, `OR`,
+`NOT`, `IN`, `BETWEEN`, `LIKE`, `ILIKE` and `IS`, column names, plain string
+and number literals, and parentheses. Check saved export links and scripts
+before you upgrade. Text after the condition is refused, and so are function
+calls, the symbolic pattern operators (`~~`, `~~*`; write `LIKE` and
+`ILIKE`), a chained comparison such as `a < b = c`, and a condition nested
+more than 16 levels deep. A mixed-case column needs double quotes, and so
+does a column named with a reserved word such as `"order"`. There is no
+deprecation window, because the old reading can't be kept safely.
+
+A table registered on 1.35 gets `geom_4326` as a stored generated column, and
+1.34 can't edit its features. A refresh on 1.35 does the same for a registered
+table whose `geom_4326` column is missing. Finish upgrading every instance
+before you register tables or refresh such a table, and expect feature edits
+on them to fail after a rollback to 1.34.
+
+If a reverse proxy of your own sits in front of GeoLens, such as an ingress
+controller or a load balancer, let it accept a request line of 16 KiB
+(`large_client_header_buffers 4 16k;` in nginx). The bundled frontend proxy
+now does. A map whose layers read many columns of one dataset asks for vector
+tiles with a URL longer than the usual 8 KiB default, and a proxy that refuses
+it leaves those layers blank.
+
+In 1.35, overlay authors: `EXTENSION_API_VERSION` is 28. `ProcessingPort` gains
+required methods, and `apply_manifest_maps` takes new arguments and can return
+a minted share link under `MINTED_SHARE_KEY`; see the changelog.
+
+1.36 runs three migrations, 0109 to 0111, which add columns and a check
+constraint and change nothing that exists, so instances still on 1.35 keep
+serving while they run. A layer a publish manifest removes from a map while a
+1.35 instance runs the publish isn't recorded, so a full map save that still
+sends that layer brings it back as before.
+
+From 1.36, an enabled generic OIDC provider needs a discovery URL or an
+authorization endpoint. One saved earlier with neither no longer shows on the
+sign-in page, and a configuration export that holds it no longer imports: the
+import answers 422, and an overwrite restore is refused as a whole. Before you
+upgrade, check the Auth tab of the admin settings for such a provider, and give
+it a discovery URL or its endpoints, or turn it off.
+
+From 1.36, a map's thumbnail and share image are withheld once the datasets
+the map draws change. An image stored before 1.36, or by an instance still on
+1.35 during a rolling upgrade, doesn't record its datasets and keeps being
+served. Once every instance is on 1.36, clear those images once:
+
+```bash
+docker compose exec api /app/.venv/bin/python -m app.modules.catalog.maps.clear_unstamped_images
+```
+
+The map builder stores a new image the next time someone who can edit the map
+opens it. Until then a map whose thumbnail was cleared shows a placeholder in
+the map gallery, and a shared link to a map whose share image was cleared
+previews with the site's card image. After running the command, reload the
+app and open your public maps in the builder once; a page that has already
+tried to capture an image for a map may not try again. Images stored by 1.36
+are kept, so the command is safe to run again; add `--dry-run` to count what
+it would clear first. A map that another change holds is named and skipped:
+run the command again to clear it.
+
+After upgrading to 1.36, run this once in a single-organization deployment:
+
+```bash
+docker compose exec api /app/.venv/bin/python -m scripts.repair_restored_bindings
+```
+
+A table you registered, replaced from a file and then restored to its
+registered version on 1.35 or earlier is still bound as an upload, so OGC,
+aggregate and export reads treat it as a copy GeoLens made. The command binds
+each such dataset as registered again when its version rows and the restore's
+audit entry agree, leaves any other dataset as it is, and prints how many
+datasets it checked, repaired and skipped, by reason. An analysis result
+restored the same way is bound as a table GeoLens made, so deleting it drops
+the table instead of leaving it in place. Each repair records a
+`dataset.binding_repair` audit event. It is safe to run again. It exits with
+status 1 when another change held a dataset or changed its binding during the
+run (`locked`, `changed`); run it again to pick those up. It also exits with
+status 1 when a dataset's repair failed (`error`). It goes on to the other
+datasets. A rerun may fail on that one again, so check the logged exception
+for that dataset's id first.
+
+Some skips need you to decide:
+
+- `restore_audit_missing`: the restore's audit entry is gone, which an audit
+  retention setting can cause.
+- `restored_version_unrecorded`: the version the dataset was restored from
+  doesn't record whether it came from a registration. Versions kept before
+  1.27, and rows an earlier migration wrote, look like this.
+
+  For either, open the dataset's version history. If the version it was
+  restored from is a table you registered, you can leave the dataset as it is,
+  read as a copy, or delete it and register the table again. The delete leaves
+  your table in place, but it also discards the dataset's metadata, map layers,
+  collection memberships, shares and kept versions, and the new dataset gets a
+  new id.
+- `relation_missing`: nothing holds the dataset's table name any more. Delete
+  the dataset, or put the table back and run the command again.
+- `binding_not_upload`: a registered table replaced from a service URL or a
+  database import and then restored keeps that binding. The command leaves it
+  as it is.
+
+A dataset replaced on 1.22 kept the version it replaced, usually its first
+import, with no record of where that version came from, and the upgrade to
+1.27 recorded it that way. GeoLens can't tell such a version of an upload from
+one of a table you registered. Restoring it leaves the dataset's table looking
+like one you registered: replacing the dataset's data is refused with
+`registered_table_reupload_unsupported`, and deleting the dataset leaves the
+table in the database. An upload's version kept on 1.23 or later records its
+format and restores as an upload.
+
+From 1.37, if such a dataset is an upload, you can tell GeoLens so. First check
+that a GeoLens import created its table: you didn't create that table in the database
+and register it. GeoLens can't check this for you. Then run:
+
+```bash
+docker compose exec api /app/.venv/bin/python -m scripts.repair_restored_bindings --as-upload <dataset_id>
+```
+
+The command prints what it would change and changes nothing. A dry run that
+passes means only that nothing GeoLens recorded contradicts an upload. Run it
+again with `--apply` to record the dataset's live data as an upload. The
+format it records is the one the dataset carries, which is the format of the
+file that replaced the version, not necessarily the one first uploaded. From
+then on GeoLens treats the table as its own:
+
+- replacing the dataset's data is accepted and keeps the table as a previous
+  version;
+- deleting the dataset drops the table;
+- restoring another kept version over the table is no longer refused;
+- once that version is kept, retention pruning or deleting the version drops
+  its table.
+
+If the table was in fact one you registered, a delete drops it, and a
+replacement keeps it only until pruning or a version delete drops it.
+
+The command refuses, with the reason, and exits with status 1 when:
+
+- the dataset isn't bound as an upload;
+- its live data wasn't restored from a kept version;
+- the version it was restored from records a format, or GeoLens recorded it
+  from the dataset, as it records a registered table's version;
+- the version it was restored from has no row at all. An upload replaced on
+  1.22 and restored before 1.27 is in this state, and the command can't help
+  with it;
+- nothing holds the dataset's table name, or a view or foreign table does.
+
+Each change records a `dataset.binding_repair` audit event, and running it
+again changes nothing.
+
+From 1.36, registering a view, materialized view or foreign table whose `gid`
+repeats, or is missing on a row, is refused, and a refresh flags such a
+dataset. Views registered earlier are checked only at their next refresh. Check
+them all once, in a single-organization deployment:
+
+```bash
+docker compose exec api /app/.venv/bin/python -m app.processing.ingest.gid_uniqueness
+```
+
+The command flags each dataset whose view has a repeated or missing `gid`, or
+that it couldn't check within 10 seconds, clears the flag on the others, and
+prints a count of each with the ids of the flagged datasets. A flagged dataset
+shows a warning on its page, and one whose ids repeat refuses feature edits
+with 409. Give such a view a `gid` of its own on every row that doesn't change,
+such as its base table's key, then refresh the dataset. The command exits with
+status 1 when it couldn't read a view, or its dataset row stayed locked, or
+the dataset was republished during the check; run it again for those.
+A dataset whose view was already dropped before the command started is not
+checked, listed or counted, so exit status 0 doesn't show that every registered
+dataset was checked.
+
+`MAX_RASTER_UNCOMPRESSED_MB` is new, default 20480. A raster whose width,
+height, bands and data type come to more than that many megabytes
+uncompressed is refused with `raster_too_large` when it is previewed, imported
+or used to replace a dataset, and a VRT mosaic whose half-resolution overview
+would be over it is built without that overview. The api and the worker both
+read it; the bundled Compose files pass it to both, and Helm charts and other
+deployments must do the same. If you raised `UPLOAD_MAX_SIZE_MB` well past its
+default, raise this too.
+
+An account can now run at most two file or service previews at once, and a
+third answers 429 with `Retry-After`. With `REDIS_URL` set, every API worker
+shares the count. Without it each API worker process counts on its own, so an
+account can run two previews per process. While the cache doesn't answer,
+previews run without the limit.
+
+From 1.36, `scripts/restore.sh` restores into a new database and swaps it in
+only once the restore succeeds, keeping the database it replaced as
+`<db>_before_restore_<timestamp>`. A restore with that script needs free disk
+for a second copy of the database. `scripts/upgrade.sh` doesn't replace
+`restore.sh`, so an install upgraded with it keeps the `restore.sh` it already
+had; see Rollback.
+
+From 1.36, overlay authors: `EXTENSION_API_VERSION` is 29. `ProcessingPort` gains the
+required `manifest_publication_refusal`, `apply_manifest_maps` takes
+`pending_datasets` in a new shape, and `plan_manifest_groups` and
+`RecordAudienceQuery` gain optional members; see the changelog.
+
+From 1.37, a GET or HEAD request runs in one read-only database transaction
+that reads a single snapshot (`REPEATABLE READ, READ ONLY`). Migration 0112
+adds the `catalog.cache_generations` table; it only adds, so instances still on
+1.36 keep serving while it runs. Overlay authors: this change moves
+`EXTENSION_API_VERSION` to 30, and the write recheck below moves it to 31.
+Code that writes on the request session during a GET, such as an identity
+extension that provisions a user or a status route that marks a stale job,
+now fails with PostgreSQL's "cannot execute ... in a read-only transaction",
+and a commit on that session raises `SnapshotSessionError`. Move the write to a
+session of its own. For a write the response doesn't need,
+`run_when_released(db, work)` from `app.core.db.read_snapshot` runs `work`
+once the request has closed its session, and `work` opens `side_session()`
+for the write; `audit_emit` already does this for audit rows. A GET that
+has to read its own write back keeps the earlier `READ COMMITTED` session by
+declaring `dependencies=[Depends(read_committed_session)]` on the route, from
+the same module.
+`ProcessingPort` gains the required `refresh_caller`, and `search_datasets`
+gains the optional keyword `embedding`.
+
+Also from 1.37, a map, layer or sharing write is judged again once it has
+waited on the rows it changes. A caller whose account, session or API key
+ended before the change applied gets 401 where 1.36 answered 403, and one
+whose permission was withdrawn by then gets 403 `Missing permission` where
+the write used to go ahead. A dataset, record, collection or story write,
+such as a feature or column edit, a reupload, a VRT change, a metadata or
+keyword change or a collection's membership, gets the same 401 when its
+caller's account, session or API key ended while it waited for its rows;
+1.36 answered 403 for an ended account and let the write go ahead for an
+ended session or key. A map copy answers 409
+`Another change to this map is in progress. Retry shortly.` when its source
+map is held for two seconds by a delete or ownership transfer of that map,
+or by a write or clearing of its thumbnail or share image; saves of the
+source map and its layers do not hold a copy up. Overlay authors:
+`EXTENSION_API_VERSION` is 31, and `ProcessingPort` gains the required
+`recheck_after_locks`, which takes `session`, `user` and the keyword-only
+`dataset_reads=()`, `references_caller=False` and
+`unreadable_is_missing=False`. Core passes each keyword by name and only
+where it applies: AI map generation passes `dataset_reads` and
+`references_caller`, a VRT source change passes `references_caller`, and
+adding a VRT source also passes `dataset_reads` and `unreadable_is_missing`.
+A port that leaves a keyword out answers 500 on the routes that pass it.
+Code that writes a map, its layers, share or embed tokens, a group grant or
+a record's visibility on any session (request, worker, task or script) for
+no caller wraps the write in `system_write` from `app.platform.write_fence`.
+A write that inserts a row referencing its caller answers 409
+`This account is being changed. Retry shortly.` when the caller's account
+stays held by another change past the request's lock wait.
+
+From 1.37, user names and emails are unique regardless of letter case.
+Migration 0113 adds four unique indexes on `catalog.users` and changes no
+account. 1.36 already refuses every write they refuse, so instances still on
+1.36 keep serving while it runs. Before 1.36, two sign-ups at the same moment
+could store names or emails that differ only in case, such as `Alice` and
+`alice`; neither account can sign in. When the migration finds such accounts it
+stops, lists them and changes nothing, and `scripts/upgrade.sh` starts 1.36
+again. Fix them as below, then run the upgrade again. You can check before you
+upgrade with the query in the next section.
+
+If you ran `configure-runtime-db-role.sh` before 1.37 on Amazon RDS with
+PostgreSQL 16 or later, the master user may still be a member of the runtime
+role. `RUNBOOK.md` has the query that finds the membership and the `REVOKE` to
+run once.
+
+From 1.37, `TITILER_MALLOC_ARENA_MAX` is no longer read, and TiTiler runs with
+no glibc arena cap. Remove it from `.env`. To keep a cap, set
+`MALLOC_ARENA_MAX` on the `titiler` service in a Compose override file. When
+`.env` sets `COMPOSE_FILE`, as a prebuilt install's does, add the override to
+that list after the base file, separated by a colon, or Compose ignores it.
+
+## Accounts whose names differ only in case
+
+The 1.37 upgrade stops when two accounts have user names or emails that differ
+only in letter case. It prints each set with the accounts' ids, spellings and
+creation times, oldest first. GeoLens never picks which account keeps a name,
+because it can't tell which one the person uses.
+
+To find them before you upgrade, or after an upgrade stopped:
+
+```bash
+docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT 'username' AS field, tenant_id, lower(username) AS name,
+       array_agg(id ORDER BY created_at) AS ids,
+       array_agg(username ORDER BY created_at) AS spellings,
+       array_agg(created_at ORDER BY created_at) AS created
+FROM catalog.users
+GROUP BY tenant_id, lower(username) HAVING count(*) > 1
+UNION ALL
+SELECT 'email', tenant_id, lower(email),
+       array_agg(id ORDER BY created_at),
+       array_agg(email ORDER BY created_at),
+       array_agg(created_at ORDER BY created_at)
+FROM catalog.users
+WHERE email IS NOT NULL
+GROUP BY tenant_id, lower(email) HAVING count(*) > 1;
+SQL
+```
+
+No rows means the upgrade won't stop for this. For each set, decide which
+account keeps the name, usually the one its person signs in with, and change
+the others:
+
+- **Email.** With 1.36 running, open the account on the admin Users page and
+  give it a different email, or clear it. Or use SQL:
+  `UPDATE catalog.users SET email = 'alice.old@example.com' WHERE id = '<id>';`
+- **User name.** Admins can't change a user name in the app, so use SQL, with
+  a name no other account uses in any case:
+  `UPDATE catalog.users SET username = 'alice-2' WHERE id = '<id>';`
+  Tell that person their new user name. Their sessions and API keys keep
+  working.
+- **An account nobody uses.** Keep it, with what it owns. With 1.36 running,
+  deactivate it on the admin Users page, which also ends its sessions and API
+  keys, then give it a name that marks it with the SQL above, such as
+  `alice-unused-1`. Deleting it instead leaves its datasets and jobs with no
+  owner. An account still waiting for approval can't be deactivated: leave it
+  pending and give it a name that marks it with the SQL above.
+
+Run the query again until it returns no rows, then run the upgrade again.
+
+While the upgrade checks for these sets and builds the new indexes it locks
+the accounts table, so sign-ups and changes to accounts wait until it
+finishes. If it can't take the lock within five seconds it stops without
+changing anything; run it again when the deployment is quieter.
+
+## Change the published default database password
+
+Earlier `.env.example` files set `POSTGRES_PASSWORD=geolens`. An install whose
+database was created from such a file, without `install.sh` generating a value,
+still uses that published password. Its API and worker log
+`postgres_password_published_default` at startup, and the first release on or
+after 2027-02-10 refuses to start with it. The value that matters is `POSTGRES_PASSWORD` in `.env`. This
+check from your install directory finds the line as earlier templates wrote it,
+bare or quoted, and not other spellings such as an `export` prefix:
+
+```bash
+grep -Eqx "POSTGRES_PASSWORD=[\"']?geolens[\"']?" .env && echo "change it"
+```
+
+To change it on a running Compose install:
+
+```bash
+# 1. Set a new password on the database role. \password prompts for it and
+#    sends it hashed, so it stays out of shell history and the server log.
+#    Generate one first with `openssl rand -hex 24`.
+docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+#    At the psql prompt run \password, enter the new value twice, then \q.
+
+# 2. Set POSTGRES_PASSWORD in .env to the same value. Then change the password
+#    inside every URL override in .env that signs in as this role, such as
+#    DATABASE_URL_OVERRIDE, TILE_DATABASE_URL_OVERRIDE or
+#    MIGRATION_DATABASE_URL_OVERRIDE. Leave the URL of another role alone
+#    unless its password is also `geolens`: the startup warning reads
+#    DATABASE_URL_OVERRIDE and TILE_DATABASE_URL_OVERRIDE as well. Give that
+#    role a new password with `\password <role>` (step 1 without a name
+#    changes only the role you signed in as) and put the new value in its URL.
+
+# 3. Recreate the services that read it: db, migrate, api, worker and backup.
+docker compose up -d
+```
+
+`docker compose restart` keeps each container's old environment, so use
+`up -d`. With the
+[least-privilege runtime role](RUNBOOK.md#single-tenant-least-privilege-database-runtime-role)
+in use, `POSTGRES_PASSWORD` belongs to the bootstrap login and the API and
+worker don't see it, so they don't log the warning; change it the same way.
+
+## Replace a weak TILE_SIGNING_SECRET
+
+A `TILE_SIGNING_SECRET` shorter than 32 characters or equal to a known-public
+value logs `tile_signing_secret_weak` at startup, and the first release on or
+after 2027-02-10 refuses to start with it. An unset value, or one equal to
+`JWT_SECRET_KEY`, is not refused. Set a new value from `openssl rand -hex 32` in
+`.env`, the same on every API replica, then run `docker compose up -d api worker`.
+Signed tile URLs issued under the old key stop verifying until the page reloads
+them.
+
 ## Rollback
 
 Rollback is re-pinning the previous version and restoring the pre-upgrade dump.
 Migrations move forward only, and `alembic downgrade` is **not** a supported
-rollback.
+rollback. An upgrade of an external database took no dump, and the script said
+so: in place of step 3, stop anything else that writes to that database and
+restore the backup you took before the upgrade, then carry on with step 4.
+
+Run these from the install directory with the Compose files the install uses
+(`-f` flags, or `COMPOSE_FILE` in `.env`). `--project-directory .` keeps Compose
+on the install's project when `COMPOSE_FILE` lists a file in another directory,
+as `scripts/upgrade.sh` does. Export the `COMPOSE_PROJECT_NAME` the upgrade ran
+with, or `unset COMPOSE_PROJECT_NAME` if it ran without one, so a value left in
+your shell doesn't pick another project; the rollback the script prints carries
+all of this.
 
 ```bash
-# 1. Set GEOLENS_VERSION in .env back to the version you upgraded from.
+# 1. Set GEOLENS_VERSION in .env back to the version you upgraded from. Compose
+#    reads an exported value ahead of .env, so clear it in this shell.
+unset GEOLENS_VERSION
 
-# 2. Restore the dump the upgrade took. restore.sh validates it, stops
-#    api/worker, runs pg_restore and restarts them.
+# 2. Remove the new release's migrate, api, worker and backup containers.
+#    restore.sh restarts api and worker, which starts any of them it finds
+#    (migrate through depends_on), and they would migrate the restored data
+#    forward. A scheduled backup during the restore would dump the upgraded
+#    database as the newest backup.
+docker compose --project-directory . rm -sf migrate api worker backup
+
+# 3. Restore the dump the upgrade took. restore.sh validates it and restores it.
+#    The 1.36 script does that into a new database it swaps in, keeping the
+#    upgraded database; older ones restore over it (see below).
 ./scripts/restore.sh backups/pre-upgrade/<db>_pre_<old>_to_<new>_<timestamp>.dump
 
-# 3. Bring the previous version up.
-docker compose up -d
+# 4. Bring the previous version up.
+docker compose --project-directory . up -d
 ```
 
+If `.env` said `GEOLENS_VERSION=latest` before the upgrade, `scripts/upgrade.sh`
+reads the release the running api image reports and prints it in step 1. When it
+can't read one it asks for it, or stops before changing anything if it has no
+terminal. Done by hand, `latest` now names the new release: set the exact
+version you ran before in step 1.
+
 `restore.sh` takes a custom-format (`-Fc`) dump; never feed one to `psql`.
+
+The 1.36 `restore.sh` never restores over the upgraded database. It restores into a new
+one, swaps it in once the restore succeeds, and then reapplies and checks the
+database grants. If anything fails, it puts the upgraded database back under
+its name, exactly as it was; a copy that was already swapped in is kept, with
+the command to drop it, since a client may have written to it. If putting the
+upgraded database back fails too, the script prints what to run next
+(RUNBOOK.md, "Canonical restore entry point", step 8). The upgraded database stays as `<db>_before_restore_<timestamp>`, so the
+restore needs free disk for a second copy of the database, and that copy keeps
+its space until you drop it. The script checks for that space, plus room for
+WAL and index builds, before it stops anything, and refuses with both sizes
+when the volume is short. Once the previous version runs on the restored
+data, drop it with the command `restore.sh` prints:
+
+```bash
+docker compose --project-directory . exec -T db dropdb -U <POSTGRES_USER> <db>_before_restore_<timestamp>
+```
+
+`scripts/upgrade.sh` doesn't replace `restore.sh`, so an install upgraded with
+it rolls back with the `restore.sh` it already had. Before 1.36 that script
+restores over the upgraded database: it needs no second copy, keeps nothing and
+prints no `dropdb` command, and a failed restore leaves the database part old
+and part new.
 
 If you downgrade the schema anyway, the downgrade of
 `0087_publish_api_keys` stops while any active API key has the Publish scope,
@@ -124,6 +662,10 @@ keys in Settings > API keys (or as an admin), then run the downgrade again.
 Revoke them too before you start an older image against the newer schema with
 `GEOLENS_API_RUN_MIGRATIONS=false`: an older image doesn't know the Publish
 scope and treats those keys as full-access keys.
+
+The downgrade of `0104_map_author_api_keys` stops the same way while any active
+API key has the Map author scope, and drops the record of which key created
+each map. An older image refuses Map author keys on every request.
 
 The downgrade of `0088_dataset_kept_versions` stops while any dataset keeps more
 than one previous version. The downgrade of the `restricted` map visibility

@@ -45,8 +45,10 @@ from app.modules.embed_tokens.service import (
 from app.modules.catalog.maps.service import (
     check_map_ownership,
     get_map,
+    lock_layer_datasets,
     lock_map_layers,
 )
+from app.modules.catalog.write_recheck import expect_caller_row, recheck_after_locks
 from app.standards.ogc.errors import ERROR_RESPONSES_WRITE
 
 router = APIRouter(
@@ -127,9 +129,13 @@ async def create_embed_token_endpoint(
             detail=str(e),
         )
 
-    # Before the scope read, so the token freezes the layers the map has now,
-    # and before the revocation's cache denials, which no rollback undoes.
+    # Before the scope read, so the token freezes the layers the map has now.
     await lock_map_layers(db, map_id)
+    # Waits out a change to the layers' datasets, so the scope leaves out a
+    # dataset deleted meanwhile.
+    await lock_layer_datasets(db, map_id)
+    # The token row references its minter's account.
+    expect_caller_row(db, user)
     # Read under the lock that sharing with groups and visibility changes also
     # take, so a map going restricted can't gain a token after that revoked its
     # others.
@@ -229,7 +235,8 @@ async def update_embed_token_endpoint(
 ) -> EmbedTokenResponse:
     """Update embed token allowed_origins.
 
-    Null clears restrictions. Non-empty origin restrictions require advanced sharing controls.
+    Null or an empty list clears restrictions; omitting the field leaves them
+    unchanged. Non-empty origin restrictions require advanced sharing controls.
     """
     map_obj = await get_map(db, map_id)
     if map_obj is None:
@@ -242,11 +249,14 @@ async def update_embed_token_endpoint(
     # Existence check comes before the deployment-level domain-lock
     # precondition, so a stale/revoked token id gets the real 404 rather than
     # advice to reconfigure PUBLIC_APP_URL.
-    if await get_active_embed_token(db, token_id, map_id) is None:
+    current = await get_active_embed_token(db, token_id, map_id)
+    if current is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Embed token not found",
         )
+    if "allowed_origins" not in body.model_fields_set:
+        return EmbedTokenResponse.model_validate(current)
 
     # Same gate as the POST handler. Clearing a lock (allowed_origins=None) is
     # unaffected.
@@ -260,6 +270,7 @@ async def update_embed_token_endpoint(
 
     # Before the cache eviction, which no rollback undoes.
     await lock_map_layers(db, map_id)
+    await recheck_after_locks(db)
     try:
         token = await update_embed_token(db, token_id, map_id, body.allowed_origins)
     except ValueError as e:
@@ -307,8 +318,8 @@ async def revoke_embed_token_endpoint(
         )
     await check_map_ownership(map_obj, user, db)
 
-    # Before the revocation's cache denial, which no rollback undoes.
     await lock_map_layers(db, map_id)
+    await recheck_after_locks(db)
     token = await revoke_embed_token(db, token_id, map_id)
     if token is None:
         raise HTTPException(

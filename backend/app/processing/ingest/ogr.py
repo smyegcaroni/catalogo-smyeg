@@ -13,6 +13,7 @@ from typing import NoReturn, TypedDict
 import structlog
 
 from app.core.config import settings
+from app.core.failure_reason import FixedReason
 from app.core.crs_uri import parse_crs_uri
 from app.core.runtime.staging import (
     GDAL_HEADER_FILE_REDIRECT_ENV,
@@ -23,7 +24,7 @@ from app.processing.ingest.shapefile_source import (
     declares_dbf_encoding,
     zip_dataset_root,
 )
-from app.platform.service_items import materialise_oapif_items
+from app.platform.service_items import materialise_oapif_items, recognise_esri_oapif
 from app.platform.service_endpoints import (
     assert_endpoints_stay_on_origin,
     fire_once,
@@ -46,6 +47,14 @@ from app.core.service_tokens import (
 )
 from app.core.upload_errors import IngestCeilingError
 from app.core.url_redaction import redact_url_credentials, scrub_secret_value
+from app.platform.arcgis_wfs import (
+    CapabilitiesUnreadableError,
+    arcgis_wfs_pages_by_count,
+    WfsService,
+    fetch_arcgis_wfs_hits,
+    recognise_arcgis_wfs,
+    url_subset,
+)
 from app.platform.egress_proxy import (
     gdal_source_url,
     pinned_origin,
@@ -58,6 +67,7 @@ from app.processing.ingest.arcgis_errors import (
     fetch_arcgis_error_detail,
 )
 from app.processing.ingest.gdal_drivers import local_input_driver_args
+from app.processing.ingest.geojson_crs import flag_unresolved_crs
 from app.core.async_io import run_in_thread_draining
 from app.processing.ingest.validation import validate_content_directives
 from app.processing.raster.vrt import gdal_service_safe_env, gdal_vector_safe_env
@@ -176,7 +186,7 @@ def _raise_gdal_failure(
     structlog.get_logger().error(
         f"{tool} failed",
         exit_code=returncode,
-        stderr=stderr_text,
+        stderr=scrub_pg_destination_echo(stderr_text),
         original_filename=original_filename,
     )
     if _is_unopenable_source_stderr(stderr_text):
@@ -215,7 +225,9 @@ _SERVICE_FAILURE_CLASSES = (
     (
         re.compile(
             r"(?i)\b(?:unauthori[sz]ed|forbidden|access denied|"
-            r"authentication (?:failed|required)|invalid (?:token|credentials?)|"
+            # An XML parser's "not well-formed (invalid token)" is not a credential.
+            r"authentication (?:failed|required)|"
+            r"(?<!not well-formed \()invalid (?:token|credentials?)|"
             r"token required)\b"
         ),
         "the source service reported an authentication failure",
@@ -227,9 +239,20 @@ _SERVICE_FAILURE_CLASSES = (
 )
 
 
-# GDAL echoes a destination it can't open, masking only the first word of a
-# quoted password.
-_PG_DESTINATION_ECHO_RE = re.compile(r"PG:.*")
+def scrub_pg_destination_echo(text: str) -> str:
+    """``text`` cut from its first word-initial ``PG:`` to the end, as ``PG:***``.
+
+    GDAL echoes a connection string it can't open, masking only the first
+    word of a quoted password, and a quoted password can hold a newline, so
+    no line-based cut is safe. In GDAL's messages the echo ends the error;
+    only the driver list follows it. A ``PG:`` inside a socket path in the
+    libpq diagnostic before the echo isn't word-initial.
+    """
+    found = _PG_ECHO_START_RE.search(text)
+    return f"{text[: found.start()]}PG:***" if found else text
+
+
+_PG_ECHO_START_RE = re.compile(r"(?<![^\s`'\"])PG:")
 
 
 def _raise_service_gdal_failure(
@@ -452,10 +475,18 @@ class OgrinfoResult(TypedDict, total=False):
     sample_rows: list[dict]
     all_layers: list[dict] | None
     attachments_omitted: bool
+    driver: str | None
+    crs_id: str | None
+    crs_unresolved: bool
 
 
 class IngestionError(Exception):
     """Raised when an ingestion subprocess fails."""
+
+
+class WfsCountMismatchError(IngestionError):
+    """A WFS import whose staged count fails the check against the layer's
+    total. Final: retrying under another layer name can't make it whole."""
 
 
 class MissingCrsError(IngestionError):
@@ -477,8 +508,8 @@ class IngestBudgetExceededError(IngestionError, IngestCeilingError):
     too large leaves them with nothing to act on. Raised from the parquet
     path.
 
-    Also an ``IngestCeilingError``, the core marker the re-upload preview
-    catches, since that door may not import this module at all.
+    Also an ``IngestCeilingError``, the core marker ``preview_vector_file``
+    catches, since the re-upload door may not import this module at all.
     """
 
 
@@ -748,7 +779,8 @@ def _extract_common_layer_metadata(
     Returns ``(target_layer, metadata_dict)`` where metadata_dict carries
     the fields common to both ``run_ogrinfo`` and ``run_ogrinfo_preview``:
     srid, geometry_type, layer_name, feature_count, columns, all_layers,
-    attachments_omitted.
+    attachments_omitted, driver, and crs_id (the ``authority:code`` GDAL
+    gives the layer's CRS, None when it gives none).
 
     ``columns`` is a list of ``{"name": str, "type": str}`` mirroring the
     field definitions from the target layer, plus ``"subtype"`` when GDAL
@@ -792,6 +824,7 @@ def _extract_common_layer_metadata(
         if not coord_system:
             coord_system = geom_fields[0].get("coordinateSystem", {})
     srid = extract_srid_from_json(coord_system or {})
+    crs_ident = ((coord_system or {}).get("projjson") or {}).get("id") or {}
 
     columns = [
         {
@@ -823,7 +856,22 @@ def _extract_common_layer_metadata(
         "columns": columns,
         "all_layers": all_layers,
         "attachments_omitted": len(layers) < len(all_found),
+        "driver": data.get("driverShortName"),
+        "crs_id": (
+            f"{crs_ident['authority']}:{crs_ident['code']}"
+            if crs_ident.get("authority") and crs_ident.get("code") is not None
+            else None
+        ),
     }
+
+
+# A field line of ``ogrinfo -so``: ``name: Type (width.precision)``, with an
+# optional ``(Subtype)`` after the type.
+_TEXT_FIELD_RE = re.compile(
+    r"^(?P<name>.+?): (?P<type>[A-Za-z0-9]+)(?:\((?P<subtype>[A-Za-z0-9]+)\))? "
+    r"\(\d+(?:\.\d+)?\)$"
+)
+_TEXT_DRIVER_RE = re.compile(r"using driver `(?P<driver>[^']+)' successful")
 
 
 def _parse_text_ogrinfo(output: str) -> dict:
@@ -832,11 +880,23 @@ def _parse_text_ogrinfo(output: str) -> dict:
     geometry_type = None
     layer_name = ""
     feature_count = None
+    driver = None
+    columns: list[dict[str, str]] = []
 
     for line in output.splitlines():
         line = line.strip()
 
-        if line.startswith("Layer name:"):
+        if driver is None and (found := _TEXT_DRIVER_RE.search(line)):
+            driver = found.group("driver")
+        elif field := _TEXT_FIELD_RE.match(line):
+            columns.append(
+                {
+                    "name": field.group("name"),
+                    "type": field.group("type"),
+                    **({"subtype": sub} if (sub := field.group("subtype")) else {}),
+                }
+            )
+        elif line.startswith("Layer name:"):
             layer_name = line.split(":", 1)[1].strip()
         elif line.startswith("Geometry:"):
             value = line.split(":", 1)[1].strip()
@@ -860,6 +920,8 @@ def _parse_text_ogrinfo(output: str) -> dict:
         "geometry_type": geometry_type,
         "layer_name": layer_name,
         "feature_count": feature_count,
+        "columns": columns,
+        "driver": driver,
     }
 
 
@@ -872,9 +934,12 @@ async def run_ogrinfo(
     """Run ogrinfo to detect CRS and layer metadata.
 
     Returns dict with keys: srid, geometry_type, layer_name, feature_count, all_layers,
-    attachments_omitted.
+    attachments_omitted, driver, crs_id (the ``authority:code`` of the layer's
+    CRS, from JSON output only), and crs_unresolved (True, with srid None, for
+    a GeoJSON file that declares a CRS GDAL could not resolve to an EPSG code).
     When multiple layers exist and no layer_name is specified, all_layers lists them.
-    Tries JSON output first (GDAL 3.7+), falls back to text parsing.
+    Tries JSON output first (GDAL 3.7+), falls back to text parsing, which
+    refuses a GeoJSON source because its report names no CRS.
 
     Args:
         original_filename: The user-visible upload filename (not the staging
@@ -922,7 +987,7 @@ async def run_ogrinfo(
         try:
             data = json.loads(stdout.decode(errors="replace"))
             _, metadata = _extract_common_layer_metadata(data, layer_name)
-            return metadata
+            return await flag_unresolved_crs(file_path, metadata)
         except KeyError:
             # No layers in JSON output but command succeeded — return empty shell.
             return {
@@ -959,12 +1024,15 @@ async def run_ogrinfo(
         )
 
     result = _parse_text_ogrinfo(stdout.decode(errors="replace"))
-    # Text-fallback parse doesn't extract field definitions, so the DBF
-    # collision detector will still have to fall back to ogrinfo_preview
-    # on GDAL < 3.7. Keep the key present so callers can rely on it.
-    result["columns"] = []
+    # The text report names no CRS identifier, and without a layer no
+    # geometry type, so a GeoJSON CRS GDAL could not resolve would go
+    # unflagged and import as WGS 84.
+    if result["driver"] == "GeoJSON":
+        raise IngestionError(
+            "Could not read the GeoJSON file's coordinate system from ogrinfo"
+        )
     result["all_layers"] = None
-    return result
+    return await flag_unresolved_crs(file_path, result)
 
 
 async def run_ogrinfo_preview(
@@ -977,8 +1045,9 @@ async def run_ogrinfo_preview(
     fallback lists no other layers when one is named.
 
     Returns dict with keys: srid, geometry_type, layer_name, feature_count,
-    columns, sample_rows, all_layers. With ``layer_name`` the keys describe that
-    layer, and all_layers still lists every layer of a multi-layer source.
+    columns, sample_rows, all_layers, and driver, crs_id and crs_unresolved
+    as ``run_ogrinfo`` sets them. With ``layer_name`` the keys describe that layer, and all_layers
+    still lists every layer of a multi-layer source.
     """
     if layer_name:
         validate_layer_name_argv(layer_name)
@@ -1023,7 +1092,7 @@ async def run_ogrinfo_preview(
                     feat.get("properties", {})
                     for feat in target_layer.get("features", [])
                 ]
-                return metadata
+                return await flag_unresolved_crs(file_path, metadata)
         except KeyError:
             if not layer_name:
                 # No layers in JSON output but command succeeded — return empty shell.
@@ -1069,14 +1138,19 @@ def _coordinates_z(coordinates: object) -> bool | None:
 
 
 async def _csv_geometry_is_3d(
-    file_path: str, source: str, layer_name: str | None
+    file_path: str,
+    source: str,
+    layer_name: str | None,
+    types: set[str] | None = None,
 ) -> bool:
     """Whether every geometry in a CSV's geometry column has Z.
 
     The CSV driver reports a WKT column as an untyped 2D layer, so the loaded
     column would drop Z that the text carries. A mix of 2D and 3D rows counts
     as 2D, since forcing three dimensions would invent an elevation of 0. The
-    read stops at the first 2D geometry.
+    read stops at the first 2D geometry, or, when ``types`` is given, at the
+    first 2D geometry once a non-Point type has been seen; ``types`` collects
+    the GeoJSON type of every geometry read.
     """
     await run_in_thread_draining(validate_content_directives, file_path)
     # ogr2ogr rather than ogrinfo: the GeoJSON writer exists on every GDAL
@@ -1102,7 +1176,7 @@ async def _csv_geometry_is_3d(
         limit=_CSV_PROBE_LINE_LIMIT,
     )
     assert proc.stdout is not None
-    seen = False
+    seen = flat = False
     try:
         async with asyncio.timeout(OGR2OGR_FILE_TIMEOUT_SECONDS):
             async for line in proc.stdout:
@@ -1116,8 +1190,12 @@ async def _csv_geometry_is_3d(
                     continue
                 geometry = feature.get("geometry")
                 z = _geometry_z(geometry) if geometry else None
+                if types is not None and geometry:
+                    types.add(str(geometry.get("type")))
                 if z is False:
-                    return False
+                    if types is None or types - {"Point"}:
+                        return False
+                    flat = True
                 seen = seen or z is True
     except ValueError:
         raise IngestionError(
@@ -1132,13 +1210,88 @@ async def _csv_geometry_is_3d(
         if proc.returncode is None:
             proc.kill()
         await proc.wait()
-    return seen
+    return seen and not flat
+
+
+async def _csv_dimension_and_point_type(
+    file_path: str, source: str, layer_name: str | None, geometry_type: str | None
+) -> tuple[bool, str | None]:
+    """A CSV's Z flag, and the ``-nlt`` for a WKT column holding only points.
+
+    The CSV driver reports a WKT column as an untyped layer, so a column of
+    plain points would otherwise be promoted to MultiPoint.
+    """
+    types: set[str] = set()
+    has_z = await _csv_geometry_is_3d(file_path, source, layer_name, types)
+    if point_nlt(geometry_type) or types != {"Point"}:
+        return has_z, None
+    return has_z, "POINTZ" if has_z else "POINT"
 
 
 def declares_linear_geometry(geometry_type: str) -> bool:
     """Whether an ogrinfo geometry type names no curved type, in either spelling."""
     lowered = geometry_type.lower()
     return not any(word in lowered for word in ("circular", "curve", "surface"))
+
+
+def point_nlt(geometry_type: str | None) -> str | None:
+    """The ``-nlt`` value keeping a plain Point layer's dimensions, else ``None``.
+
+    Reads the JSON spelling (``PointZ``) and the text one (``3D Measured Point``).
+    """
+    if not geometry_type:
+        return None
+    lowered = geometry_type.lower().strip()
+    dims = ""
+    if lowered.startswith("3d "):
+        dims, lowered = "Z", lowered[3:]
+    if lowered.startswith("measured "):
+        dims, lowered = dims + "M", lowered[9:]
+    if lowered in ("point", "pointz", "pointm", "pointzm"):
+        return ("POINT" + dims + lowered[5:]).upper()
+    return None
+
+
+async def _run_file_ogr2ogr(
+    cmd: list[str], env: dict[str, str] | None, fallback_from: str | None
+) -> tuple[int, bytes]:
+    """Run the file import command; return its exit code and stderr.
+
+    A GeoPackage or FlatGeobuf header can say Point over rows that hold
+    MultiPoint, which PostGIS refuses in a Point column. That one failure is
+    retried with the multi form.
+    """
+    # The value after `-nlt`, never a search for the value: a layer can carry
+    # the same name.
+    swap = next(
+        (
+            i + 1
+            for i, arg in enumerate(cmd[:-1])
+            if arg == "-nlt" and cmd[i + 1] == fallback_from
+        ),
+        None,
+    )
+    while True:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        _, stderr = await _communicate_with_timeout(
+            proc, OGR2OGR_FILE_TIMEOUT_SECONDS, tool_name="ogr2ogr"
+        )
+        if (
+            proc.returncode == 0
+            or swap is None
+            or cmd[swap] != fallback_from
+            or b"does not match column type" not in stderr
+        ):
+            return proc.returncode, stderr
+        structlog.get_logger().info(
+            "point layer holds multi-part points; storing as multi"
+        )
+        cmd[swap] = "PROMOTE_TO_MULTI"
 
 
 async def run_ogr2ogr(
@@ -1241,6 +1394,13 @@ async def run_ogr2ogr(
         # declared encoding would store the original bytes unconverted.
         cmd.extend(["--config", "SHAPE_ENCODING", "UTF-8"])
 
+    csv_has_z, csv_point_nlt = False, None
+    if is_csv and not is_non_spatial:
+        csv_has_z, csv_point_nlt = await _csv_dimension_and_point_type(
+            file_path, source, layer_name, geometry_type
+        )
+    point_type = point_nlt(geometry_type) or csv_point_nlt
+
     if not is_non_spatial:
         if declares_linear_geometry(geometry_type):
             # A geodatabase polygon or polyline layer reports a linear type yet
@@ -1250,7 +1410,9 @@ async def run_ogr2ogr(
         cmd.extend(
             [
                 "-nlt",
-                "PROMOTE_TO_MULTI",
+                # A layer declared Point stays Point so downstream clients can
+                # cluster it; every other type is stored in its multi form.
+                point_type or "PROMOTE_TO_MULTI",
                 # Use a non-colliding target name so that source attributes
                 # named `geom` or `geometry` (valid GeoJSON/Shapefile/GeoPackage
                 # property names) do not clash with the pipeline geometry
@@ -1265,10 +1427,18 @@ async def run_ogr2ogr(
         )
 
     if is_csv:
-        # The CSV driver otherwise stores every column as text. The default
-        # scan stops after 1 MB and empties later values that don't fit the
-        # inferred type, so scan the whole file.
-        cmd.extend(["-oo", "AUTODETECT_TYPE=YES", "-oo", "AUTODETECT_SIZE_LIMIT=0"])
+        # The type scan otherwise stops after 1 MB and empties later values that
+        # don't fit. A non-spatial load drops the geometry the driver reads from
+        # a column named WKT, so it can't compete with chosen columns.
+        cmd.extend(
+            [
+                "-oo",
+                "AUTODETECT_TYPE=YES",
+                "-oo",
+                "AUTODETECT_SIZE_LIMIT=0",
+                *(("-nlt", "NONE") if is_non_spatial else ()),
+            ]
+        )
 
     if is_csv and not is_non_spatial:
         cmd.extend(
@@ -1282,11 +1452,7 @@ async def run_ogr2ogr(
             ]
         )
 
-    if (
-        is_csv
-        and not is_non_spatial
-        and await _csv_geometry_is_3d(file_path, source, layer_name)
-    ):
+    if csv_has_z:
         cmd.extend(["-dim", "XYZ"])
 
     if not is_non_spatial:
@@ -1305,22 +1471,15 @@ async def run_ogr2ogr(
     # fetches — `run_ogr2ogr_service` below is the one with an HTTP surface
     # (see its egress-proxy note). In multi-tenant mode PGOPTIONS also selects
     # the active tenant's writer role for this independent libpq connection.
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        # The clamp is the base the tenant role is layered onto, so both
-        # single- and multi-tenant carry it.
-        env=_tenant_writer_subprocess_env(schema, base_env=gdal_vector_safe_env()),
-    )
-    stdout, stderr = await _communicate_with_timeout(
-        proc, OGR2OGR_FILE_TIMEOUT_SECONDS, tool_name="ogr2ogr"
-    )
+    # The clamp is the base the tenant role is layered onto, so both
+    # single- and multi-tenant carry it.
+    env = _tenant_writer_subprocess_env(schema, base_env=gdal_vector_safe_env())
+    returncode, stderr = await _run_file_ogr2ogr(cmd, env, point_type)
 
-    if proc.returncode != 0:
+    if returncode != 0:
         _raise_gdal_failure(
             "ogr2ogr",
-            proc.returncode,
+            returncode,
             stderr.decode(errors="replace").strip(),
             original_filename,
         )
@@ -1340,8 +1499,11 @@ async def run_ogr2ogr_service(
     schema: str,
     on_spawn: "Callable[[], None] | None" = None,
     keep_z: bool = False,
-) -> None:
+) -> int | None:
     """Run ogr2ogr to load a remote service layer into PostGIS.
+
+    Returns the total the service stated for the whole layer when the staged
+    count can be held to it, else None.
 
     Args:
         gdal_source: GDAL-prefixed source string (e.g. "WFS:https://...")
@@ -1377,9 +1539,11 @@ async def run_ogr2ogr_service(
     # every request the process makes, and a collection whose page 2 names a
     # different origin would otherwise hand it the credential too. GDAL
     # 3.10.3 has no way to scope a header to one origin (measured; see
-    # `platform/service_items`). WFS is untouched: its driver pages by
-    # startIndex against the capabilities endpoint and ignores `next`.
+    # `platform/service_items`). An ArcGIS collection is read here with or
+    # without a credential, since GDAL keeps only its last page. WFS is
+    # untouched: its driver pages by startIndex and ignores `next`.
     items_path: str | None = None
+    stated_total: int | None = None
     # One clock over the materialisation and the subprocess, or a service
     # trickling pages inside the per-read timeout could hold a worker for
     # hours and still get the full timeout to convert.
@@ -1388,23 +1552,31 @@ async def run_ogr2ogr_service(
     # might reach the origin first (page walk, preflight, spawn), so a callee
     # that returns early or is stubbed cannot lose the contact date.
     arm_origin_contact = fire_once(on_spawn)
-    if token and service_type == "ogcapi_features":
-        items_path = (
-            await materialise_oapif_items(
-                gdal_source.split(":", 1)[1],
-                layer_name,
-                credential_line=_sanitize_authorization_token(
-                    token, service_format=service_type
-                )
-                or "",
-                staging_dir=ensure_staging_ready(settings.upload_staging_dir),
-                deadline=deadline,
-                # Here the walk, not the subprocess, contacts the origin, so
-                # a materialisation failing on its first page still reached
-                # the service. Spawn below skips it if the walk already fired.
-                on_first_request=arm_origin_contact,
+    if service_type == "ogcapi_features" and (
+        token
+        or await recognise_esri_oapif(
+            gdal_source.split(":", 1)[1],
+            layer_name,
+            deadline=deadline,
+            on_first_request=arm_origin_contact,
+        )
+    ):
+        extract = await materialise_oapif_items(
+            gdal_source.split(":", 1)[1],
+            layer_name,
+            credential_line=_sanitize_authorization_token(
+                token, service_format=service_type
             )
-        ).path
+            if token
+            else None,
+            staging_dir=ensure_staging_ready(settings.upload_staging_dir),
+            deadline=deadline,
+            # Here the walk, not the subprocess, contacts the origin, so
+            # a materialisation failing on its first page still reached
+            # the service. Spawn below skips it if the walk already fired.
+            on_first_request=arm_origin_contact,
+        )
+        items_path, stated_total = extract.path, extract.stated_total
         gdal_source, layer_name, token = items_path, "", None
 
     if layer_name:
@@ -1465,8 +1637,17 @@ async def run_ogr2ogr_service(
     if layer_name:
         cmd.append(layer_name)
 
+    expected_features: int | None = None
+    expected_strict = whole_layer = False
     if service_type == "wfs":
         cmd.extend(["--config", "OGR_WFS_PAGE_SIZE", "1000"])
+        (
+            expected_features,
+            expected_strict,
+            whole_layer,
+        ) = await _wfs_expected_features(
+            cmd, gdal_source, layer_name, token, arm_origin_contact
+        )
 
     # libcurl inside GDAL resolves hosts and follows every redirect itself, and
     # no GDAL option stops it (GDAL_HTTP_FOLLOWLOCATION is not one; never add
@@ -1600,8 +1781,7 @@ async def run_ogr2ogr_service(
         # which rides in the source URL, as plain text.
         stderr_text = scrub_secret_value(
             scrub_secret_value(
-                _PG_DESTINATION_ECHO_RE.sub(
-                    "PG:***",
+                scrub_pg_destination_echo(
                     redact_url_credentials(
                         _strip_ogr_driver_list(stderr.decode(errors="replace")).strip()
                     ),
@@ -1625,3 +1805,177 @@ async def run_ogr2ogr_service(
             left_origin=egress.left_origin,
             service_error=service_error,
         )
+    if expected_features is not None:
+        staged = await _refuse_short_wfs_import(
+            table_name, schema, expected_features, expected_strict
+        )
+        # Only the whole layer's total, met exactly, verifies a refresh: more
+        # than a floor may be a server's stated cap, and a URL's limit isn't
+        # the layer.
+        return (
+            expected_features if whole_layer and staged == expected_features else None
+        )
+    return stated_total
+
+
+async def _refuse_short_wfs_import(
+    table_name: str,
+    schema: str,
+    expected: int,
+    strict: bool,
+) -> int:
+    """Fail a WFS import whose staged count fails the check against the
+    layer's total: any difference for an ArcGIS WFS, only a shortfall for
+    any other. Returns the staged count."""
+    staged = await staged_row_count(table_name, schema)
+    if strict:
+        refuse_short_arcgis_wfs(staged, expected)
+    else:
+        refuse_short_wfs(staged, expected)
+    return staged
+
+
+async def _wfs_expected_features(
+    cmd: list[str],
+    gdal_source: str,
+    layer_name: str,
+    token: str | None,
+    arm_origin_contact: "Callable[[], None] | None",
+) -> tuple[int | None, bool, bool]:
+    """For a WFS, read the layer's total from ``resultType=hits`` in the
+    version GDAL settles on, and for a non-ArcGIS WFS under its advertised
+    type name.
+
+    Returns the total, whether the count is strict, and whether the total is
+    the one stated for the whole layer rather than a URL's limit. An ArcGIS
+    WFS turns GDAL's paging off unless ``COUNT`` is a page size there, and any
+    difference from the total fails the import, since a repeated page is
+    possible too. Any other WFS keeps the total as a floor: only fewer
+    staged than stated fails, since some servers state their cap, not the
+    layer size, while GDAL still pages through it. None when the service
+    states no total: an ArcGIS import raises without it, while any other
+    import goes ahead unchecked."""
+    url = gdal_source_url(gdal_source)
+    if url is None:
+        return None, False, False
+    credential_line = (
+        _sanitize_authorization_token(token, service_format="wfs") if token else None
+    )
+    # The contact is armed by the first read to pass SSRF validation.
+    reads = {"credential_line": credential_line, "on_first_request": arm_origin_contact}
+    try:
+        service = await recognise_arcgis_wfs(url, **reads)
+    except CapabilitiesUnreadableError:
+        raise IngestionError(
+            FixedReason(
+                "Couldn't read this WFS's capabilities to tell whether ArcGIS "
+                "serves it, so its feature count can't be checked. Retry in a "
+                "few minutes.",
+                code="arcgis_wfs_count_unavailable",
+            )
+        ) from None
+    if service is None:
+        return None, False, False
+    if service.evidence is None:
+        floor, whole_layer = await _wfs_stated_floor(url, service, layer_name, reads)
+        return floor, False, whole_layer
+    version = service.version
+    expected = await fetch_arcgis_wfs_hits(url, layer_name, version=version, **reads)
+    if expected is None:
+        raise IngestionError(
+            FixedReason(
+                "Couldn't count the features this ArcGIS WFS holds. Retry in a "
+                "few minutes, or import the layer's FeatureServer or OGC API "
+                "Features URL.",
+                code="arcgis_wfs_count_unavailable",
+            )
+        )
+    if not await arcgis_wfs_pages_by_count(url, layer_name, version=version, **reads):
+        cmd.extend(["--config", "OGR_WFS_PAGING_ALLOWED", "OFF"])
+    return expected, True, not url_subset(url)
+
+
+async def _wfs_stated_floor(
+    url: str, service: WfsService, layer_name: str, reads: dict
+) -> tuple[int | None, bool]:
+    """A non-ArcGIS WFS layer's total under its advertised name, or None
+    when the hits read can't describe the features the import gets, and
+    whether it is the layer's whole total rather than capped by the URL.
+
+    WFS 1.0 has no ``resultType``. The hits read drops the URL's
+    `url_subset`, so a URL that narrows the import with any of it goes
+    unchecked, except a WFS 1.x ``MAXFEATURES`` alone, which caps the
+    total. Every other parameter reaches both reads as submitted.
+    """
+    version = service.version
+    subset = url_subset(url)
+    capped = not version.startswith("2") and subset.keys() == {"MAXFEATURES"}
+    if version.startswith("1.0") or (subset and not capped):
+        return None, False
+    layer = service.type_name(layer_name)
+    total = await fetch_arcgis_wfs_hits(url, layer, version=version, **reads)
+    if total is None or not capped:
+        return total, not capped
+    return min(total, subset["MAXFEATURES"]), False
+
+
+async def staged_row_count(table_name: str, schema: str) -> int:
+    """Rows in a staging table ogr2ogr just created as the tenant writer.
+
+    In ``multi_tenant`` mode a SELECT runs as the tenant reader, which can't
+    read the table until it is granted, so the grant the staging pipeline
+    makes later comes first here.
+    """
+    from sqlalchemy import text
+
+    from app.core.db import async_session
+    from app.processing.ingest.metadata import _qtable, grant_reader_access
+    from app.processing.ingest.tasks_common import _current_tenant_role
+
+    async with async_session() as session:
+        await grant_reader_access(
+            session, table_name, schema=schema, role=_current_tenant_role()
+        )
+        result = await session.execute(
+            text(f"SELECT COUNT(*) FROM {_qtable(table_name, schema=schema)}")
+        )
+        count = int(result.scalar_one())
+        await session.commit()
+        return count
+
+
+def refuse_short_arcgis_wfs(imported: int, expected: int) -> None:
+    """Fail an ArcGIS WFS import whose feature count differs from the
+    layer's ``resultType=hits`` total: fewer under a server-side cap, more
+    when the server repeated a page."""
+    if imported == expected:
+        return
+    advice = "Import the layer's FeatureServer or OGC API Features URL instead."
+    reason = (
+        FixedReason(
+            f"The ArcGIS WFS returned {imported} of {expected} features. {advice}",
+            code="arcgis_wfs_short",
+        )
+        if imported < expected
+        else FixedReason(
+            f"The ArcGIS WFS repeated features: it returned {imported} for a "
+            f"layer of {expected}. {advice}",
+            code="arcgis_wfs_repeated",
+        )
+    )
+    raise WfsCountMismatchError(reason)
+
+
+def refuse_short_wfs(imported: int, expected: int) -> None:
+    """Fail a WFS import that staged fewer features than the server's
+    stated total. More than the total passes: some servers state their cap,
+    not the layer size, while GDAL still pages through it."""
+    if imported >= expected:
+        return
+    raise WfsCountMismatchError(
+        FixedReason(
+            f"The WFS returned {imported} of {expected} features, so nothing "
+            "was imported.",
+            code="wfs_short",
+        )
+    )

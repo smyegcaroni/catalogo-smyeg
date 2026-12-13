@@ -7,13 +7,20 @@ ingestion post-processing pipeline, and registers the layer as a catalog dataset
 import uuid
 
 import structlog
-from sqlalchemy import select, text, update
+from sqlalchemy import exists, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+from sqlalchemy.sql.expression import Executable
 
 from app.core.db.tenant_schema import tenant_data_schema, tenant_reader_role
 from app.core.db.tenant_session import current_tenant_var
+from app.core.text import escape_ilike
 from app.modules.catalog.collections.models import DatasetVersion
-from app.modules.catalog.datasets.domain.models import AttributeMetadata, Dataset
+from app.modules.catalog.datasets.domain.models import (
+    AttributeMetadata,
+    Dataset,
+    DatasetRelationship,
+)
 from app.modules.catalog.datasets.domain.service import create_dataset
 from app.modules.catalog.layers.schemas import (
     ALLOWED_COLUMN_TYPES,
@@ -21,21 +28,14 @@ from app.modules.catalog.layers.schemas import (
     COLUMN_NAME_RE,
     RESERVED_COLUMNS,
 )
+from app.platform.catalog_locks import bounded_row_lock
 from app.platform.extensions import get_catalog_port
+from app.platform.sql_text import quote_ident_for_text
+from app.platform.tile_columns import followed_tile_columns
 from app.modules.catalog.features.retention import refuse_retention_column_change
 from app.modules.catalog.features.service import lock_catalog_rows_for_write
 
 logger = structlog.stdlib.get_logger(__name__)
-
-
-def _qcol(name: str) -> str:
-    """Return a double-quoted column identifier for DDL interpolation.
-
-    A reserved-word name (``desc``, ``order`` — routine ogr2ogr
-    DBF output) passes COLUMN_NAME_RE but breaks unquoted DDL. Names are
-    already regex-validated, so this is belt-and-braces, not an injection guard.
-    """
-    return '"' + name.replace('"', '""') + '"'
 
 
 async def _keep_source_names(
@@ -69,6 +69,97 @@ async def _keep_source_names(
         .values(column_info=column_info)
     )
     return column_info
+
+
+_TABLE_BUSY = "Another operation is using this layer's table. Try again shortly."
+_JOINS_BUSY = (
+    "Another operation is using this layer's relationships. Try again shortly."
+)
+
+
+async def _alter_data_table(session: AsyncSession, alter: Executable) -> None:
+    """Run column DDL, giving up on the data table's lock after the request budget.
+
+    The ALTER queues for ACCESS EXCLUSIVE behind any open reader, such as a
+    streamed OGC page or an export, and every later read of the layer queues
+    behind the ALTER, each holding a pooled connection. A timeout rolls back
+    and raises ``CatalogLockConflict``, answered 409.
+    """
+    await bounded_row_lock(session, alter, message=_TABLE_BUSY)
+
+
+async def _follow_column_change(
+    session: AsyncSession,
+    dataset: Dataset,
+    column_info: list[dict],
+    old: str | None,
+    new: str | None,
+) -> bool:
+    """Keep the tile allowlist and relationship joins on the column ``old`` became.
+
+    ``old`` None is an add and ``new`` None a drop. A rename moves the column's
+    allowlist entry and joins to ``new``; a drop removes the entry, and a join
+    on it then reads as broken. Called with the catalog rows held; returns
+    whether the allowlist changed.
+    """
+    after = {c["name"] for c in column_info}
+    before = (after - {new}) | ({old} if old is not None else set())
+    renamed = {old: new} if old is not None and new is not None else None
+    await session.refresh(dataset, ["tile_columns"])
+    kept = followed_tile_columns(
+        dataset.tile_columns, before=before, after=after, renamed=renamed
+    )
+    if renamed:
+        await _follow_join_columns(session, dataset.record_id, old, new)
+    if kept == dataset.tile_columns:
+        return False
+    dataset.tile_columns = kept
+    return True
+
+
+async def _follow_join_columns(
+    session: AsyncSession, record_id: uuid.UUID, old: str, new: str
+) -> None:
+    """Point the relationship joins on this dataset's column ``old`` at ``new``.
+
+    A source join the rename would make a duplicate of an existing one keeps
+    ``old``, and reads as broken. The rows are locked first, in id order, so two
+    renames on datasets joined both ways queue instead of deadlocking; a wait
+    past the request budget answers 409.
+    """
+    other = aliased(DatasetRelationship)
+    rel = DatasetRelationship
+    await bounded_row_lock(
+        session,
+        select(rel.id)
+        .where(
+            or_(
+                (rel.source_dataset_id == record_id) & (rel.source_column == old),
+                (rel.target_dataset_id == record_id) & (rel.target_column == old),
+            )
+        )
+        .order_by(rel.id)
+        .with_for_update(),
+        message=_JOINS_BUSY,
+    )
+    await session.execute(
+        update(rel)
+        .where(
+            rel.source_dataset_id == record_id,
+            rel.source_column == old,
+            ~exists().where(
+                other.source_dataset_id == record_id,
+                other.target_dataset_id == rel.target_dataset_id,
+                other.source_column == new,
+            ),
+        )
+        .values(source_column=new)
+    )
+    await session.execute(
+        update(rel)
+        .where(rel.target_dataset_id == record_id, rel.target_column == old)
+        .values(target_column=new)
+    )
 
 
 async def _compute_quality_detail(
@@ -136,7 +227,7 @@ async def create_layer(
                 raise ValueError(f"Column {col.name!r} is defined more than once.")
             seen_columns.add(col.name)
             pg_type = ALLOWED_COLUMN_TYPES[col.type]
-            col_defs += f", {_qcol(col.name)} {pg_type}"
+            col_defs += f", {quote_ident_for_text(col.name)} {pg_type}"
 
     ddl = f"CREATE TABLE {table_ref} ({col_defs})"
     # codeql[py/sql-injection] geometry_type is allowlisted above; column names match COLUMN_NAME_RE and types come from ALLOWED_COLUMN_TYPES; table via quote_table
@@ -193,25 +284,36 @@ async def create_layer(
 async def count_maps_referencing_column(
     session: AsyncSession, dataset_id: uuid.UUID, column_name: str
 ) -> int:
-    """Count distinct saved maps whose layer config references the column.
+    """Count distinct saved maps that reference the column.
 
-    Warns before a rename/drop breaks a saved map's
-    data-driven style, filter, label, or popup. Text-scans the JSONB configs
-    for the quoted column name — approximate, but scoped to this dataset.
+    Warns before a rename/drop breaks a saved map's data-driven style, filter,
+    label, popup or dashboard widget. Text-scans the layer JSONB configs and
+    the dashboard widgets on this dataset's layers for the quoted column name,
+    so the count is approximate but scoped to this dataset.
     """
     if not COLUMN_NAME_RE.match(column_name):
         return 0
-    pattern = f'%"{column_name}"%'
+    pattern = f'%"{escape_ilike(column_name)}"%'
     result = await session.execute(
         text(
-            "SELECT COUNT(DISTINCT map_id) FROM catalog.map_layers "
+            "SELECT COUNT(DISTINCT map_id) FROM ("
+            "SELECT map_id FROM catalog.map_layers "
             "WHERE dataset_id = :ds AND ("
-            "COALESCE(style_config::text, '') LIKE :pat "
-            "OR COALESCE(paint::text, '') LIKE :pat "
-            "OR COALESCE(layout::text, '') LIKE :pat "
-            "OR COALESCE(\"filter\"::text, '') LIKE :pat "
-            "OR COALESCE(label_config::text, '') LIKE :pat "
-            "OR COALESCE(popup_config::text, '') LIKE :pat)"
+            "COALESCE(style_config::text, '') LIKE :pat ESCAPE '\\' "
+            "OR COALESCE(paint::text, '') LIKE :pat ESCAPE '\\' "
+            "OR COALESCE(layout::text, '') LIKE :pat ESCAPE '\\' "
+            "OR COALESCE(\"filter\"::text, '') LIKE :pat ESCAPE '\\' "
+            "OR COALESCE(label_config::text, '') LIKE :pat ESCAPE '\\' "
+            "OR COALESCE(popup_config::text, '') LIKE :pat ESCAPE '\\') "
+            "UNION "
+            "SELECT m.id FROM catalog.maps m "
+            "JOIN catalog.map_layers ml ON ml.map_id = m.id AND ml.dataset_id = :ds "
+            "CROSS JOIN LATERAL jsonb_array_elements("
+            "CASE WHEN jsonb_typeof(m.dashboard_config -> 'widgets') = 'array' "
+            "THEN m.dashboard_config -> 'widgets' ELSE '[]'::jsonb END) AS w "
+            "WHERE w ->> 'layer_id' = ml.id::text "
+            "AND w::text LIKE :pat ESCAPE '\\'"
+            ") AS refs(map_id)"
         ).bindparams(ds=dataset_id, pat=pattern)
     )
     return int(result.scalar_one())
@@ -252,9 +354,9 @@ async def add_column(
     pg_type = ALLOWED_COLUMN_TYPES[column_type]
 
     table_ref = get_catalog_port().quote_table(dataset.table_name)
-    ddl = f"ALTER TABLE {table_ref} ADD COLUMN {_qcol(column_name)} {pg_type}"
-    # codeql[py/sql-injection] column matches COLUMN_NAME_RE, is not reserved, and is quoted by _qcol; pg_type comes from ALLOWED_COLUMN_TYPES; table via quote_table
-    await session.execute(text(ddl))
+    ddl = f"ALTER TABLE {table_ref} ADD COLUMN {quote_ident_for_text(column_name)} {pg_type}"
+    # codeql[py/sql-injection] column matches COLUMN_NAME_RE, is not reserved, and is quoted by quote_ident_for_text; pg_type comes from ALLOWED_COLUMN_TYPES; table via quote_table
+    await _alter_data_table(session, text(ddl))
     await refuse_retention_column_change(session, dataset, column_name)
 
     column_info = await get_catalog_port().get_column_info(session, dataset.table_name)
@@ -266,6 +368,10 @@ async def add_column(
     column_info = await _keep_source_names(session, dataset, column_info)
     dataset.column_info = column_info
     dataset.quality_detail = quality_detail
+    if await _follow_column_change(session, dataset, column_info, None, column_name):
+        # Advance the metadata token even for the record's last editor, so a
+        # conditional metadata save holding the old list is refused.
+        dataset.record.updated_at = func.now()
 
     # (dataset_id, field_name) is unique, so re-adding a
     # previously dropped name must revive the historical is_current=False row
@@ -357,9 +463,9 @@ async def rename_column(
         )
 
     table_ref = get_catalog_port().quote_table(dataset.table_name)
-    ddl = f"ALTER TABLE {table_ref} RENAME COLUMN {_qcol(column_name)} TO {_qcol(new_name)}"
-    # codeql[py/sql-injection] both names match COLUMN_NAME_RE, are not reserved, and are quoted by _qcol; the old one exists on the layer; table via quote_table
-    await session.execute(text(ddl))
+    ddl = f"ALTER TABLE {table_ref} RENAME COLUMN {quote_ident_for_text(column_name)} TO {quote_ident_for_text(new_name)}"
+    # codeql[py/sql-injection] both names match COLUMN_NAME_RE, are not reserved, and are quoted by quote_ident_for_text; the old one exists on the layer; table via quote_table
+    await _alter_data_table(session, text(ddl))
     await refuse_retention_column_change(session, dataset, column_name, new_name)
 
     column_info = await get_catalog_port().get_column_info(session, dataset.table_name)
@@ -370,6 +476,12 @@ async def rename_column(
         session, dataset, column_info, {column_name: new_name}
     )
     dataset.column_info = column_info
+    if await _follow_column_change(
+        session, dataset, column_info, column_name, new_name
+    ):
+        # Advance the metadata token even for the record's last editor, so a
+        # conditional metadata save holding the old list is refused.
+        dataset.record.updated_at = func.now()
 
     # Keep the cached sample-values snapshot keyed by the new
     # name; the builder reads this dict and an old-name entry looks like an
@@ -436,11 +548,11 @@ async def alter_column_type(
     pg_type = ALLOWED_COLUMN_TYPES[new_type]
     table_ref = get_catalog_port().quote_table(dataset.table_name)
     ddl = (
-        f"ALTER TABLE {table_ref} ALTER COLUMN {_qcol(column_name)} TYPE {pg_type} "
-        f"USING {_qcol(column_name)}::{pg_type}"
+        f"ALTER TABLE {table_ref} ALTER COLUMN {quote_ident_for_text(column_name)} TYPE {pg_type} "
+        f"USING {quote_ident_for_text(column_name)}::{pg_type}"
     )
-    # codeql[py/sql-injection] column exists on the layer and is quoted by _qcol; pg_type comes from ALLOWED_COLUMN_TYPES; table via quote_table
-    await session.execute(text(ddl))
+    # codeql[py/sql-injection] column exists on the layer and is quoted by quote_ident_for_text; pg_type comes from ALLOWED_COLUMN_TYPES; table via quote_table
+    await _alter_data_table(session, text(ddl))
     await refuse_retention_column_change(session, dataset, column_name)
 
     column_info = await get_catalog_port().get_column_info(session, dataset.table_name)
@@ -466,7 +578,8 @@ async def alter_column_type(
         new_col = next((c for c in column_info if c["name"] == column_name), None)
         if new_col:
             am.data_type = new_col.get("type", am.data_type)
-            am.domain_type = get_catalog_port().infer_domain_type(am.data_type)
+            if "domain_type" not in (am.user_modified_fields or []):
+                am.domain_type = get_catalog_port().infer_domain_type(am.data_type)
 
     await session.flush()
     return column_info
@@ -496,9 +609,9 @@ async def drop_column(
         raise ValueError(f"Column {column_name!r} does not exist on this layer.")
 
     table_ref = get_catalog_port().quote_table(dataset.table_name)
-    ddl = f"ALTER TABLE {table_ref} DROP COLUMN {_qcol(column_name)}"
-    # codeql[py/sql-injection] column matches COLUMN_NAME_RE, is not reserved, exists on the layer, and is quoted by _qcol; table via quote_table
-    await session.execute(text(ddl))
+    ddl = f"ALTER TABLE {table_ref} DROP COLUMN {quote_ident_for_text(column_name)}"
+    # codeql[py/sql-injection] column matches COLUMN_NAME_RE, is not reserved, exists on the layer, and is quoted by quote_ident_for_text; table via quote_table
+    await _alter_data_table(session, text(ddl))
     await refuse_retention_column_change(session, dataset, column_name)
 
     column_info = await get_catalog_port().get_column_info(session, dataset.table_name)
@@ -510,6 +623,10 @@ async def drop_column(
     column_info = await _keep_source_names(session, dataset, column_info)
     dataset.column_info = column_info
     dataset.quality_detail = quality_detail
+    if await _follow_column_change(session, dataset, column_info, column_name, None):
+        # Advance the metadata token even for the record's last editor, so a
+        # conditional metadata save holding the old list is refused.
+        dataset.record.updated_at = func.now()
 
     # Drop the removed column's cached sample values too.
     if dataset.sample_values and column_name in dataset.sample_values:

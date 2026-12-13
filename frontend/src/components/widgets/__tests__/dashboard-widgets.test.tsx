@@ -170,13 +170,14 @@ describe('bar chart widget', () => {
 
   it('asks for value counts, or a statistic grouped by the column', () => {
     const request = barChartWidget.dataRequest!;
-    expect(request(chart)).toEqual({ op: 'value_counts', column: 'land_use', limit: 3 });
+    expect(request(chart)).toEqual({ op: 'value_counts', column: 'land_use', limit: 3, blank_text_as_null: true });
     expect(request({ ...chart, stat: 'mean', stat_column: 'area' })).toEqual({
       op: 'group_by',
       group_column: 'land_use',
       stat: 'avg',
       column: 'area',
       limit: 3,
+      blank_text_as_null: true,
     });
   });
 
@@ -315,7 +316,7 @@ describe('bar chart widget', () => {
       />,
     );
     expect(screen.getByRole('table', { name: 'Sum of area by land_use' })).toBeInTheDocument();
-    expect(screen.getByRole('row', { name: '2024 1,500.25' })).toBeInTheDocument();
+    expect(screen.getByRole('row', { name: '2024 1,500' })).toBeInTheDocument();
 
     render(<BarChartRenderer config={chart} />);
     expect(screen.getByText('No data yet')).toBeInTheDocument();
@@ -383,5 +384,31 @@ describe('bar chart widget', () => {
     expect(screen.getByText('No data')).toBeInTheDocument();
     expect(screen.queryByRole('group', { name: 'Count by land_use' })).toBeNull();
     expect(screen.queryByRole('table')).toBeNull();
+  });
+});
+
+describe('bar chart value labels', () => {
+  const coded = {
+    op: 'value_counts',
+    approximate: false,
+    cached: false,
+    result: { values: [{ value: 1, count: 40 }, { value: 2, count: 25 }], other_count: 0 },
+  };
+  const valueLabel = (column: string, value: unknown) =>
+    column === 'land_use' && value === 1 ? 'City' : undefined;
+
+  it('names a bar by its label, picks the stored value, and adds the code in the table', () => {
+    const onSelect = vi.fn();
+    const { unmount } = render(<BarChartRenderer config={chart} data={coded} valueLabel={valueLabel} onSelect={onSelect} />);
+    const svg = screen.getByRole('group', { name: 'Count by land_use' });
+    fireEvent.focus(svg);
+    fireEvent.keyDown(svg, { key: 'Enter' });
+    expect(onSelect).toHaveBeenLastCalledWith({ column: 'land_use', label: 'City', values: [1] });
+    expect(screen.getByText('City: 40', { selector: 'figcaption span' })).toBeInTheDocument();
+    unmount();
+
+    render(<BarChartFallback config={chart} data={coded} valueLabel={valueLabel} />);
+    const rows = within(screen.getByRole('table')).getAllByRole('row').slice(1);
+    expect(rows.map((row) => row.textContent)).toEqual(['City (1)40', '225']);
   });
 });

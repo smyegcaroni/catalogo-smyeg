@@ -9,6 +9,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from app.core.text import normalize_nfc as _nfc
+from app.platform.map_bookmarks import MapBookmark
 from app.modules.catalog.maps.schemas import MapLayerInput, MapResponse, MapVisibility
 
 MAX_WEBMAP_BYTES = 1_000_000
@@ -71,8 +72,11 @@ class ArcgisWebmapImportRequest(BaseModel):
         default=False,
         description="Return the translation without creating a map.",
     )
+    description: Annotated[str, StringConstraints(max_length=2000)] | None = Field(
+        default=None, description="Description of the new map."
+    )
 
-    @field_validator("name", "title", mode="before")
+    @field_validator("name", "title", "description", mode="before")
     @classmethod
     def _normalize_nfc(cls, v: str | None) -> str | None:
         return _nfc(v)
@@ -137,11 +141,22 @@ class ArcgisTranslatedView(BaseModel):
     center_lat: float | None = Field(description="Initial center latitude.")
     zoom: float | None = Field(description="Initial zoom level.")
     bearing: float | None = Field(description="Initial rotation in degrees.")
+    bookmarks: list[MapBookmark] = Field(
+        default_factory=list, description="The bookmarks the map gets."
+    )
+
+
+class ArcgisTranslatedLayer(MapLayerInput):
+    """A translated layer as the import returns it: its draw order is always set."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    sort_order: int = Field(ge=0, description="Draw order; 0 draws on top")
 
 
 class ArcgisWebmapImportResponse(BaseModel):
     map: MapResponse | None = Field(description="The new map; null on a dry run.")
-    layers: list[MapLayerInput] = Field(
+    layers: list[ArcgisTranslatedLayer] = Field(
         description="The translated layers, in draw order."
     )
     layer_ids: dict[str, uuid.UUID] = Field(

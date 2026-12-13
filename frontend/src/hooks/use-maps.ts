@@ -37,6 +37,7 @@ import { toast } from 'sonner';
 import i18n from '@/i18n/i18n';
 import { useAnalysisAddedStore } from '@/stores/analysis-job-store';
 import { ApiError } from '@/api/client';
+import { isStaleWriteError, toastMapWriteConflict, type MapWriteBasis } from '@/lib/builder/map-write-version';
 
 
 
@@ -180,11 +181,21 @@ export function useCreateMap() {
   });
 }
 
+/** Toast a failed map write. One refused because the map changed in another
+ *  session offers a reload, once however many callers report it. */
+export function toastMapWriteFailed(err: unknown, failedKey: string, mapId?: string): void {
+  if (isStaleWriteError(err)) {
+    toastMapWriteConflict(i18n.t('builder:toasts.layerChangeConflictReload'), mapId);
+    return;
+  }
+  toast.error(i18n.t(failedKey));
+}
+
 export function useUpdateMap() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, data }: { id: string; data: MapUpdateRequest }) =>
-      updateMap(id, data),
+    mutationFn: ({ id, data, basis }: { id: string; data: MapUpdateRequest; basis?: MapWriteBasis }) =>
+      updateMap(id, data, basis),
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: queryKeys.maps.detail(variables.id) });
       qc.invalidateQueries({ queryKey: queryKeys.maps.all });
@@ -192,6 +203,8 @@ export function useUpdateMap() {
       invalidateDatasetMapLists(qc);
     },
     onError: (err: unknown) => {
+      // The save reports a map changed elsewhere with its own reload offer.
+      if (isStaleWriteError(err)) return;
       // Surface backend validator messages (e.g. popup_config: "expression
       // must be 500 characters or fewer") so the user sees the specific cause.
       const detail = err instanceof Error ? err.message : null;
@@ -205,8 +218,8 @@ export function useUpdateMap() {
 export function usePatchMapLayers() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, diff }: { id: string; diff: MapLayerDiffRequest }) =>
-      patchMapLayers(id, diff),
+    mutationFn: ({ id, diff, basis }: { id: string; diff: MapLayerDiffRequest; basis?: MapWriteBasis }) =>
+      patchMapLayers(id, diff, basis),
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: queryKeys.maps.detail(variables.id) });
       qc.invalidateQueries({ queryKey: queryKeys.maps.all });
@@ -267,9 +280,11 @@ export function useAddLayer() {
       qc.invalidateQueries({ queryKey: queryKeys.maps.detail(variables.mapId) });
       invalidateMapHistory(qc, variables.mapId);
     },
-    onError: (_err, variables) => {
+    // The only reporter of a failed add: per-call callbacks are dropped when a second
+    // add overlaps on the shared mutation observer.
+    onError: (err, variables) => {
       useAnalysisAddedStore.getState().clearPending(variables.data.dataset_id);
-      toast.error(i18n.t('builder:toasts.layerAddFailed'));
+      toastMapWriteFailed(err, 'builder:toasts.layerAddFailed', variables.mapId);
     },
   });
 }
@@ -311,13 +326,15 @@ export function useUploadMapIcon() {
 export function useRemoveLayer() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ mapId, layerId }: { mapId: string; layerId: string }) =>
-      removeLayerFromMapApi(mapId, layerId),
+    // The basis is taken when the user acts: a delete paused while offline
+    // runs when the connection returns, maybe after the builder left the map.
+    // The caller reports a failure, since only it knows whether its visit is still open.
+    mutationFn: ({ mapId, layerId, basis }: { mapId: string; layerId: string; basis?: MapWriteBasis }) =>
+      removeLayerFromMapApi(mapId, layerId, basis),
     onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: queryKeys.maps.detail(variables.mapId) });
       invalidateMapHistory(qc, variables.mapId);
     },
-    onError: () => { toast.error(i18n.t('builder:toasts.layerRemoveFailed')); },
   });
 }
 
@@ -353,11 +370,13 @@ export function useMapAudienceBusy() {
 }
 
 // Written into the cached map as soon as the server answers: a draft rebuilt
-// from the replaced groups would grant them again on the next save.
+// from the replaced groups would grant them again on the next save. The new
+// updated_at goes with it, or the builder would take the old one as its write
+// version.
 async function applyMapAudience(
   qc: QueryClient,
   mapId: string,
-  audience: Partial<Pick<MapResponse, 'visibility' | 'groups'>>,
+  audience: Partial<Pick<MapResponse, 'visibility' | 'groups' | 'updated_at'>>,
 ) {
   await qc.cancelQueries({ queryKey: queryKeys.maps.detail(mapId) });
   qc.setQueryData<MapResponse>(queryKeys.maps.detail(mapId), (old) => old && { ...old, ...audience });
@@ -377,11 +396,15 @@ export function usePublishMap(mapId?: string) {
       const clearedGroups = unshare && cachedGroups.length > 0;
       if (unshare) {
         const unshared = await setMapGroups(id, []);
-        await applyMapAudience(qc, id, { visibility: unshared.visibility as MapVisibility, groups: unshared.groups });
+        await applyMapAudience(qc, id, {
+          visibility: unshared.visibility as MapVisibility,
+          groups: unshared.groups,
+          ...(unshared.updated_at && { updated_at: unshared.updated_at }),
+        });
         if (unshared.visibility === visibility) return { clearedGroups, visibility };
       }
       const published = await publishMap(id, visibility);
-      await applyMapAudience(qc, id, { visibility: published.visibility });
+      await applyMapAudience(qc, id, { visibility: published.visibility, updated_at: published.updated_at });
       return { clearedGroups, visibility: published.visibility };
     },
     // Settled, not success: the groups may already be cleared when publishMap fails.
@@ -392,9 +415,9 @@ export function usePublishMap(mapId?: string) {
     },
     // The non-public-datasets refusal has its own inline message in
     // SharePanel; every other publishMap failure gets this toast.
-    onError: (err) => {
+    onError: (err, variables) => {
       if (nonPublicDatasetsFromError(err)) return;
-      toast.error(i18n.t('builder:toasts.visibilityFailed'));
+      toastMapWriteFailed(err, 'builder:toasts.visibilityFailed', variables.id);
     },
   });
 }
@@ -410,6 +433,7 @@ export function useSetMapGroups(mapId?: string) {
       await applyMapAudience(qc, variables.mapId, {
         visibility: data.visibility as MapVisibility,
         groups: data.groups,
+        ...(data.updated_at && { updated_at: data.updated_at }),
       });
       // A map that becomes restricted loses its share link and embed tokens.
       qc.invalidateQueries({ queryKey: queryKeys.maps.shareToken(variables.mapId) });
@@ -422,6 +446,9 @@ export function useSetMapGroups(mapId?: string) {
       qc.invalidateQueries({ queryKey: queryKeys.maps.detail(variables.mapId) });
       qc.invalidateQueries({ queryKey: queryKeys.maps.all });
       invalidateMapHistory(qc, variables.mapId);
+    },
+    onError: (err, variables) => {
+      if (isStaleWriteError(err)) toastMapWriteConflict(i18n.t('builder:toasts.layerChangeConflictReload'), variables.mapId);
     },
   });
 }

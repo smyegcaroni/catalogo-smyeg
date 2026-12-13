@@ -748,7 +748,7 @@ class TestStacImport:
         per-item result."""
         detail = "internal failure text that must stay out of the response"
         with patch(
-            "app.modules.catalog.sources.stac_router.set_dataset_origin",
+            "app.modules.catalog.sources.stac_router.restamp",
             side_effect=RuntimeError(detail),
         ):
             resp = await client.post(
@@ -1396,6 +1396,39 @@ class TestStacImport:
         detail = await client.get(f"/datasets/{dataset_id}", headers=admin_auth_header)
         assert detail.status_code == 200
         assert detail.json()["extent_bbox"] == [170.0, -20.0, -170.0, -15.0]
+
+    async def test_import_six_value_bbox_stores_the_horizontal_extent(
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        mock_stac_ssrf,
+    ):
+        """A 3D item's bbox is [minx, miny, minz, maxx, maxy, maxz]."""
+        item_id = f"six-{uuid.uuid4().hex[:8]}"
+        resp = await client.post(
+            "/services/stac/import",
+            json={
+                "url": "https://stac.example.com/v1",
+                "items": [
+                    {
+                        "id": item_id,
+                        "collection": "c",
+                        "title": "Six value bbox",
+                        "data_asset_href": f"https://example.com/data/{item_id}.tif",
+                        "bbox": [10, 20, 500, 30, 40, 900],
+                        "epsg": 4326,
+                        "keywords": [],
+                    }
+                ],
+                "visibility": "private",
+            },
+            headers=admin_auth_header,
+        )
+        assert resp.status_code == 200
+        dataset_id = resp.json()["results"][0]["dataset_id"]
+
+        detail = await client.get(f"/datasets/{dataset_id}", headers=admin_auth_header)
+        assert detail.json()["extent_bbox"] == [10.0, 20.0, 30.0, 40.0]
 
     async def test_import_duplicate_skipped(
         self,

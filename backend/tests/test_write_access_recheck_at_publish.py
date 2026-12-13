@@ -32,6 +32,7 @@ from app.platform.refresh.models import DatasetRefreshRun
 from app.platform.refresh.service import create_pending_run
 from app.processing.ingest.publication import WriteAccessRevoked
 from tests.factories import create_dataset, create_user, get_user_id
+from tests.write_recheck_races import leaves_no_users  # noqa: F401 - fixture
 from tests.test_settle_replacement import (  # noqa: F401 - fixtures
     _Fake,
     _settle,
@@ -42,7 +43,10 @@ from tests.test_settle_replacement import (  # noqa: F401 - fixtures
     seed,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [
+    pytest.mark.anyio,
+    pytest.mark.usefixtures("clean_tables", "leaves_no_users"),
+]
 
 
 async def _commit(statement) -> None:
@@ -377,6 +381,8 @@ async def test_a_public_replacement_rechecks_that_its_admin_still_is_one(
         async def get(self, _db):
             return restricted
 
+        get_uncached = get
+
     monkeypatch.setattr(persistent_config, "RESTRICT_PUBLIC_VISIBILITY", _Restriction())
     editor_role = select(Role.id).where(Role.name == "editor").scalar_subquery()
 
@@ -427,6 +433,8 @@ async def test_a_public_manifest_update_keeps_the_admission_its_gate_made(
     class _Restriction:
         async def get(self, _db):
             return restricted
+
+        get_uncached = get
 
     gate = authorization.check_public_visibility_allowed
 

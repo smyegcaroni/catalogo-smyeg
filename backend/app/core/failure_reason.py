@@ -14,6 +14,7 @@ from app.core.url_redaction import (
     REDACTED_QUERY_VALUE,
     redact_filesystem_paths,
     redact_libpq_credentials,
+    redact_odbc_credentials,
     redact_url_credentials,
     scrub_registered_credentials,
 )
@@ -67,6 +68,14 @@ class FixedReason(str):
         reason.code = code
         return reason
 
+    def fill(self, **values: object) -> FixedReason:
+        """This sentence, as a template, with ``values`` filled in, under its code.
+
+        No redaction pass reads the values, so fill in only what this code
+        produced: counts and identifiers, never source text.
+        """
+        return type(self)(self.format(**values), code=self.code)
+
 
 def failure_code(reason: object) -> str | None:
     """The code of a fixed reason, or None for free text."""
@@ -80,13 +89,16 @@ def redact_failure_reason(reason: str | BaseException) -> str:
     caller already flattened, so the raw-exception clause is enforced for
     both. A library exception becomes ``INTERNAL_FAILURE_REASON``; text
     keeps only its first line, which is where an exception's own summary
-    ends and its payload dump begins. A ``FixedReason`` is returned as is.
+    ends and its payload dump begins. A ``FixedReason`` is returned as is,
+    and so is one this codebase raised as an exception's only argument.
     """
     if isinstance(reason, FixedReason):
         return reason
     if isinstance(reason, BaseException):
         if not is_composed_exception(reason):
             return INTERNAL_FAILURE_REASON
+        if len(reason.args) == 1 and isinstance(reason.args[0], FixedReason):
+            return reason.args[0]
         reason = str(reason)
     lines = reason.splitlines()
     summary = _drop_subprocess_output(_scrub(lines[0] if lines else ""))
@@ -129,15 +141,17 @@ _QUERY_TAIL_RE = re.compile(r"\?[^\s=?]*=\S*")
 def _scrub(text: str) -> str:
     """Every shape Decision 3 keeps out of a reason, masked.
 
-    The last two are what a GDAL wrapper drags in. Being defined
+    The last three are what a GDAL wrapper drags in. Being defined
     under ``app.`` says who raised the exception, never that its message is
     free of the subprocess output it was built from.
     """
     return redact_filesystem_paths(
-        redact_libpq_credentials(
-            scrub_registered_credentials(
-                _QUERY_TAIL_RE.sub(
-                    f"?{REDACTED_QUERY_VALUE}", redact_url_credentials(text)
+        redact_odbc_credentials(
+            redact_libpq_credentials(
+                scrub_registered_credentials(
+                    _QUERY_TAIL_RE.sub(
+                        f"?{REDACTED_QUERY_VALUE}", redact_url_credentials(text)
+                    )
                 )
             )
         )

@@ -1,5 +1,6 @@
 """A map's dashboard_config: validation, reads by audience, saves and forks."""
 
+import asyncio
 import json
 import uuid
 from typing import get_args
@@ -74,12 +75,13 @@ def _widget(type, layer_id=None, widget_id=None, **extra) -> dict:
     }
 
 
-def _merge(sent, stored, readable=(), hidden=(), repointed=()):
+def _merge(sent, stored, readable=(), hidden=(), repointed=(), refusals=None):
     return merge_dashboard(
         None if sent is None else DashboardConfigInput.model_validate(sent),
         drop_repointed(stored, set(repointed)),
         layer_ids=set(readable) | set(hidden),
         hidden_layer_ids=set(hidden),
+        filter_refusals=refusals or {},
     )
 
 
@@ -445,7 +447,7 @@ class TestMergeDashboard:
     ):
         shown = uuid.uuid4()
         if kind == "unparseable":
-            unseen = _widget("indicator", shown, v=3)
+            unseen = _widget("indicator", shown, v=9)
         else:
             request.getfixturevalue("histogram_unregistered")
             unseen = _widget("histogram", shown)
@@ -870,6 +872,30 @@ class TestDashboardConfigApi:
         owner = (await client.get(f"/maps/{map_id}", headers=admin_auth_header)).json()
         assert len(owner["dashboard_config"]["widgets"]) == 2
 
+    async def test_a_share_link_with_no_visible_layer_still_shows_text(
+        self, client: AsyncClient, admin_auth_header: dict, test_db_session
+    ):
+        admin_id = await get_user_id(test_db_session, "admin")
+        dataset = await create_dataset(test_db_session, created_by=admin_id)
+        map_id, (layer,) = await _map_with_layers(
+            client, admin_auth_header, dataset, visibility="public"
+        )
+        note, on_layer = _widget("markdown"), _widget("indicator", layer)
+        resp = await client.put(
+            f"/maps/{map_id}",
+            json={"dashboard_config": {"widgets": [note, on_layer]}},
+            headers=admin_auth_header,
+        )
+        assert resp.status_code == 200, resp.text
+        share = await client.post(f"/maps/{map_id}/share/", headers=admin_auth_header)
+        assert share.status_code in (200, 201), share.text
+        await _make_private(test_db_session, dataset)
+
+        shared = await client.get(f"/maps/shared/{share.json()['token']}")
+        assert shared.status_code == 200, shared.text
+        assert shared.json()["layers"] == []
+        assert _ids(shared.json()["dashboard_config"]["widgets"]) == [note["id"]]
+
     async def test_an_editor_save_keeps_widgets_on_layers_they_cannot_read(
         self, client: AsyncClient, admin_auth_header: dict, test_db_session
     ):
@@ -989,12 +1015,20 @@ class TestDashboardConfigApi:
         assert resp.status_code == 409, resp.text
         assert await _stored(test_db_session, map_id) == newer
 
+    @pytest.mark.parametrize(
+        ("was", "now"), [("public", "public"), ("private", "public")]
+    )
     async def test_a_repointed_layer_loses_its_widgets(
-        self, client: AsyncClient, admin_auth_header: dict, test_db_session
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        test_db_session,
+        was,
+        now,
     ):
         admin_id = await get_user_id(test_db_session, "admin")
-        a = await create_dataset(test_db_session, created_by=admin_id)
-        b = await create_dataset(test_db_session, created_by=admin_id)
+        a = await create_dataset(test_db_session, created_by=admin_id, visibility=was)
+        b = await create_dataset(test_db_session, created_by=admin_id, visibility=now)
         map_id, (layer_id,) = await _map_with_layers(client, admin_auth_header, a)
         resp = await client.put(
             f"/maps/{map_id}",
@@ -1012,6 +1046,92 @@ class TestDashboardConfigApi:
         assert [layer["id"] for layer in resp.json()["layers"]] == [layer_id]
         assert resp.json()["dashboard_config"] is None
         assert (await _stored(test_db_session, map_id))["widgets"] == []
+
+    @pytest.mark.parametrize(
+        ("was", "now", "refused"),
+        [
+            ("private", "public", True),
+            ("public", "private", False),
+            ("public", "public", False),
+        ],
+    )
+    async def test_a_widening_repoint_under_a_newer_dashboard_is_refused(
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        test_db_session,
+        was,
+        now,
+        refused,
+    ):
+        """This server can't remove a newer dashboard's widgets, which may
+        hold the old dataset's values, so it doesn't show them to readers of
+        the new dataset who can't read the old one."""
+        admin_id = await get_user_id(test_db_session, "admin")
+        a = await create_dataset(test_db_session, created_by=admin_id, visibility=was)
+        b = await create_dataset(test_db_session, created_by=admin_id, visibility=now)
+        map_id, (layer_id,) = await _map_with_layers(client, admin_auth_header, a)
+        newer = {"version": 2, "widgets": [_widget("indicator", layer_id)]}
+        await _store(test_db_session, map_id, newer)
+
+        resp = await client.put(
+            f"/maps/{map_id}",
+            json={"layers": [{"id": layer_id, "dataset_id": str(b.id)}]},
+            headers=admin_auth_header,
+        )
+
+        assert resp.status_code == (409 if refused else 200), resp.text
+        layer_dataset = await test_db_session.scalar(
+            text("SELECT dataset_id FROM catalog.map_layers WHERE id = :id"),
+            {"id": uuid.UUID(layer_id)},
+        )
+        assert layer_dataset == (a.id if refused else b.id)
+        assert await _stored(test_db_session, map_id) == newer
+
+    async def test_a_repoint_under_a_newer_dashboard_judges_its_source_as_committed(
+        self, client: AsyncClient, admin_auth_header: dict, test_db_session
+    ):
+        """A save repointing a layer waits for a change holding the dataset
+        the layer leaves, and judges the move on that dataset as changed."""
+        from tests.test_map_share_waits_on_dataset_change import (
+            _drain,
+            _hold_dataset_change,
+            _until_blocked,
+        )
+
+        admin_id = await get_user_id(test_db_session, "admin")
+        a = await create_dataset(
+            test_db_session, created_by=admin_id, visibility="public"
+        )
+        b = await create_dataset(
+            test_db_session, created_by=admin_id, visibility="public"
+        )
+        map_id, (layer_id,) = await _map_with_layers(client, admin_auth_header, a)
+        newer = {"version": 2, "widgets": [_widget("indicator", layer_id)]}
+        await _store(test_db_session, map_id, newer)
+
+        async with db_module.async_session() as holder:
+            await _hold_dataset_change(holder, a, "narrowed")
+            save = asyncio.create_task(
+                client.put(
+                    f"/maps/{map_id}",
+                    json={"layers": [{"id": layer_id, "dataset_id": str(b.id)}]},
+                    headers=admin_auth_header,
+                )
+            )
+            try:
+                await _until_blocked(holder, save)
+                await holder.commit()
+                resp = await save
+            finally:
+                await _drain([save])
+
+        assert resp.status_code == 409, resp.text
+        layer_dataset = await test_db_session.scalar(
+            text("SELECT dataset_id FROM catalog.map_layers WHERE id = :id"),
+            {"id": uuid.UUID(layer_id)},
+        )
+        assert layer_dataset == a.id
 
     async def test_an_embed_token_shows_widgets_on_layers_in_its_scope(
         self, client: AsyncClient, admin_auth_header: dict, test_db_session

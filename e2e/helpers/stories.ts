@@ -18,6 +18,8 @@ export interface ChapterSpec {
   transition?: 'fly' | 'glide' | 'cut';
   /** Paragraphs of text, so a chapter has height to scroll through. */
   paragraphs?: number;
+  /** Markdown that replaces the paragraphs. */
+  text?: string;
 }
 
 export interface StorySettingsSpec {
@@ -54,7 +56,9 @@ export async function createPublishedStory(
           type: 'markdown',
           v: 1,
           config: {
-            text: Array.from({ length: chapter.paragraphs ?? 6 }, (_, i) => `${chapter.title} paragraph ${i + 1}.`).join('\n\n'),
+            text:
+              chapter.text ??
+              Array.from({ length: chapter.paragraphs ?? 6 }, (_, i) => `${chapter.title} paragraph ${i + 1}.`).join('\n\n'),
           },
         },
       ],
@@ -132,6 +136,17 @@ export async function readMapCamera(page: Page): Promise<MapCamera> {
     const c = map.getCenter();
     return { lng: c.lng, lat: c.lat, zoom: map.getZoom() };
   })()`) as Promise<MapCamera>;
+}
+
+/** Where a place falls on the page, in CSS pixels from the viewport's top left. */
+export async function projectOnPage(page: Page, lngLat: [number, number]): Promise<{ x: number; y: number }> {
+  const box = await page.locator('canvas.maplibregl-canvas').boundingBox();
+  if (!box) throw new Error('The map canvas has no box');
+  const point = (await page.evaluate(`(() => {
+    const map = ${FIND_MAP};
+    return map ? map.project(${JSON.stringify(lngLat)}) : null;
+  })()`)) as { x: number; y: number };
+  return { x: box.x + point.x, y: box.y + point.y };
 }
 
 /** Waits until the story map exists and has settled at the camera's first position. */

@@ -11,10 +11,10 @@ Covers:
 from __future__ import annotations
 
 import contextlib
-import logging
 import uuid
 
 import pytest
+import structlog.testing
 from sqlalchemy import select, text
 
 from app.modules.auth.models import User
@@ -472,27 +472,48 @@ class TestBuildTableAllowlist:
 class TestReadOnlyTransaction:
     """INSERT/UPDATE/DELETE should be blocked at the DB level by READ ONLY."""
 
-    async def test_read_only_blocks_insert(self, client, test_db_session):
+    @pytest.mark.parametrize("as_written", [False, True])
+    async def test_read_only_blocks_insert(self, client, test_db_session, as_written):
         """Direct INSERT via execute_safe should fail due to READ ONLY transaction."""
         session = test_db_session
         with pytest.raises(SandboxError) as exc_info:
             await execute_safe(
                 session,
                 "INSERT INTO information_schema.tables VALUES ('x')",
+                as_written=as_written,
             )
         assert exc_info.value.category == "query_failed"
 
-    async def test_read_only_blocks_create_table(self, client, test_db_session):
+    @pytest.mark.parametrize("as_written", [False, True])
+    async def test_read_only_blocks_create_table(
+        self, client, test_db_session, as_written
+    ):
         """CREATE TABLE via raw SQL in execute_safe should fail."""
         session = test_db_session
         with pytest.raises(SandboxError) as exc_info:
-            await execute_safe(session, "CREATE TABLE public.evil (id int)")
+            await execute_safe(
+                session, "CREATE TABLE public.evil (id int)", as_written=as_written
+            )
         assert exc_info.value.category == "query_failed"
 
-    async def test_valid_select_succeeds(self, client, test_db_session):
+    @pytest.mark.parametrize("as_written", [False, True])
+    async def test_query_runs_in_a_read_only_transaction(
+        self, client, test_db_session, as_written
+    ):
+        """The reader role's missing grants also refuse writes, so the
+        transaction mode is read directly."""
+        result = await execute_safe(
+            test_db_session,
+            "SELECT current_setting('transaction_read_only') AS mode",
+            as_written=as_written,
+        )
+        assert result.rows == [["on"]]
+
+    @pytest.mark.parametrize("as_written", [False, True])
+    async def test_valid_select_succeeds(self, client, test_db_session, as_written):
         """A simple SELECT should succeed in a READ ONLY transaction."""
         session = test_db_session
-        result = await execute_safe(session, "SELECT 1 AS n")
+        result = await execute_safe(session, "SELECT 1 AS n", as_written=as_written)
         assert isinstance(result, SandboxResult)
         assert result.columns == ["n"]
         assert result.rows == [[1]]
@@ -575,13 +596,15 @@ class TestRowLimitTruncation:
         assert result.row_count == 1000
         assert result.truncated is False
 
-    async def test_custom_row_limit(self, client, test_db_session):
+    @pytest.mark.parametrize("as_written", [False, True])
+    async def test_custom_row_limit(self, client, test_db_session, as_written):
         """Custom row_limit parameter should be honored."""
         session = test_db_session
         result = await execute_safe(
             session,
             "SELECT * FROM generate_series(1, 20) AS t(n)",
             row_limit=5,
+            as_written=as_written,
         )
         assert result.row_count == 5
         assert result.truncated is True
@@ -605,21 +628,23 @@ class TestErrorSanitization:
         # Should NOT contain internal DB details
         assert "nonexistent_table_xyz" not in exc_info.value.user_message
 
-    async def test_error_logged_with_details(self, client, test_db_session, caplog):
-        """Full error details should be logged at WARNING level."""
+    async def test_error_logged_with_details(self, client, test_db_session):
+        """Full error details are logged at WARNING level."""
         session = test_db_session
-        with caplog.at_level(logging.WARNING):
+        with structlog.testing.capture_logs() as captured:
             with pytest.raises(SandboxError):
                 await execute_safe(session, "SELECT * FROM nonexistent_table_xyz")
-        # structlog may not always flow into caplog depending on config,
-        # but the error should be raised correctly regardless
-        assert True  # Error was raised and handled
+        records = [r for r in captured if r["event"] == "sandbox.execution_error"]
+        assert records
+        assert records[0]["log_level"] == "warning"
+        assert "nonexistent_table_xyz" in records[0]["error"]
 
 
 class TestTimeoutHandling:
     """Queries exceeding the timeout should be killed and reported."""
 
-    async def test_timeout_with_pg_sleep(self, client, test_db_session):
+    @pytest.mark.parametrize("as_written", [False, True])
+    async def test_timeout_with_pg_sleep(self, client, test_db_session, as_written):
         """pg_sleep exceeding timeout should raise query_timeout error."""
         session = test_db_session
         with pytest.raises(SandboxError) as exc_info:
@@ -628,6 +653,7 @@ class TestTimeoutHandling:
                 session,
                 "SELECT pg_sleep(2)",
                 timeout_ms=100,
+                as_written=as_written,
             )
         assert exc_info.value.category == "query_timeout"
         assert exc_info.value.user_message == "Query timed out"
@@ -753,8 +779,9 @@ class TestValidateAndExecuteIntegration:
             await validate_and_execute("SELECT 1", session, admin)
         assert exc_info.value.category == "invalid_query"
 
+    @pytest.mark.parametrize("as_written", [False, True])
     async def test_per_user_query_lock_is_cross_connection(
-        self, client, test_db_session
+        self, client, test_db_session, as_written
     ):
         """A held user lock prevents a second pool connection from running."""
         import app.core.db as db_module
@@ -774,6 +801,7 @@ class TestValidateAndExecuteIntegration:
                         test_db_session,
                         "SELECT 1",
                         concurrency_key=key.removeprefix("geolens:ai-sql:"),
+                        as_written=as_written,
                     )
         assert exc_info.value.category == "query_busy"
 

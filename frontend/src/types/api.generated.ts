@@ -942,6 +942,9 @@ export interface paths {
         /**
          * Change your password
          * @description Change the current user's password (requires current password).
+         *
+         *     The new password must differ from the current one. A successful change
+         *     lifts the first-sign-in password change requirement.
          */
         post: operations["change_password_auth_change_password__post"];
         delete?: never;
@@ -1321,7 +1324,8 @@ export interface paths {
          * @description Re-issue and re-send a verification email.
          *
          *     Sends nothing unless self-registration is on and requires email
-         *     verification, since only then can the link activate an account.
+         *     verification, since only then can the link activate an account. A
+         *     pending account that signed up under admin approval gets no link.
          *
          *     Enumeration-safe: ALWAYS returns the same 200 body
          *     regardless of whether the email exists, is unknown, or is already verified.
@@ -1532,6 +1536,15 @@ export interface paths {
         /**
          * List catalog records
          * @description OGC API Records items endpoint -- mirrors /search/datasets.
+         *
+         *     Paging is best effort when a query ranks by meaning (hybrid or semantic
+         *     search). Pages are not a snapshot: a record removed, made private or newly
+         *     embedded between two page requests can repeat or drop a result.
+         *     ``numberMatched`` is exact until the catalog holds more than 5000 usable
+         *     embeddings (those for the current model and configuration); past that it
+         *     counts only the 200 nearest vector matches plus the text matches, so treat
+         *     it as an estimate. A last page with no ``next`` link does not mean every
+         *     semantic match was returned.
          */
         get: operations["collection_items_collections_datasets_items_get"];
         put?: never;
@@ -1653,11 +1666,12 @@ export interface paths {
          * List OGC features
          * @description OGC API Features items endpoint -- returns GeoJSON FeatureCollection for a dataset.
          *
-         *     Note: ``datetime`` is accepted per OGC API Features Core but acts as a
-         *     no-op for per-dataset feature queries.  Per-dataset feature tables contain
-         *     user-uploaded data with no standard temporal column, so the spec provision
-         *     "if the collection does not include temporal information, the datetime
-         *     parameter SHALL be ignored" applies (OGC 17-069r4 §7.15.5).
+         *     Note: a well-formed ``datetime`` is accepted per OGC API Features Core but
+         *     acts as a no-op for per-dataset feature queries.  Per-dataset feature
+         *     tables contain user-uploaded data with no standard temporal column, so the
+         *     spec provision "if the collection does not include temporal information,
+         *     the datetime parameter SHALL be ignored" applies (OGC 17-069r4 §7.15.5).
+         *     A malformed ``datetime`` is refused with 400.
          */
         get: operations["get_collection_items_collections__dataset_id__items_get"];
         put?: never;
@@ -2043,6 +2057,9 @@ export interface paths {
         /**
          * Delete a dataset
          * @description Delete a dataset with cascade cleanup. Owner or admin only, requires confirm_title.
+         *
+         *     Refused with a 422 `dataset_in_shared_maps` (action `delete`) while one of
+         *     the owner's shared maps shows it to an audience that would lose it.
          */
         delete: operations["delete_dataset_endpoint_datasets__dataset_id__delete"];
         options?: never;
@@ -2481,9 +2498,10 @@ export interface paths {
          * @description Export a dataset as a downloadable file.
          *
          *     Supports GeoPackage, GeoJSON, Shapefile (zipped), CSV, GeoParquet,
-         *     FlatGeobuf, and PMTiles formats. Optional CRS reprojection, spatial
-         *     filtering, and attribute filtering. GeoParquet is always emitted in
-         *     EPSG:4326 (OGC:CRS84). PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).
+         *     FlatGeobuf, PMTiles, KML, and KMZ formats. Optional CRS reprojection,
+         *     spatial filtering, and attribute filtering. GeoParquet, KML and KMZ are
+         *     always emitted in EPSG:4326 (OGC:CRS84), and GeoJSON is unless
+         *     ``target_crs`` names another CRS; KML styling is not exported. PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).
          */
         get: operations["export_dataset_endpoint_datasets__dataset_id__export_get"];
         put?: never;
@@ -2607,7 +2625,10 @@ export interface paths {
          *
          *     Either every listed feature is deleted or none is. If any gid does not
          *     exist, the request is refused with 404, `detail.code` `feature_not_found`
-         *     and the missing ids in `detail.gids`. A gid listed twice is deleted once.
+         *     and the missing ids in `detail.gids`. Otherwise, if any gid names more
+         *     than one row, as a view's can, nothing is deleted and the request is
+         *     refused with 409, `detail.code` `feature_ids_repeat` and those ids in
+         *     `detail.gids`. A gid listed twice is deleted once.
          *     Takes the checks and the `table_id` a single delete takes, and writes one
          *     `feature.bulk_delete` audit entry.
          */
@@ -2919,7 +2940,9 @@ export interface paths {
          *
          *     Refuses with 422 ``restore_not_applicable`` for a dataset without a
          *     feature table, 404 ``no_previous_version`` when the dataset does not keep
-         *     ``version_number``, and 409 ``dataset_busy`` while another refresh,
+         *     ``version_number``, 409 ``registered_table_reupload_unsupported`` when
+         *     its live table is one an operator registered, which the restore would
+         *     move off its name, and 409 ``dataset_busy`` while another refresh,
          *     replacement or restore is active.
          */
         post: operations["restore_kept_version_datasets__dataset_id__previous_versions__version_number__restore_post"];
@@ -3579,7 +3602,8 @@ export interface paths {
          *
          *     Returns HTTP 202 with per-layer outcomes. Partial success is possible:
          *     each layer result carries status='queued' or status='failed' with a
-         *     user-safe error message.
+         *     user-safe error message. An account at its dataset-count cap gets a 422
+         *     and nothing is queued.
          *
          *     Permission: same as POST /ingest/commit/{job_id} — 'upload' capability.
          */
@@ -3606,7 +3630,8 @@ export interface paths {
          *     Stores user metadata on the job and queues the ingest task.
          *     Only callable on jobs with status 'pending'. A 3D Tiles tileset's unpacked
          *     size and a point cloud's size are checked against the storage quota again
-         *     here.
+         *     here. The dataset-count cap is checked here, not at upload: an account at
+         *     its cap gets a 422 and the job stays pending.
          */
         post: operations["commit_import_ingest_commit__job_id__post"];
         delete?: never;
@@ -4012,7 +4037,8 @@ export interface paths {
          * Get the status of several ingest jobs
          * @description Get the status of up to 100 ingestion jobs in one request.
          *
-         *     Applies the same access rule as `GET /jobs/{id}`: the job creator, or a
+         *     Applies the same access rule as `GET /jobs/{id}`: the job creator, the
+         *     account that submitted the held file replacement a job accepts, or a
          *     caller the effective permission policy lets read other users' jobs. An
          *     unknown id and a job the caller may not read both come back as
          *     `not_found`, so the response does not reveal which jobs exist.
@@ -4035,7 +4061,12 @@ export interface paths {
          * Get an ingest job's status
          * @description Get the status of an ingestion job.
          *
-         *     Only the job creator or an admin can view job status.
+         *     The job's creator can read it, and so can a caller the effective
+         *     permission policy lets read other users' jobs. A job that accepts a held
+         *     file replacement, a held publish manifest update included, can also be
+         *     read by the account that submitted the replacement; that does not extend
+         *     to an accepted service or database refresh. Any other caller gets 404, as
+         *     for an unknown id.
          */
         get: operations["get_job_status_jobs__job_id__get"];
         put?: never;
@@ -4087,7 +4118,9 @@ export interface paths {
          * @description Retry a failed ingestion job by re-queuing.
          *
          *     Only callable on jobs with status 'failed'. The staging file must
-         *     still exist (preserved on failure for retry).
+         *     still exist (preserved on failure for retry). A retry imports a new
+         *     dataset, so an account at its dataset-count cap gets a 422 and the job
+         *     stays failed.
          */
         post: operations["retry_job_jobs__job_id__retry_post"];
         delete?: never;
@@ -4388,6 +4421,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/maps/sprites/geolens-prefixed.json": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the GeoLens sprite index with prefixed names
+         * @description Serve the GeoLens sprite index with each name prefixed ``geolens:``.
+         *
+         *     A ``style.json?sprite=url`` export names this sprite as a plain string, so
+         *     its image names keep the prefix the array form's sprite id gives them.
+         */
+        get: operations["get_prefixed_sprite_index_endpoint_maps_sprites_geolens_prefixed_json_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/maps/sprites/geolens-prefixed.png": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the GeoLens sprite sheet for the prefixed index
+         * @description Serve the generated GeoLens sprite sheet for stable icon IDs.
+         */
+        get: operations["get_geolens_sprite_png_endpoint_maps_sprites_geolens_prefixed_png_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/maps/sprites/geolens.json": {
         parameters: {
             query?: never;
@@ -4443,6 +4519,12 @@ export interface paths {
         /**
          * Update a map
          * @description Update a map's metadata and/or replace its layers.
+         *
+         *     A ``layers`` list replaces the map's layers: every stored layer the caller
+         *     can read when the update runs and doesn't name is deleted, so one that
+         *     became readable after the caller's last read goes too. Layers hidden from
+         *     the caller are kept. ``PATCH /maps/{map_id}/layers`` with ``removed``
+         *     deletes only the layers it names.
          */
         put: operations["update_map_endpoint_maps__map_id__put"];
         post?: never;
@@ -4548,7 +4630,8 @@ export interface paths {
          * Update an embed token
          * @description Update embed token allowed_origins.
          *
-         *     Null clears restrictions. Non-empty origin restrictions require advanced sharing controls.
+         *     Null or an empty list clears restrictions; omitting the field leaves them
+         *     unchanged. Non-empty origin restrictions require advanced sharing controls.
          */
         patch: operations["update_embed_token_endpoint_maps__map_id__embed_tokens__token_id___patch"];
         trace?: never;
@@ -4573,7 +4656,8 @@ export interface paths {
          *
          *     409 (`detail.code` `layers_hidden_from_groups`, the layers under
          *     `detail.layers`) when new groups can't read some layers; see `confirm`.
-         *     A lock wait that times out also answers 409, without `detail.code`.
+         *     A lock wait that times out also answers 409, without `detail.code` and
+         *     with the top-level `code` `catalog_lock_conflict`.
          *     With `expected_updated_at`, a map changed since that value answers 409
          *     with `detail.code` `stale_write` and nothing is written.
          */
@@ -5083,6 +5167,16 @@ export interface paths {
         /**
          * Search datasets
          * @description Search datasets with text, spatial, and faceted filters.
+         *
+         *     Paging is best effort when a query ranks by meaning (hybrid or semantic
+         *     search). Pages are not a snapshot: a record removed, made private or newly
+         *     embedded between two page requests can repeat or drop a result.
+         *     ``numberMatched`` is exact until the catalog holds more than 5000 usable
+         *     embeddings (those for the current model and configuration); past that it
+         *     counts only the 200 nearest vector matches plus the text matches, so treat
+         *     it as an estimate. A last page with no ``next`` link does not mean every
+         *     semantic match was returned. Matching collections add at most five to
+         *     ``numberMatched``.
          */
         get: operations["search_datasets_endpoint_search_datasets__get"];
         put?: never;
@@ -5248,6 +5342,55 @@ export interface paths {
          * @description Dispatch an overlay-owned ingest and return its opaque job id.
          */
         post: operations["dispatch_connector_ingest_endpoint_services_connectors__connector_name__ingest__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/services/databases/{connection}/imports/": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import a table from a database connection
+         * @description Copy one listed table or view into a new dataset, as an ingest job.
+         *
+         *     The table must be one the connection's listing returns for this request.
+         *     A second import of the same table by the same user answers 409
+         *     `duplicate_source` naming the existing dataset; refresh that one instead.
+         */
+        post: operations["import_database_table_services_databases__connection__imports__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/services/databases/{connection}/tables/": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a database connection's spatial tables
+         * @description List the tables and views with a geometry or geography column that the
+         *     connection's login can read.
+         *
+         *     Connections come from the deployment's `DATABASE_SOURCES`. A 502 means the
+         *     server could not be reached or signed in to, or a table could not be read;
+         *     the detail names only the connection.
+         */
+        get: operations["list_database_tables_services_databases__connection__tables__get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6374,7 +6517,7 @@ export interface paths {
          *     default is used in place of the value sent.
          *
          *     Responds 204 when the tile falls outside the raster, 400 for an
-         *     unsupported format, 401 when a request that no capability authorized
+         *     unsupported format or an out-of-range tile coordinate, 401 when a request that no capability authorized
          *     carried a credential which did not resolve, 403 when the embed token is
          *     invalid or expired or a multi-tenant request arrives with no tenant
          *     context, 422 for an out-of-range stretch parameter, 429 with
@@ -6652,11 +6795,11 @@ export interface components {
             expires_at?: string | null;
             /**
              * Scope
-             * @description Privilege scope. 'full' impersonates the owner completely. 'read_only' authenticates GET, HEAD and OPTIONS requests only; any other method is refused with 403. A service-account key minted for an application is the usual case for 'read_only'. 'publish' also allows uploads, manifest apply, dataset metadata edits and new maps, but no map update, delete, feature write, public visibility, admin or key route.
+             * @description Privilege scope. 'full' impersonates the owner completely. 'read_only' authenticates GET, HEAD and OPTIONS requests only; any other method is refused with 403. A service-account key minted for an application is the usual case for 'read_only'. 'publish' also allows uploads, manifest apply, dataset metadata edits and new maps, but no map update, delete, feature write, public visibility, admin or key route. 'map_author' reads, creates private maps and sets the camera, basemap, layers' style and popups on the maps it created.
              * @default full
              * @enum {string}
              */
-            scope: "full" | "read_only" | "publish";
+            scope: "full" | "read_only" | "publish" | "map_author";
         };
         /** AdminApiKeyListItem */
         AdminApiKeyListItem: {
@@ -6694,7 +6837,7 @@ export interface components {
             expires_at?: string | null;
             /**
              * Scope
-             * @description Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset).
+             * @description Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'map_author' (reads, creates maps and styles the maps it created), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset).
              */
             scope: string;
             /**
@@ -7175,11 +7318,11 @@ export interface components {
             expires_at?: string | null;
             /**
              * Scope
-             * @description Privilege scope. 'full' impersonates the owner completely. 'read_only' authenticates GET, HEAD and OPTIONS requests only; any other method is refused with 403. 'publish' also allows uploads, manifest apply, dataset metadata edits and new maps, but no map update, delete, feature write, public visibility, admin or key route.
+             * @description Privilege scope. 'full' impersonates the owner completely. 'read_only' authenticates GET, HEAD and OPTIONS requests only; any other method is refused with 403. 'publish' also allows uploads, manifest apply, dataset metadata edits and new maps, but no map update, delete, feature write, public visibility, admin or key route. 'map_author' reads, creates private maps and sets the camera, basemap, layers' style and popups on the maps it created.
              * @default full
              * @enum {string}
              */
-            scope: "full" | "read_only" | "publish";
+            scope: "full" | "read_only" | "publish" | "map_author";
         };
         /** ApiKeyCreateResponse */
         ApiKeyCreateResponse: {
@@ -7207,7 +7350,7 @@ export interface components {
             expires_at?: string | null;
             /**
              * Scope
-             * @description Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)
+             * @description Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'map_author' (reads, creates maps and styles the maps it created), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)
              */
             scope: string;
             /**
@@ -7244,7 +7387,7 @@ export interface components {
             expires_at?: string | null;
             /**
              * Scope
-             * @description Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)
+             * @description Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'map_author' (reads, creates maps and styles the maps it created), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)
              */
             scope: string;
             /**
@@ -7372,6 +7515,89 @@ export interface components {
                 [key: string]: number;
             };
         };
+        /**
+         * ArcgisTranslatedLayer
+         * @description A translated layer as the import returns it: its draw order is always set.
+         */
+        ArcgisTranslatedLayer: {
+            /**
+             * Id
+             * @description Existing layer id to update in place (full-save reconcile)
+             */
+            id?: string | null;
+            /**
+             * Dataset Id
+             * Format: uuid
+             */
+            dataset_id: string;
+            /**
+             * Sort Order
+             * @description Draw order; 0 draws on top
+             */
+            sort_order: number;
+            /**
+             * Visible
+             * @default true
+             */
+            visible: boolean;
+            /**
+             * Opacity
+             * @description Layer opacity 0.0-1.0
+             * @default 1
+             */
+            opacity: number;
+            /**
+             * Paint
+             * @description MapLibre paint properties override
+             */
+            paint?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Layout
+             * @description MapLibre layout properties override. `_minzoom` and `_maxzoom` set the zoom range where the layer is visible; the exported style writes them as `minzoom` and `maxzoom`.
+             */
+            layout?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Display Name
+             * @description Label shown in the layer list
+             */
+            display_name?: string | null;
+            /**
+             * Filter
+             * @description MapLibre filter expression
+             */
+            filter?: unknown[] | null;
+            /**
+             * Label Config
+             * @description Text label configuration. Accepted keys: allowOverlap, column, fontSize, haloColor, haloWidth, maxZoom, minZoom, placement, textAnchor, textColor, textOffset, textOpacity. Unknown keys are dropped when the map is exported as a MapLibre style. See https://docs.getgeolens.com/guides/api/publishing-from-desktop-gis/
+             */
+            label_config?: {
+                [key: string]: unknown;
+            } | null;
+            /** @description Popup configuration: {enabled, expression, visible_fields} */
+            popup_config?: components["schemas"]["PopupConfig"] | null;
+            /**
+             * Style Config
+             * @description Data-driven and builder UI style configuration. Accepted top-level keys: breaks, builder, categories, classCount, colorLabel, colors, column, heatmapPaint, legendLabel, method, mode, nullColor, ramp, render_mode, reversed, savedCirclePaint, sizeLabel, sizeRange, sizes, symbol, target; other top-level keys are dropped when the map is exported as a MapLibre style. Builder-only state lives under builder, whose interpreted keys are arrow_color, arrow_size, arrow_spacing, cluster_color, cluster_color_ramp, cluster_max_zoom, cluster_radius, cluster_show_counts, cluster_text_color, cluster_text_size, colormap, extrusion_min_zoom, extrusion_opacity, fill_color_saved, fill_disabled, fill_opacity_saved, folder_group_expanded, folder_group_id, folder_group_name, heatmap_ramp, heatmap_reversed, heatmap_weight_column, height_column, height_scale, hypso_enabled, hypso_ramp, hypso_reversed, lineGradient, outline_color, outline_width, outline_width_saved, pmax, pmin, sigma, stretch, stroke_disabled, symbol. Other builder keys are stored and exported unchanged but have no effect. legendLabel replaces the layer's name in the legend and layer list; colorLabel and sizeLabel replace the column name in the title of the color and size legend sections. See https://docs.getgeolens.com/guides/api/publishing-from-desktop-gis/
+             */
+            style_config?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Layer Type
+             * @description Auto-detected from record_type if omitted
+             */
+            layer_type?: string | null;
+            /**
+             * Show In Legend
+             * @description Whether to include in the map legend
+             * @default true
+             */
+            show_in_legend: boolean;
+        };
         /** ArcgisTranslatedView */
         ArcgisTranslatedView: {
             /**
@@ -7399,6 +7625,11 @@ export interface components {
              * @description Initial rotation in degrees.
              */
             bearing: number | null;
+            /**
+             * Bookmarks
+             * @description The bookmarks the map gets.
+             */
+            bookmarks?: components["schemas"]["MapBookmark"][];
         };
         /** ArcgisUnmatchedLayer */
         ArcgisUnmatchedLayer: {
@@ -7458,6 +7689,11 @@ export interface components {
              * @default false
              */
             dry_run: boolean;
+            /**
+             * Description
+             * @description Description of the new map.
+             */
+            description?: string | null;
         };
         /** ArcgisWebmapImportResponse */
         ArcgisWebmapImportResponse: {
@@ -7467,7 +7703,7 @@ export interface components {
              * Layers
              * @description The translated layers, in draw order.
              */
-            layers: components["schemas"]["MapLayerInput"][];
+            layers: components["schemas"]["ArcgisTranslatedLayer"][];
             /**
              * Layer Ids
              * @description Operational layer id to the id of the map layer created for it. Layers that were not imported are absent; see `loss_report`. Empty on a dry run.
@@ -7857,6 +8093,11 @@ export interface components {
              */
             scope: "layer" | "view";
             /**
+             * Filter
+             * @description Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.
+             */
+            filter?: unknown[] | null;
+            /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
@@ -7865,7 +8106,7 @@ export interface components {
              * V
              * @enum {integer}
              */
-            v: 1 | 2;
+            v: 1 | 2 | 3;
             config: components["schemas"]["BarChartConfig"];
         };
         /** BasemapConfig */
@@ -8088,6 +8329,11 @@ export interface components {
              * @description UUIDs of layers to delete. Must be 1–200 elements (matches _MAX_LAYERS_PER_MAP).
              */
             layer_ids: string[];
+            /**
+             * Expected Updated At
+             * @description The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.
+             */
+            expected_updated_at?: string | null;
         };
         /**
          * BulkDeleteLayersResponse
@@ -8098,6 +8344,11 @@ export interface components {
             deleted: string[];
             /** Failed */
             failed: components["schemas"]["BulkDeleteLayersFailure"][];
+            /**
+             * Updated At
+             * @description The map's `updated_at` after the request, to send as `expected_updated_at` with the next write.
+             */
+            updated_at?: string | null;
         };
         /** BulkDeleteRequest */
         BulkDeleteRequest: {
@@ -8129,6 +8380,13 @@ export interface components {
             detail?: string | null;
             /** Code */
             code?: string | null;
+            /**
+             * Shared Maps
+             * @description The owner's shared maps that refused this item, as `{"id", "name"}` pairs, on a `dataset_in_shared_maps` error. Null otherwise.
+             */
+            shared_maps?: {
+                [key: string]: string;
+            }[] | null;
         };
         /** BulkRegisterItem */
         BulkRegisterItem: {
@@ -8198,6 +8456,11 @@ export interface components {
              * @description Error message on failure.
              */
             error?: string | null;
+            /**
+             * Refusal Code
+             * @description Stable code for a known refusal, beside its English message: one of source_geom_4326_curved, source_geometry_misnamed, source_gid_repeated, source_gid_unusable, source_matview_unpopulated, source_prepare_failed, source_srid_undeclared, source_table_analysis_output, source_table_missing, source_table_name_invalid, source_table_name_retired, source_table_previous_version, source_table_registered, source_table_staging, source_view_geom_4326_missing, source_view_gid_missing, source_view_gid_unusable, source_view_srid_undeclared. Null for any other outcome.
+             */
+            refusal_code?: string | null;
         };
         /** BulkRevokeRequest */
         BulkRevokeRequest: {
@@ -8273,6 +8536,19 @@ export interface components {
              */
             name: string;
         };
+        /** CapabilitiesDatabaseConnection */
+        CapabilitiesDatabaseConnection: {
+            /**
+             * Name
+             * @description Connection name to list and import tables from.
+             */
+            name: string;
+            /**
+             * Database
+             * @description Database the connection reads.
+             */
+            database: string;
+        };
         /** CapabilitiesKey */
         CapabilitiesKey: {
             /**
@@ -8295,7 +8571,7 @@ export interface components {
             username: string;
             /**
              * Permissions
-             * @description Capabilities the account holds.
+             * @description Capabilities the account holds. An API key's `key.scope` can narrow what a request may do, so check it as well before offering an action.
              */
             permissions: string[];
             /** @description Present only when the request authenticated with an API key. */
@@ -8305,6 +8581,16 @@ export interface components {
              * @description Datasets the account can still create, or null when uncapped.
              */
             remaining_dataset_quota: number | null;
+            /**
+             * Database Connections
+             * @description Database connections the deployment configures, listed only for an account that can create datasets.
+             */
+            database_connections?: components["schemas"]["CapabilitiesDatabaseConnection"][];
+            /**
+             * Groups
+             * @description The sharing groups the account may share with, by name: the ones it belongs to, or every group for an admin. A publish key shares as its owner without the admin role. The ids go in a publish manifest's `groups`.
+             */
+            groups?: components["schemas"]["GroupRef"][];
         };
         /** CapabilitiesRateLimits */
         CapabilitiesRateLimits: {
@@ -8484,15 +8770,20 @@ export interface components {
              */
             scope: "layer" | "view";
             /**
+             * Filter
+             * @description Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.
+             */
+            filter?: unknown[] | null;
+            /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             type: "category_selector";
             /**
              * V
-             * @constant
+             * @enum {integer}
              */
-            v: 1;
+            v: 1 | 2;
             config: components["schemas"]["CategorySelectorConfig"];
         };
         /** ChangePasswordRequest */
@@ -9490,6 +9781,129 @@ export interface components {
              */
             widgets?: (components["schemas"]["MarkdownWidget"] | components["schemas"]["IndicatorWidget"] | components["schemas"]["BarChartWidget"] | components["schemas"]["PieChartWidget"] | components["schemas"]["FeatureListWidget"] | components["schemas"]["TableWidget"] | components["schemas"]["HistogramWidget"] | components["schemas"]["CategorySelectorWidget"])[];
         };
+        /** DatabaseImportRequest */
+        DatabaseImportRequest: {
+            /**
+             * Schema Name
+             * @description Schema of the table, as listed.
+             */
+            schema_name: string;
+            /**
+             * Table Name
+             * @description Table or view name, as listed.
+             */
+            table_name: string;
+            /**
+             * Title
+             * @description Dataset title. Defaults to the table name.
+             */
+            title?: string | null;
+            /**
+             * Summary
+             * @description Optional dataset description shown in the catalog.
+             */
+            summary?: string | null;
+            /**
+             * Visibility
+             * @description Dataset visibility: private, restricted, internal or public.
+             * @default private
+             * @enum {string}
+             */
+            visibility: "private" | "restricted" | "internal" | "public";
+            /**
+             * Srid Override
+             * @description EPSG code the table's coordinates are read under when the table has no SRID of its own: its geometries have SRID 0 or it has no rows. A table with an SRID is always read under that SRID.
+             */
+            srid_override?: number | null;
+        };
+        /** DatabaseImportResponse */
+        DatabaseImportResponse: {
+            /**
+             * Job Id
+             * Format: uuid
+             * @description Ingest job that copies the table.
+             */
+            job_id: string;
+            /**
+             * Status
+             * @description Status of the new job.
+             * @constant
+             */
+            status: "pending";
+            /**
+             * Message
+             * @description What happened.
+             */
+            message: string;
+        };
+        /** DatabaseTable */
+        DatabaseTable: {
+            /**
+             * Schema Name
+             * @description Schema that holds the table or view.
+             */
+            schema_name: string;
+            /**
+             * Table Name
+             * @description Table or view name.
+             */
+            table_name: string;
+            /**
+             * Object Type
+             * @description Table or view.
+             * @enum {string}
+             */
+            object_type: "table" | "view";
+            /**
+             * Geometry Column
+             * @description Spatial column.
+             */
+            geometry_column: string;
+            /**
+             * Column Type
+             * @description SQL Server spatial type of the column.
+             * @enum {string}
+             */
+            column_type: "geometry" | "geography";
+            /**
+             * Srid
+             * @description SRID of the column's first non-null value, or null when it is 0, the table has no rows, or it couldn't be read.
+             */
+            srid: number | null;
+            /**
+             * Importable
+             * @description False when the schema or table name has characters an import refuses; such an entry is listed but can't be imported.
+             */
+            importable: boolean;
+        };
+        /** DatabaseTableListResponse */
+        DatabaseTableListResponse: {
+            /**
+             * Connection
+             * @description Connection name from the deployment.
+             */
+            connection: string;
+            /**
+             * Database
+             * @description Database the connection reads.
+             */
+            database: string;
+            /**
+             * Tables
+             * @description One entry per table or view, ordered by schema and name, with the spatial column an import reads: the first by column order.
+             */
+            tables: components["schemas"]["DatabaseTable"][];
+            /**
+             * Limit
+             * @description Most entries one listing returns.
+             */
+            limit: number;
+            /**
+             * Truncated
+             * @description True when the connection has more tables than `limit`.
+             */
+            truncated: boolean;
+        };
         /** DatasetApiKeyCreateRequest */
         DatasetApiKeyCreateRequest: {
             /**
@@ -9534,7 +9948,7 @@ export interface components {
             expires_at?: string | null;
             /**
              * Scope
-             * @description Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)
+             * @description Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'map_author' (reads, creates maps and styles the maps it created), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)
              */
             scope: string;
             /**
@@ -10147,6 +10561,11 @@ export interface components {
              */
             schema_drift_status: string;
             /**
+             * Feature Id Issue
+             * @description feature_ids_repeat when rows of this dataset's view, materialized view or foreign table share a gid or have none, so reads by feature id can return the wrong row, and feature writes are refused with 409 until a refresh clears it; feature_ids_unverified when the check could not finish. Null when no issue is recorded: a table, a view checked and found unique, or a view not checked since this field was added.
+             */
+            feature_id_issue?: string | null;
+            /**
              * Source Freshness
              * @description fresh, due, overdue, or unknown, computed from last_refreshed_at against the declared update_frequency: due past one declared period, overdue past two. 'unknown' when the origin cannot be refreshed at all (created), when no cadence is declared (asNeeded, irregular, notPlanned, unknown), or when nothing has been refreshed yet. Advisory only; never blocks an operation. Distinct from the quality score's own freshness, which measures quality_detail.computed_at rather than the source.
              * @default unknown
@@ -10492,12 +10911,19 @@ export interface components {
             srid: number | null;
             /**
              * Estimated Rows
-             * @description PostgreSQL row count estimate from `pg_class.reltuples`.
+             * @description PostgreSQL row count estimate from `pg_class.reltuples`; null for a view.
              */
             estimated_rows: number | null;
             /**
+             * Kind
+             * @description Whether the relation is a table, a view, a materialized view or a foreign table.
+             * @default table
+             * @enum {string}
+             */
+            kind: "table" | "view" | "materialized_view" | "foreign_table";
+            /**
              * Refusal Reason
-             * @description Why registration would refuse this table, as one of a fixed set of GeoLens codes: source_srid_undeclared, source_gid_unusable. Null when discovery finds none, though registration can still refuse a table for a reason discovery does not check.
+             * @description Why registration would refuse this table, as one of a fixed set of GeoLens codes: source_srid_undeclared, source_gid_unusable, source_view_srid_undeclared, source_view_geom_4326_missing, source_view_gid_missing, source_view_gid_unusable, source_matview_unpopulated, source_table_name_retired, source_geometry_misnamed. Null when discovery finds none, though registration can still refuse a table for a reason discovery does not check.
              */
             refusal_reason?: string | null;
         };
@@ -10674,6 +11100,8 @@ export interface components {
             basemap_config?: components["schemas"]["BasemapConfig"] | null;
             terrain_config?: components["schemas"]["TerrainConfig"] | null;
             dashboard_config?: components["schemas"]["DashboardConfig"] | null;
+            /** Bookmarks */
+            bookmarks?: components["schemas"]["MapBookmark"][];
             visibility: components["schemas"]["MapVisibility"];
             /** Thumbnail Url */
             thumbnail_url?: string | null;
@@ -10861,7 +11289,7 @@ export interface components {
         EmbedTokenUpdate: {
             /**
              * Allowed Origins
-             * @description Updated list of allowed embedding origins. Null clears restrictions; non-empty origin restrictions require advanced sharing controls.
+             * @description Updated list of allowed embedding origins. Null or an empty list clears restrictions; omitting the field leaves them unchanged. Non-empty origin restrictions require advanced sharing controls.
              */
             allowed_origins?: string[] | null;
         };
@@ -10939,7 +11367,7 @@ export interface components {
          * ExportFormat
          * @enum {string}
          */
-        ExportFormat: "gpkg" | "geojson" | "shp" | "csv" | "parquet" | "fgb" | "pmtiles";
+        ExportFormat: "gpkg" | "geojson" | "shp" | "csv" | "parquet" | "fgb" | "pmtiles" | "kml" | "kmz";
         /**
          * FacetCountResponse
          * @description Multi-group facet counts for the search sidebar.
@@ -11201,15 +11629,20 @@ export interface components {
              */
             scope: "layer" | "view";
             /**
+             * Filter
+             * @description Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.
+             */
+            filter?: unknown[] | null;
+            /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             type: "feature_list";
             /**
              * V
-             * @constant
+             * @enum {integer}
              */
-            v: 1;
+            v: 1 | 2;
             config: components["schemas"]["FeatureListConfig"];
         };
         /**
@@ -11427,6 +11860,12 @@ export interface components {
              * @default 10
              */
             limit: number;
+            /**
+             * Blank Text As Null
+             * @description Count a text column's empty strings with its NULLs, as one `null` key, before the groups are limited. Whitespace-only text keeps its own key.
+             * @default false
+             */
+            blank_text_as_null: boolean;
         };
         /** GroupByResponse */
         GroupByResponse: {
@@ -11707,15 +12146,20 @@ export interface components {
              */
             scope: "layer" | "view";
             /**
+             * Filter
+             * @description Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.
+             */
+            filter?: unknown[] | null;
+            /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             type: "histogram";
             /**
              * V
-             * @constant
+             * @enum {integer}
              */
-            v: 1;
+            v: 1 | 2;
             config: components["schemas"]["HistogramConfig"];
         };
         /** ImageConfig */
@@ -11857,16 +12301,21 @@ export interface components {
              */
             scope: "layer" | "view";
             /**
+             * Filter
+             * @description Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.
+             */
+            filter?: unknown[] | null;
+            /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             type: "indicator";
             /**
              * V
-             * @description `2` when the config sets any reference option, else `1`. A `1` that sets one is refused.
+             * @description `3` with a `filter`, else `2` when the config sets any reference option, else `1`. An older `v` that sets one is refused.
              * @enum {integer}
              */
-            v: 1 | 2;
+            v: 1 | 2 | 3;
             config: components["schemas"]["IndicatorConfig"];
         };
         /** InfrastructureConfig */
@@ -11994,7 +12443,7 @@ export interface components {
             /** Error Code */
             error_code?: string | null;
             /** Warnings */
-            warnings?: (components["schemas"]["ReservedRenameWarning"] | components["schemas"]["DbfTruncationCollisionWarning"] | components["schemas"]["MercatorClipWarning"])[];
+            warnings?: (components["schemas"]["ReservedRenameWarning"] | components["schemas"]["DbfTruncationCollisionWarning"] | components["schemas"]["MercatorClipWarning"] | components["schemas"]["ZmDroppedWarning"] | components["schemas"]["ManifestCollectionRefusedWarning"] | components["schemas"]["ManifestAttributeUnmatchedWarning"] | components["schemas"]["ManifestPublicFallbackWarning"] | components["schemas"]["ManifestGroupsLeftOffWarning"] | components["schemas"]["ManifestWideningKeptWarning"])[];
             /**
              * Can Retry
              * @default false
@@ -12002,6 +12451,11 @@ export interface components {
             can_retry: boolean;
             /** @description The refresh run bound to a reupload or manifest update job. */
             refresh_run?: components["schemas"]["JobRefreshRunSummary"] | null;
+            /**
+             * Accepted By Job Id
+             * @description For a replacement held for review and since accepted: the job the accept queued, which publishes it. Poll that id from here on. Null otherwise.
+             */
+            accepted_by_job_id?: string | null;
         };
         /** JobStatusBatchRequest */
         JobStatusBatchRequest: {
@@ -12046,7 +12500,7 @@ export interface components {
             /** Warning Message */
             warning_message?: string | null;
             /** Warnings */
-            warnings?: (components["schemas"]["ReservedRenameWarning"] | components["schemas"]["DbfTruncationCollisionWarning"] | components["schemas"]["MercatorClipWarning"])[];
+            warnings?: (components["schemas"]["ReservedRenameWarning"] | components["schemas"]["DbfTruncationCollisionWarning"] | components["schemas"]["MercatorClipWarning"] | components["schemas"]["ZmDroppedWarning"] | components["schemas"]["ManifestCollectionRefusedWarning"] | components["schemas"]["ManifestAttributeUnmatchedWarning"] | components["schemas"]["ManifestPublicFallbackWarning"] | components["schemas"]["ManifestGroupsLeftOffWarning"] | components["schemas"]["ManifestWideningKeptWarning"])[];
             /** Progress */
             progress?: number | null;
             /** Current Step */
@@ -12079,6 +12533,11 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Accepted By Job Id
+             * @description For a replacement held for review and since accepted: the job the accept queued, which publishes it. Poll that id from here on. Null otherwise.
+             */
+            accepted_by_job_id?: string | null;
         };
         /** KeywordCreate */
         KeywordCreate: {
@@ -12234,6 +12693,36 @@ export interface components {
              */
             relationships?: components["schemas"]["LayerRelationship"][];
             /**
+             * Time Fields
+             * @description Start and end fields of the ArcGIS layer's time settings (timeInfo), which an import does not carry; empty when the settings name none. Null when the layer has no time settings or the service does not say, and for other service types.
+             */
+            time_fields?: string[] | null;
+            /**
+             * Subtype Field
+             * @description Field the ArcGIS layer's subtypes are keyed on, set only when the layer declares subtypes. An import keeps the field as a plain column without the subtype names. Null otherwise and for other service types.
+             */
+            subtype_field?: string | null;
+            /**
+             * Has M
+             * @description Whether the ArcGIS layer's geometries carry M values, which an import drops. Null when the service does not say, and for other service types.
+             */
+            has_m?: boolean | null;
+            /**
+             * Time Only Fields
+             * @description ArcGIS time-only fields (esriFieldTypeTimeOnly) of the layer, which an import usually stores as text. Empty when there are none or the service does not say.
+             */
+            time_only_fields?: string[];
+            /**
+             * Timestamp Offset Fields
+             * @description ArcGIS timestamp-offset fields (esriFieldTypeTimestampOffset) of the layer, which an import stores as the instant without its UTC offset. Empty when there are none or the service does not say.
+             */
+            timestamp_offset_fields?: string[];
+            /**
+             * Properties Read
+             * @description Whether the ArcGIS layer's own definition was read, so that the time, subtype, M-value and time-field properties above are the layer's. False when that read failed or left the layer out. Null for other service types.
+             */
+            properties_read?: boolean | null;
+            /**
              * Layer Id
              * @description Numeric or string layer ID used by ArcGIS services.
              */
@@ -12312,7 +12801,10 @@ export interface components {
              * @enum {string}
              */
             action: "create" | "update" | "skip" | "blocked" | "error";
-            /** Job Id */
+            /**
+             * Job Id
+             * @description The entry's job: the one apply queued, or the earlier apply's job it matched. An `error` names a job only when it waits for an earlier apply's job of the same key that is still queued or running (`A099`, `dataset_busy`).
+             */
             job_id?: string | null;
             /** Dataset Id */
             dataset_id?: string | null;
@@ -12330,22 +12822,60 @@ export interface components {
             message: string;
             /** Errors */
             errors?: string[];
+            /**
+             * Messages
+             * @description Coded messages for the entry. Left out in manifest version 1.
+             */
+            messages?: components["schemas"]["ManifestMessage"][] | null;
+            /**
+             * Visibility
+             * @description Who can see the dataset once the entry's job finishes: the level the entry writes, or the stored one when it writes none. Null when the entry failed or the dataset can't be read. Left out in manifest version 1.
+             */
+            visibility?: string | null;
+            /** @description Links to the dataset. Null when there is no dataset yet or the caller can't read it. Left out in manifest version 1. */
+            links?: components["schemas"]["ManifestDatasetLinks"] | null;
+            /**
+             * Groups
+             * @description Names of the groups the dataset is shared with once the entry's job finishes. Empty for a private dataset, whose earlier grants admit nobody until it is shared again. Null when the entry failed or the caller can't see the dataset's groups. Left out in manifest version 1.
+             */
+            groups?: string[] | null;
+            /**
+             * Job Pending
+             * @description True when the entry matched an earlier apply's job that is still queued or running, so `job_id` is not finished. False otherwise: a `create` or `update` queues a new job, which a client polls by `job_id` all the same, and a `blocked` entry's job has ended, so accept its `run_id` instead. Left out in manifest version 1.
+             */
+            job_pending?: boolean | null;
         };
         /** ManifestApplyRequest */
         ManifestApplyRequest: {
             /**
              * Manifest Version
-             * @constant
+             * @description Manifest format. Version 2 adds `client`, which it requires, and `upload:<job_id>` sources. Version 2 is a preview and may change in any release until the desktop connectors ship; version 1 is stable.
+             * @enum {string}
              */
-            manifest_version: "1";
+            manifest_version: "1" | "2";
             catalog: components["schemas"]["ManifestCatalog"];
-            /** Datasets */
-            datasets: components["schemas"]["ManifestDataset"][];
+            /**
+             * Datasets
+             * @description Required, with at least one entry, in version 1. In version 2 it may be empty, or left out, when `maps` is not.
+             */
+            datasets?: components["schemas"]["ManifestDataset"][];
             /**
              * Dry Run
              * @default false
              */
             dry_run: boolean;
+            /** @description The publishing client. Required in version 2, refused in 1. */
+            client?: components["schemas"]["ManifestClient"] | null;
+            /**
+             * Public Fallback
+             * @description Version 2 only. When public visibility is refused for an entry, write it as internal with warning A020 instead of failing it.
+             */
+            public_fallback?: "internal" | null;
+            /**
+             * Maps
+             * @description Version 2 only, which is a preview. Maps built from datasets the caller can read, created or updated by key after the request's datasets. A dry run answers for the whole publish, so a layer may name a dataset the same request publishes. An apply writes a layer only once its dataset's job is complete: a layer, by dataset key or id, on a dataset the request creates, replaces or holds, or on one with a job still running, answers A052, and the map is sent again once the jobs finish.
+             */
+            maps?: components["schemas"]["ManifestMap"][] | null;
         };
         /** ManifestApplyResponse */
         ManifestApplyResponse: {
@@ -12355,6 +12885,42 @@ export interface components {
             dry_run: boolean;
             /** Results */
             results: components["schemas"]["ManifestApplyEntryResult"][];
+            /**
+             * Maps
+             * @description One result per map, in request order. Left out in version 1.
+             */
+            maps?: components["schemas"]["ManifestMapResult"][] | null;
+        };
+        /**
+         * ManifestAttribute
+         * @description Per-column text for the column named ``source_name`` in the uploaded file.
+         */
+        ManifestAttribute: {
+            /** Source Name */
+            source_name: string;
+            /** Title */
+            title?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Units */
+            units?: string | null;
+        };
+        /** ManifestAttributeUnmatchedDetail */
+        ManifestAttributeUnmatchedDetail: {
+            /** Source Names */
+            source_names: string[];
+        };
+        /**
+         * ManifestAttributeUnmatchedWarning
+         * @description Publish manifest code A092: these attribute names matched no column.
+         */
+        ManifestAttributeUnmatchedWarning: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "manifest_attribute_unmatched";
+            details: components["schemas"]["ManifestAttributeUnmatchedDetail"];
         };
         /** ManifestCatalog */
         ManifestCatalog: {
@@ -12365,6 +12931,57 @@ export interface components {
             /** Organization */
             organization?: string | null;
             contact?: components["schemas"]["ManifestContact"] | null;
+        };
+        /**
+         * ManifestClient
+         * @description The publishing client that built the manifest.
+         */
+        ManifestClient: {
+            /** Id */
+            id: string;
+            /** Version */
+            version: string;
+            /** App */
+            app?: string | null;
+            /** Project */
+            project?: string | null;
+        };
+        /**
+         * ManifestCollectionRef
+         * @description A collection by id, or by name, which apply creates when the caller may.
+         */
+        ManifestCollectionRef: {
+            /** Id */
+            id?: string | null;
+            /** Name */
+            name?: string | null;
+        };
+        /**
+         * ManifestCollectionRefusedDetail
+         * @description The collection a manifest asked for that the dataset was not added to.
+         */
+        ManifestCollectionRefusedDetail: {
+            /** Collection Id */
+            collection_id: string;
+            /**
+             * Reason
+             * @description refused: the submitter can't add datasets to the collection. busy: another change held the collection too long; publishing again may add the dataset.
+             * @default refused
+             * @enum {string}
+             */
+            reason: "refused" | "busy";
+        };
+        /**
+         * ManifestCollectionRefusedWarning
+         * @description Publish manifest code A033: the dataset was published without its collection.
+         */
+        ManifestCollectionRefusedWarning: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "manifest_collection_refused";
+            details: components["schemas"]["ManifestCollectionRefusedDetail"];
         };
         /** ManifestContact */
         ManifestContact: {
@@ -12384,12 +13001,320 @@ export interface components {
             key: string;
             /** Title */
             title: string;
+            /** @description The workflow status to set. Required in version 1 and on a version 2 create, which is refused with error A021 without it. Omitted on a version 2 update, the dataset keeps its current status, with info A022. */
+            publication?: components["schemas"]["ManifestPublication"] | null;
             /** Description */
             description?: string | null;
             /** Sources */
             sources: components["schemas"]["ManifestSource"][];
             metadata?: components["schemas"]["ManifestMetadata"] | null;
-            publication: components["schemas"]["ManifestPublication"];
+            /**
+             * Visibility
+             * @description Who can see the dataset. Version 2 only. Omitted on create the dataset is private; omitted on update the current level is kept.
+             */
+            visibility?: ("private" | "internal" | "public") | null;
+            /** @description Collection to add the dataset to. Version 2 only. Adding needs the manage_collections permission and ownership of the collection; otherwise the entry carries warning A033. */
+            collection?: components["schemas"]["ManifestCollectionRef"] | null;
+            /**
+             * Attributes
+             * @description Per-column title, description and units, by column name in the uploaded file. Version 2 only. A null field keeps the stored text; a name matching no column is warning A092.
+             */
+            attributes?: components["schemas"]["ManifestAttribute"][] | null;
+            /**
+             * Groups
+             * @description Version 2 only. Share with exactly these groups, by id from `capabilities.me.groups`; omitted keeps the current groups, and an empty list removes them all. A dataset's new data is never published while a group outside the list still has it shared: if such a group can't be removed, the entry or its job fails and the dataset keeps its data and groups. A private item with groups is restricted: its owner, admins and the groups' members read it. A group that doesn't exist, or that the caller isn't a member of (an admin may use any), is left off with warning A058 and the publish goes ahead. A publish key can't add groups to an existing private or restricted item, which is warning A056 and keeps the item's groups; an item that would then keep a group the list leaves out is refused with error A056.
+             */
+            groups?: string[] | null;
+        };
+        /**
+         * ManifestDatasetLinks
+         * @description Absolute links to a dataset, each one a route the server serves.
+         */
+        ManifestDatasetLinks: {
+            /**
+             * Page
+             * @description The dataset's page in the web app.
+             */
+            page: string;
+            /**
+             * Items
+             * @description The OGC API Features items. Null for a dataset with no items.
+             */
+            items?: string | null;
+            /**
+             * Tiles
+             * @description The vector tile URL template, with {z}, {x} and {y}. Null for a dataset with no vector tiles, and while a job is still writing the dataset (queued, running or held): read the template again once it completes. A private dataset's tiles need the caller's API key header.
+             */
+            tiles?: string | null;
+        };
+        /** ManifestGroupsLeftOffDetail */
+        ManifestGroupsLeftOffDetail: {
+            /**
+             * Group Ids
+             * @description The groups the dataset wasn't shared with.
+             */
+            group_ids: string[];
+            /**
+             * Reason
+             * @description left_off: the groups no longer exist, or the submitter may not share with them. held_back: sharing with them would let more people read the dataset than before this publish, by a publish key or after the dataset was narrowed since the apply, so it kept the groups it had. refused: the share was refused or held up, and the dataset kept the groups it had.
+             * @enum {string}
+             */
+            reason: "left_off" | "held_back" | "refused";
+        };
+        /**
+         * ManifestGroupsLeftOffWarning
+         * @description Publish manifest code A058: the dataset wasn't shared with some groups.
+         */
+        ManifestGroupsLeftOffWarning: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "manifest_groups_left_off";
+            details: components["schemas"]["ManifestGroupsLeftOffDetail"];
+        };
+        /** ManifestLossItem */
+        ManifestLossItem: {
+            /** Path */
+            path: string;
+            /** Kind */
+            kind: string;
+            /** Detail */
+            detail?: string | null;
+        };
+        /** ManifestLossReport */
+        ManifestLossReport: {
+            /** Items */
+            items?: components["schemas"]["ManifestLossItem"][];
+            /** Summary */
+            summary?: {
+                [key: string]: number;
+            };
+        };
+        /** ManifestMap */
+        ManifestMap: {
+            /**
+             * Key
+             * @description Stable map identity key, unique across the server. A key on a map the caller can't edit answers A050.
+             */
+            key: string;
+            /** Name */
+            name: string;
+            /** Description */
+            description?: string | null;
+            view?: components["schemas"]["ManifestMapView"] | null;
+            /**
+             * Basemap Style
+             * @description A basemap id from GET /capabilities.
+             */
+            basemap_style?: string | null;
+            /**
+             * Styling
+             * @description Whether a republish replaces the map's styling: its view, basemap, bookmarks and its keyed layers' paint, layout, style, labels, popup, filter, opacity, visible flag and name. `replace` always does. `keep` never does, and keeps keyed layers the manifest no longer lists. `replace_if_unedited` does unless styling it would write was edited in GeoLens since the last publish that replaced it, and answers info A070 when it keeps it. A view or basemap edit counts only when the manifest sends a `view` or `basemap_style` that would overwrite it, and a bookmarks edit only when it sends `bookmarks`. A kept layer the manifest points at another dataset moves to it and keeps its styling when that fits there: by the datasets' sharing rules, everyone who can read the new dataset can read the old one, the same geometry type (for a raster, the same DEM kind and one band under a colormap), and every column its styling and dashboard widgets read, in the type family it had and of the type each use needs. A move clears the map's thumbnail and social card image. Otherwise it takes the manifest's styling, with warning A073 naming what didn't fit. Name, description, notes, visibility and new layers are applied in every mode, and a new map takes the manifest's styling.
+             * @default replace_if_unedited
+             * @enum {string}
+             */
+            styling: "replace_if_unedited" | "replace" | "keep";
+            /**
+             * Thumbnail
+             * @description A PNG or JPEG data URI, stored as the map's thumbnail once the map is written, with the thumbnail upload's checks, when the manifest's styling is applied. A publish that keeps the styling leaves the map's thumbnail as it is unless it moves a layer to another dataset, which clears it. One the storage step refuses or can't store is warning A072, and the map stays published.
+             */
+            thumbnail?: string | null;
+            /** @description Written, one line per item, in a block at the top of the map's notes, above a `---` line. A republish replaces the leading block only when it is exactly a block some publish of this map wrote; all other text is kept whole. Left out when the styling is kept, and cut to what fits the notes limit. When the notes leave no room for the block, none is written, and an earlier publish's block is removed if the notes start with one; the rest of the notes is untouched (info A071). */
+            loss_report?: components["schemas"]["ManifestLossReport"] | null;
+            /**
+             * Visibility
+             * @description Who can see the map. Omitted on create the map is private; omitted on update the current level is kept.
+             */
+            visibility?: ("private" | "internal" | "public") | null;
+            /** Layers */
+            layers: components["schemas"]["ManifestMapLayer"][];
+            /**
+             * Bookmarks
+             * @description Named areas, in display order (max 100). Part of the map's styling: a republish that applies styling replaces the map's bookmarks with these, and an empty list removes them. Left out, the map's bookmarks are kept.
+             */
+            bookmarks?: components["schemas"]["MapBookmark"][] | null;
+            /**
+             * Groups
+             * @description Version 2 only. Share with exactly these groups, by id from `capabilities.me.groups`; omitted keeps the current groups, and an empty list removes them all. A dataset's new data is never published while a group outside the list still has it shared: if such a group can't be removed, the entry or its job fails and the dataset keeps its data and groups. A private item with groups is restricted: its owner, admins and the groups' members read it. A group that doesn't exist, or that the caller isn't a member of (an admin may use any), is left off with warning A058 and the publish goes ahead. A publish key can't add groups to an existing private or restricted item, which is warning A056 and keeps the item's groups; an item that would then keep a group the list leaves out is refused with error A056.
+             */
+            groups?: string[] | null;
+        };
+        /**
+         * ManifestMapLayer
+         * @description One map layer. Column names in its styling are the uploaded file's.
+         */
+        ManifestMapLayer: {
+            /**
+             * Key
+             * @description Stable layer identity key, unique within its map.
+             */
+            key: string;
+            /**
+             * Dataset Key
+             * @description A dataset the caller published under this key. Exactly one of dataset_key and dataset_id.
+             */
+            dataset_key?: string | null;
+            /**
+             * Dataset Id
+             * @description A dataset already in GeoLens that the caller can read.
+             */
+            dataset_id?: string | null;
+            /** Display Name */
+            display_name?: string | null;
+            /**
+             * Visible
+             * @default true
+             */
+            visible: boolean;
+            /**
+             * Opacity
+             * @default 1
+             */
+            opacity: number;
+            /** Min Zoom */
+            min_zoom?: number | null;
+            /** Max Zoom */
+            max_zoom?: number | null;
+            /**
+             * Style Config
+             * @description The builder's style description. Unknown top-level keys are dropped with info A062. A symbol's icon and its categories' icons are icon names; any other value is refused with A099.
+             */
+            style_config?: {
+                [key: string]: unknown;
+            } | null;
+            /** Paint */
+            paint?: {
+                [key: string]: unknown;
+            } | null;
+            /** Layout */
+            layout?: {
+                [key: string]: unknown;
+            } | null;
+            /** Filter */
+            filter?: unknown[] | null;
+            /**
+             * Label Config
+             * @description Text labels. Unknown keys are dropped with info A062.
+             */
+            label_config?: {
+                [key: string]: unknown;
+            } | null;
+            /** Popup Config */
+            popup_config?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Show In Legend
+             * @default true
+             */
+            show_in_legend: boolean;
+        };
+        /**
+         * ManifestMapLinks
+         * @description Absolute links to a map.
+         */
+        ManifestMapLinks: {
+            /**
+             * Viewer
+             * @description The map in the web app.
+             */
+            viewer: string;
+            /**
+             * Share
+             * @description The public map's share link, sent once, by the publish that created it. Share links are stored hashed and can't be read back, so keep it: later publishes send null, as does a publish of a map that isn't public, a dry run and a map in error. When no web app address is configured (PUBLIC_APP_URL, or a hosted tenant's own origin), no link is created, this is null, and the map answers info A074.
+             */
+            share?: string | null;
+            /**
+             * Embed
+             * @description An iframe snippet that embeds the share link, sent with `share` and null whenever it is.
+             */
+            embed?: string | null;
+        };
+        /** ManifestMapResult */
+        ManifestMapResult: {
+            /** Map Key */
+            map_key: string;
+            /**
+             * Action
+             * @description What apply did, or in a dry run would do, with the map. A map with an error message is `error`, and nothing was written for it.
+             * @enum {string}
+             */
+            action: "create" | "update" | "skip" | "error";
+            /**
+             * Map Id
+             * @description The map the key names, when the caller may edit it, or the map an apply created.
+             */
+            map_id?: string | null;
+            /** Messages */
+            messages?: components["schemas"]["ManifestMessage"][];
+            /**
+             * Visibility
+             * @description Who can see the map after the apply, or in a dry run would. Null for a map in error.
+             */
+            visibility?: string | null;
+            /**
+             * Styling
+             * @description `applied` when the manifest's styling replaced the map's, `kept` when the map kept its own. Null for a map in error.
+             */
+            styling?: ("applied" | "kept") | null;
+            /**
+             * Groups
+             * @description Names of the groups the map is shared with.
+             */
+            groups?: string[];
+            /** @description Links to the map. Null while the map doesn't exist yet. */
+            links?: components["schemas"]["ManifestMapLinks"] | null;
+            /**
+             * Removed Layers
+             * @description Keyed layers the manifest no longer lists and the caller can read, removed from the map (info A059). Their datasets stay. One on a dataset the caller can't read stays on the map.
+             */
+            removed_layers?: components["schemas"]["ManifestRemovedLayer"][];
+        };
+        /** ManifestMapView */
+        ManifestMapView: {
+            /**
+             * Center
+             * @description Longitude and latitude, WGS84.
+             */
+            center: [
+                number,
+                number
+            ];
+            /** Zoom */
+            zoom: number;
+            /**
+             * Bearing
+             * @default 0
+             */
+            bearing: number;
+            /**
+             * Pitch
+             * @default 0
+             */
+            pitch: number;
+        };
+        /** ManifestMessage */
+        ManifestMessage: {
+            /**
+             * Code
+             * @description Stable code, for example `A020`.
+             */
+            code: string;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "error" | "warning" | "info";
+            /** Message */
+            message: string;
+            /** Fix */
+            fix?: string | null;
+            /**
+             * Layer
+             * @description The map layer key the message is about. Left out otherwise.
+             */
+            layer?: string | null;
         };
         /** ManifestMetadata */
         ManifestMetadata: {
@@ -12406,6 +13331,28 @@ export interface components {
             /** Bbox */
             bbox?: number[] | null;
         };
+        /** ManifestPublicFallbackDetail */
+        ManifestPublicFallbackDetail: {
+            /**
+             * Reason
+             * @description key: a publish key can't make anything public. restriction: public visibility is restricted to admins on this server.
+             * @enum {string}
+             */
+            reason: "key" | "restriction";
+        };
+        /**
+         * ManifestPublicFallbackWarning
+         * @description Publish manifest code A020: public was refused when the job ran, so
+         *     the dataset was shared with the organization instead.
+         */
+        ManifestPublicFallbackWarning: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "manifest_public_fallback";
+            details: components["schemas"]["ManifestPublicFallbackDetail"];
+        };
         /** ManifestPublication */
         ManifestPublication: {
             /**
@@ -12413,6 +13360,30 @@ export interface components {
              * @description Publication intent. Deliberately not pinned to an enum: the values come from the workflow extension's status_order(), so an overlay may define its own, and apply validates against the live extension. Community default order: draft, ready, internal, published.
              */
             intent: string;
+        };
+        /** ManifestRemovedLayer */
+        ManifestRemovedLayer: {
+            /**
+             * Key
+             * @description The removed layer's key.
+             */
+            key: string;
+            /**
+             * Dataset Id
+             * Format: uuid
+             * @description Its dataset, which stays on the server.
+             */
+            dataset_id: string;
+            /**
+             * Layer Id
+             * @description The removed layer's id, which no longer names a layer.
+             */
+            layer_id?: string | null;
+            /**
+             * Link
+             * @description The dataset's page in the web app, to delete it there.
+             */
+            link?: string | null;
         };
         /** ManifestSource */
         ManifestSource: {
@@ -12424,7 +13395,7 @@ export interface components {
             type: "vector" | "raster_cog";
             /**
              * Uri
-             * @description Relative path (no `..` traversal), HTTP(S) URL, or s3:// storage URI.
+             * @description Relative path (no `..` traversal), HTTP(S) URL, s3:// storage URI, or, in manifest_version 2, `upload:<job_id>` naming a pending upload the caller made.
              */
             uri: string;
             /** Title */
@@ -12438,6 +13409,27 @@ export interface components {
             /** Checksum */
             checksum?: string | null;
         };
+        /** ManifestWideningKeptDetail */
+        ManifestWideningKeptDetail: {
+            /**
+             * Visibility
+             * @description The wider level the entry asked for.
+             */
+            visibility: string;
+        };
+        /**
+         * ManifestWideningKeptWarning
+         * @description Publish manifest code A056: a publish key can't widen the dataset, so
+         *     it kept its level.
+         */
+        ManifestWideningKeptWarning: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "manifest_widening_kept";
+            details: components["schemas"]["ManifestWideningKeptDetail"];
+        };
         /** MapAccessResponse */
         MapAccessResponse: {
             /**
@@ -12450,6 +13442,29 @@ export interface components {
              * @description True when the current request may open the map builder
              */
             can_edit: boolean;
+        };
+        /** MapBookmark */
+        MapBookmark: {
+            /**
+             * Name
+             * @description Bookmark name
+             */
+            name: string;
+            /**
+             * Extent
+             * @description [west, south, east, north] in EPSG:4326. A west greater than east means the area crosses the antimeridian.
+             */
+            extent: number[];
+            /**
+             * Bearing
+             * @description Map rotation in degrees
+             */
+            bearing?: number | null;
+            /**
+             * Pitch
+             * @description Map tilt in degrees (0-85)
+             */
+            pitch?: number | null;
         };
         /** MapCreate */
         MapCreate: {
@@ -12474,6 +13489,11 @@ export interface components {
             terrain_config?: components["schemas"]["TerrainConfig"] | null;
             /** @description Curated map-level basemap appearance preferences */
             basemap_config?: components["schemas"]["BasemapConfig"] | null;
+            /**
+             * Bookmarks
+             * @description Named areas, in display order (max 100)
+             */
+            bookmarks?: components["schemas"]["MapBookmark"][] | null;
         };
         /** MapDefaultsResponse */
         MapDefaultsResponse: {
@@ -12677,6 +13697,11 @@ export interface components {
              * @default false
              */
             fallback_full_replace: boolean;
+            /**
+             * Expected Updated At
+             * @description The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.
+             */
+            expected_updated_at?: string | null;
         };
         /** MapLayerInput */
         MapLayerInput: {
@@ -12692,10 +13717,9 @@ export interface components {
             dataset_id: string;
             /**
              * Sort Order
-             * @description Draw order (lower draws first)
-             * @default 0
+             * @description Draw order; 0 draws on top. When omitted, a new layer is added after the map's other layers and a full save uses the layer's position in the submitted list.
              */
-            sort_order: number;
+            sort_order?: number | null;
             /**
              * Visible
              * @default true
@@ -12742,7 +13766,7 @@ export interface components {
             popup_config?: components["schemas"]["PopupConfig"] | null;
             /**
              * Style Config
-             * @description Data-driven and builder UI style configuration. Accepted top-level keys: breaks, builder, categories, classCount, colorLabel, colors, column, heatmapPaint, legendLabel, method, mode, ramp, render_mode, reversed, savedCirclePaint, sizeLabel, sizeRange, sizes, symbol, target; other top-level keys are dropped when the map is exported as a MapLibre style. Builder-only state lives under builder, whose interpreted keys are arrow_color, arrow_size, arrow_spacing, cluster_color, cluster_color_ramp, cluster_max_zoom, cluster_radius, cluster_show_counts, cluster_text_color, cluster_text_size, colormap, extrusion_min_zoom, extrusion_opacity, fill_color_saved, fill_disabled, fill_opacity_saved, folder_group_expanded, folder_group_id, folder_group_name, heatmap_ramp, heatmap_reversed, heatmap_weight_column, height_column, height_scale, hypso_enabled, hypso_ramp, hypso_reversed, lineGradient, outline_color, outline_width, outline_width_saved, pmax, pmin, sigma, stretch, stroke_disabled, symbol. Other builder keys are stored and exported unchanged but have no effect. legendLabel replaces the layer's name in the legend and layer list; colorLabel and sizeLabel replace the column name in the title of the color and size legend sections. See https://docs.getgeolens.com/guides/api/publishing-from-desktop-gis/
+             * @description Data-driven and builder UI style configuration. Accepted top-level keys: breaks, builder, categories, classCount, colorLabel, colors, column, heatmapPaint, legendLabel, method, mode, nullColor, ramp, render_mode, reversed, savedCirclePaint, sizeLabel, sizeRange, sizes, symbol, target; other top-level keys are dropped when the map is exported as a MapLibre style. Builder-only state lives under builder, whose interpreted keys are arrow_color, arrow_size, arrow_spacing, cluster_color, cluster_color_ramp, cluster_max_zoom, cluster_radius, cluster_show_counts, cluster_text_color, cluster_text_size, colormap, extrusion_min_zoom, extrusion_opacity, fill_color_saved, fill_disabled, fill_opacity_saved, folder_group_expanded, folder_group_id, folder_group_name, heatmap_ramp, heatmap_reversed, heatmap_weight_column, height_column, height_scale, hypso_enabled, hypso_ramp, hypso_reversed, lineGradient, outline_color, outline_width, outline_width_saved, pmax, pmin, sigma, stretch, stroke_disabled, symbol. Other builder keys are stored and exported unchanged but have no effect. legendLabel replaces the layer's name in the legend and layer list; colorLabel and sizeLabel replace the column name in the title of the color and size legend sections. See https://docs.getgeolens.com/guides/api/publishing-from-desktop-gis/
              */
             style_config?: {
                 [key: string]: unknown;
@@ -12966,6 +13990,8 @@ export interface components {
             basemap_config?: components["schemas"]["BasemapConfig"] | null;
             terrain_config?: components["schemas"]["TerrainConfig"] | null;
             dashboard_config?: components["schemas"]["DashboardConfig"] | null;
+            /** Bookmarks */
+            bookmarks?: components["schemas"]["MapBookmark"][];
             visibility: components["schemas"]["MapVisibility"];
             /** Thumbnail Url */
             thumbnail_url?: string | null;
@@ -13248,11 +14274,16 @@ export interface components {
             terrain_config?: components["schemas"]["TerrainConfig"] | null;
             /** @description The dashboard. Omit to keep it; null removes the widgets you see. */
             dashboard_config?: components["schemas"]["DashboardConfigInput"] | null;
+            /**
+             * Bookmarks
+             * @description Named areas, in display order (max 100). Omit to keep them; null or an empty list removes them.
+             */
+            bookmarks?: components["schemas"]["MapBookmark"][] | null;
             /** @description private, internal, public or restricted. A map shared with groups is restricted when it would otherwise be private, so private keeps it restricted; restricted needs at least one group. */
             visibility?: components["schemas"]["MapVisibility"] | null;
             /**
              * Layers
-             * @description Full replacement layer list (max 200 layers)
+             * @description Full replacement layer list (max 200 layers, counting the hidden layers the save keeps). Every stored layer the caller can read when the update runs and doesn't name is deleted, including one that became readable after the caller last read the map; layers hidden from the caller are kept. PATCH /maps/{map_id}/layers changes only the layers it names and deletes only the ids in `removed`.
              */
             layers?: components["schemas"]["MapLayerInput"][] | null;
             /**
@@ -14184,6 +15215,11 @@ export interface components {
         OgImageUploadRequest: {
             /** Data Uri */
             data_uri: string;
+            /**
+             * Expected Updated At
+             * @description The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.
+             */
+            expected_updated_at?: string | null;
         };
         /** PermissionsResponse */
         PermissionsResponse: {
@@ -14247,15 +15283,20 @@ export interface components {
              */
             scope: "layer" | "view";
             /**
+             * Filter
+             * @description Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.
+             */
+            filter?: unknown[] | null;
+            /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             type: "pie_chart";
             /**
              * V
-             * @constant
+             * @enum {integer}
              */
-            v: 1;
+            v: 1 | 2;
             config: components["schemas"]["PieChartConfig"];
         };
         /**
@@ -14465,6 +15506,12 @@ export interface components {
              */
             crs: number | null;
             /**
+             * Crs Unresolved
+             * @description True when the file declares a CRS that could not be resolved to an EPSG code, such as a link that was not followed or a name that is not known. crs is then null, and the import needs srid_override.
+             * @default false
+             */
+            crs_unresolved: boolean;
+            /**
              * Geometry Type
              * @description Detected geometry type (Point, LineString, Polygon, MultiPolygon, etc.), or null for non-spatial data.
              */
@@ -14583,6 +15630,23 @@ export interface components {
             detail: string | {
                 [key: string]: unknown;
             } | unknown[];
+            /**
+             * Code
+             * @description A machine-readable code for the problem, on the errors that carry one, such as `catalog_lock_conflict` on a 409 for a row another request holds. Absent otherwise.
+             */
+            code?: string;
+            /**
+             * Action
+             * @description The refused change, on a `dataset_in_shared_maps` 422: `unpublish`, `restrict_visibility` or `delete`. Absent otherwise.
+             */
+            action?: string;
+            /**
+             * Shared Maps
+             * @description The shared maps behind a `dataset_in_shared_maps` 422, as `{"id", "name"}` pairs. Absent otherwise.
+             */
+            shared_maps?: {
+                [key: string]: string;
+            }[];
         };
         /** ProviderHealth */
         ProviderHealth: {
@@ -15103,7 +16167,7 @@ export interface components {
              * Expected Origin Kind
              * @description The dataset origin the client saw when it staged this replacement. When set, the commit is refused with 409 `origin_changed` if the dataset's origin no longer matches, so a service, STAC or registered-table binding established after the upload is not silently rebound to an upload. A client may omit the field to skip this concurrency check.
              */
-            expected_origin_kind?: ("upload" | "postgis" | "service" | "stac" | "created") | null;
+            expected_origin_kind?: ("upload" | "postgis" | "service" | "stac" | "created" | "database") | null;
             /**
              * Token
              * @description Deprecated: use the auth object with method bearer.
@@ -15186,6 +16250,18 @@ export interface components {
              * @description Fingerprint of the reviewed changes. Send it as the commit's `review_fingerprint` once a person has seen them; null when nothing needs review.
              */
             review_fingerprint?: string | null;
+            /**
+             * Crs Unresolved
+             * @description True when the file declares a CRS that could not be resolved to an EPSG code, such as a link that was not followed or a name that is not known. crs is then null, and the commit needs srid_override.
+             * @default false
+             */
+            crs_unresolved: boolean;
+            /**
+             * Crs Required
+             * @description True when the commit is refused as missing_crs_reupload unless it sends srid_override: the file has geometry, no CRS GeoLens could read, and a format that does not default to EPSG:4326.
+             * @default false
+             */
+            crs_required: boolean;
         };
         /** ReuploadResponse */
         ReuploadResponse: {
@@ -15967,6 +17043,8 @@ export interface components {
             basemap_config?: components["schemas"]["BasemapConfig"] | null;
             terrain_config?: components["schemas"]["TerrainConfig"] | null;
             dashboard_config?: components["schemas"]["DashboardConfig"] | null;
+            /** Bookmarks */
+            bookmarks?: components["schemas"]["MapBookmark"][];
             /**
              * Has Non Public Layers
              * @default false
@@ -16771,6 +17849,13 @@ export interface components {
              * @description HTTP method to use (defaults to GET).
              */
             method?: string | null;
+            /**
+             * Body
+             * @description JSON request body to send when following a POST link.
+             */
+            body?: {
+                [key: string]: unknown;
+            } | null;
         };
         /**
          * StacNextPage
@@ -17558,15 +18643,20 @@ export interface components {
              */
             scope: "layer" | "view";
             /**
+             * Filter
+             * @description Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.
+             */
+            filter?: unknown[] | null;
+            /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             type: "table";
             /**
              * V
-             * @constant
+             * @enum {integer}
              */
-            v: 1;
+            v: 1 | 2;
             config: components["schemas"]["TableConfig"];
         };
         /** TerrainConfig */
@@ -17608,6 +18698,11 @@ export interface components {
         ThumbnailUploadRequest: {
             /** Data Uri */
             data_uri: string;
+            /**
+             * Expected Updated At
+             * @description The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.
+             */
+            expected_updated_at?: string | null;
         };
         /** TileConfigResponse */
         TileConfigResponse: {
@@ -17841,7 +18936,7 @@ export interface components {
             allowed_extensions: string;
             /**
              * Remaining Dataset Quota
-             * @description Datasets the caller may still create before hitting the per-user count cap, or null when no count cap is configured (unlimited). Advisory UX hint only — the cap is enforced server-side at upload.
+             * @description Datasets the caller may still create before hitting the per-user count cap, or null when no count cap is configured (unlimited). Advisory UX hint only — the cap is enforced server-side when a dataset is created.
              */
             remaining_dataset_quota?: number | null;
         };
@@ -17986,6 +19081,12 @@ export interface components {
              * @description Whether an administrator can set a local password for this account. True for local accounts even when an identity provider is also linked.
              */
             can_reset_password: boolean;
+            /**
+             * Must Change Password
+             * @description Whether the user must change their password before anything else. Until they do, every other authenticated request answers 403 with code password_change_required.
+             * @default false
+             */
+            must_change_password: boolean;
             /** @description Per-user storage quota usage. Populated only on admin list responses; None when the caller did not load usage (e.g. /auth/me, single-user GET). */
             quota_usage?: components["schemas"]["UserQuotaUsage"] | null;
         };
@@ -18073,6 +19174,12 @@ export interface components {
              * @default 10
              */
             limit: number;
+            /**
+             * Blank Text As Null
+             * @description Count a text column's empty strings with its NULLs, as one `null` key, before the groups are limited. Whitespace-only text keeps its own key.
+             * @default false
+             */
+            blank_text_as_null: boolean;
         };
         /** ValueCountsResponse */
         ValueCountsResponse: {
@@ -18360,6 +19467,29 @@ export interface components {
             active_generation?: components["schemas"]["VrtActiveGeneration"] | null;
             /** Source Health */
             source_health: components["schemas"]["VrtSourceHealth"][];
+        };
+        /**
+         * ZmDroppedDetail
+         * @description How many source features had Z or M values that the copy doesn't keep.
+         *
+         *     Z and M are dropped when the source mixes dimensions or holds curves that
+         *     lose them when linearized, and M alone when measured features cross the
+         *     Web Mercator latitude limit; X and Y are unchanged. The count is taken on
+         *     the source just before and after the copy, so a row written during the
+         *     copy can be counted.
+         */
+        ZmDroppedDetail: {
+            /** Features */
+            features: number;
+        };
+        /** ZmDroppedWarning */
+        ZmDroppedWarning: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "zm_dropped";
+            details: components["schemas"]["ZmDroppedDetail"];
         };
     };
     responses: never;
@@ -26105,7 +27235,7 @@ export interface operations {
     collection_items_collections_datasets_items_get: {
         parameters: {
             query?: {
-                /** @description Public OGC resource types as repeated or comma-separated values (for example, type=dataset,collection) */
+                /** @description Public OGC resource types as repeated or comma-separated values. Only type=dataset is listed; other types return no records. */
                 type?: string[];
                 /** @description Record IDs as repeated or comma-separated UUID values */
                 ids?: string[];
@@ -26580,12 +27710,16 @@ export interface operations {
     get_collection_items_collections__dataset_id__items_get: {
         parameters: {
             query?: {
-                /** @description Page size for bulk GeoJSON export. The maximum is an admin-configurable ceiling (default 1000; Network settings tab, `ogc_items_max_page_size`) rather than the 200 used by offset-paged list endpoints, because this route pages via the constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-response-1(C) a value above the ceiling is clamped to it, not rejected. */
+                /** @description Page size for bulk GeoJSON export. The maximum is an admin-configurable ceiling (default 5000; Network settings tab, `ogc_items_max_page_size`) rather than the 200 used by offset-paged list endpoints, because this route pages via the constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-response-1(C) a value above the ceiling is clamped to it, not rejected. */
                 limit?: number;
                 /** @description Legacy offset-based pagination. Prefer `after_gid` keyset cursor (via the `next` link) — offset is retained for backward compatibility but is O(N) at high values. */
                 offset?: number;
-                /** @description Keyset cursor: returns features with gid > after_gid. The preferred pagination path; use the rel=next link for follow-up pages. */
+                /** @description Alias of `offset`, the name ArcGIS clients send. When both are given, a non-zero `offset` must equal it. */
+                startindex?: number | null;
+                /** @description Keyset cursor: returns features with gid > after_gid. The preferred pagination path; use the rel=next link for follow-up pages. Not accepted with `sortby`, whose pages use `offset`. */
                 after_gid?: number | null;
+                /** @description Comma-separated properties to order the features by, each ascending or prefixed with `-` for descending. A leading `+` or space reads as ascending, so an unencoded `+` works. The sortable properties are `id`, the feature id, and the collection's queryables other than geometry; a queryable named `id` takes its place, while an `id` property that isn't queryable, such as a JSON column, leaves `id` sorting by the feature id. Any other name is refused with 400. Features with equal keys are ordered by id, NULLs sort last in both directions, and pages link by `offset`. A collection whose source isn't a table with a unique feature id, such as a registered view or materialized view, refuses `sortby` with 400. Deprecated: until 2027-03-05, on a collection whose table has a column named `sortby` this parameter still filters that column for equality and doesn't sort. Filter it with CQL2 instead: `filter=sortby = 'value'` for text, `filter=sortby = 42` for a number. */
+                sortby?: string | null;
                 /** @description Bounding box: minx,miny,maxx,maxy */
                 bbox?: string | null;
                 /** @description OGC datetime interval: instant, start/end, ../end, start/.. */
@@ -30537,6 +31671,8 @@ export interface operations {
                 bbox?: string | null;
                 /** @description Attribute filter expression, e.g. pop > 1000 */
                 where?: string | null;
+                /** @description CSV only: add WGS 84 longitude and latitude columns after the geometry, filled for a point or a one-point multipoint and empty otherwise. Ignored for other formats, for layers that are not point or multipoint, and for a dataset that already has a longitude or latitude column. */
+                xy?: boolean;
             };
             header?: never;
             path: {
@@ -30555,6 +31691,8 @@ export interface operations {
                     "application/geopackage+sqlite3": string;
                     "application/vnd.apache.parquet": string;
                     "application/vnd.flatgeobuf": string;
+                    "application/vnd.google-earth.kml+xml": string;
+                    "application/vnd.google-earth.kmz": string;
                     "application/vnd.pmtiles": string;
                     "application/zip": string;
                     "text/csv": string;
@@ -30569,6 +31707,8 @@ export interface operations {
                     "application/geopackage+sqlite3": string;
                     "application/vnd.apache.parquet": string;
                     "application/vnd.flatgeobuf": string;
+                    "application/vnd.google-earth.kml+xml": string;
+                    "application/vnd.google-earth.kmz": string;
                     "application/vnd.pmtiles": string;
                     "application/zip": string;
                     "text/csv": string;
@@ -39691,6 +40831,162 @@ export interface operations {
             };
         };
     };
+    get_prefixed_sprite_index_endpoint_maps_sprites_geolens_prefixed_json_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: {
+                            [key: string]: number | boolean;
+                        };
+                    };
+                };
+            };
+            /** @description Bad request — invalid query parameters or payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Too many requests — retry after the advertised interval */
+            429: {
+                headers: {
+                    /** @description Seconds until the request may be retried */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Service unavailable — the database could not serve the request */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+        };
+    };
+    get_geolens_sprite_png_endpoint_maps_sprites_geolens_prefixed_png_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The sprite sheet */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": string;
+                };
+            };
+            /** @description Bad request — invalid query parameters or payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Too many requests — retry after the advertised interval */
+            429: {
+                headers: {
+                    /** @description Seconds until the request may be retried */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Service unavailable — the database could not serve the request */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+        };
+    };
     get_geolens_sprite_index_endpoint_maps_sprites_geolens_json_get: {
         parameters: {
             query?: never;
@@ -40973,7 +42269,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetail"];
                 };
             };
-            /** @description Layers some new groups can't read (`detail.code` `layers_hidden_from_groups`), or another change to the map holding its lock (no `detail.code`); branch on `detail.code`. */
+            /** @description Layers some new groups can't read (`detail.code` `layers_hidden_from_groups`), or another change to the map holding its lock (no `detail.code`; top-level `code` `catalog_lock_conflict`); branch on the codes. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -41132,7 +42428,10 @@ export interface operations {
     };
     add_layer_endpoint_maps__map_id__layers_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally. */
+                expected_updated_at?: string | null;
+            };
             header?: never;
             path: {
                 map_id: string;
@@ -41148,6 +42447,8 @@ export interface operations {
             /** @description Successful Response */
             201: {
                 headers: {
+                    /** @description The map's `updated_at` after the add, to send as `expected_updated_at` with the next write. */
+                    "X-GeoLens-Map-Updated-At"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -41459,7 +42760,10 @@ export interface operations {
     };
     remove_layer_endpoint_maps__map_id__layers__layer_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally. */
+                expected_updated_at?: string | null;
+            };
             header?: never;
             path: {
                 map_id: string;
@@ -41472,6 +42776,8 @@ export interface operations {
             /** @description Successful Response */
             204: {
                 headers: {
+                    /** @description The map's `updated_at` after the removal, to send as `expected_updated_at` with the next write. */
+                    "X-GeoLens-Map-Updated-At"?: string;
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -42316,7 +43622,10 @@ export interface operations {
     };
     export_map_style_endpoint_maps__map_id__style_json_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description `url` writes `sprite` as a plain URL string naming a sprite whose entries keep the `geolens:` prefix, for clients that read only the Mapbox style spec's string form, such as Esri's vector tile layer. Omit it for the MapLibre array form. */
+                sprite?: "url" | null;
+            };
             header?: never;
             path: {
                 map_id: string;
@@ -42325,7 +43634,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description A complete MapLibre style document for the saved map. Its shape is governed by the MapLibre Style Specification (https://maplibre.org/maplibre-style-spec/) and is not mirrored field-by-field in this contract. One guarantee beyond the spec: `sprite` is always emitted in the array form `[{id, url}]`, which POST /maps/import also accepts, so exported documents round-trip. */
+            /** @description A complete MapLibre style document for the saved map. Its shape is governed by the MapLibre Style Specification (https://maplibre.org/maplibre-style-spec/) and is not mirrored field-by-field in this contract. One guarantee beyond the spec: `sprite` is emitted in the array form `[{id, url}]` and GeoLens icon names carry the `geolens:` prefix. With `sprite=url`, `sprite` is instead the URL string of /maps/sprites/geolens-prefixed, whose entries carry the same prefix, and nothing else changes. POST /maps/import accepts both, so exported documents round-trip. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -45315,6 +46624,240 @@ export interface operations {
             };
         };
     };
+    import_database_table_services_databases__connection__imports__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connection name. */
+                connection: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatabaseImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseImportResponse"];
+                };
+            };
+            /** @description Bad request — invalid payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid credentials */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Forbidden — caller lacks write access */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Conflict — resource state prevents the operation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Too many requests — retry after the advertised interval */
+            429: {
+                headers: {
+                    /** @description Seconds until the request may be retried */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Bad gateway — an upstream provider failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Service unavailable — the database could not serve the request */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+        };
+    };
+    list_database_tables_services_databases__connection__tables__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connection name. */
+                connection: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseTableListResponse"];
+                };
+            };
+            /** @description Bad request — invalid payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid credentials */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Forbidden — caller lacks write access */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Conflict — resource state prevents the operation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Too many requests — retry after the advertised interval */
+            429: {
+                headers: {
+                    /** @description Seconds until the request may be retried */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Bad gateway — an upstream provider failed */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Service unavailable — the database could not serve the request */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+        };
+    };
     preview_service_layer_services_preview__post: {
         parameters: {
             query?: never;
@@ -45404,6 +46947,15 @@ export interface operations {
             };
             /** @description Internal server error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetail"];
+                };
+            };
+            /** @description Bad gateway — an upstream provider failed */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

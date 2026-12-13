@@ -46,7 +46,7 @@ async def test_anonymous_gets_no_upload_or_me(client: AsyncClient):
     assert set(body) == ANONYMOUS_FIELDS
     assert body["upload"] is None
     assert body["me"] is None
-    assert body["publish_contract"] == 1
+    assert body["publish_contract"] == 2
     assert body["server"]["edition"] == "community"
     assert "app_signin" not in body["auth"]
     assert body["status_order"] == ["draft", "ready", "internal", "published"]
@@ -131,3 +131,13 @@ async def test_rate_limits_come_from_the_stored_configuration(
     monkeypatch.setattr(router_capabilities.LOGIN_RATE_LIMIT, "get", _login)
     limits = (await client.get("/capabilities/")).json()["rate_limits"]
     assert limits == {"global_per_second": 17, "login_per_minute": 3}
+
+
+def test_me_permissions_description_says_key_scope_can_narrow_them():
+    """The published description tells a client to check key.scope too."""
+    from app.modules.settings.router_capabilities import CapabilitiesMe
+
+    description = CapabilitiesMe.model_json_schema()["properties"]["permissions"][
+        "description"
+    ]
+    assert "account" in description and "key.scope" in description

@@ -1,11 +1,68 @@
 import { Fragment, memo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
-import { breakLabel } from '@/lib/legend-utils';
+import { breakLabel, formatBreakValue } from '@/lib/legend-utils';
 import { patternPreviewStyle } from '@/lib/fill-pattern-preview';
+import { lineStrokeParts } from './line-dash';
 import { rampGradient } from './legend-facts';
 import type { LegendClasses, LegendRamp, LegendSwatch } from './legend-facts';
 
+// Swatch colours are data, so forced colors must not repaint them; the edge keeps
+// a swatch visible against the system background. In dark mode a faint edge keeps
+// a very dark class colour from vanishing into the legend.
+export const KEEP_DATA_COLOR = 'forced-color-adjust-none';
+const DARK_DOT_EDGE = 'dark:not-forced-colors:stroke-white/25 dark:not-forced-colors:[stroke-width:1]';
+export const FORCED_EDGE = 'forced-colors:outline forced-colors:outline-1 forced-colors:outline-[CanvasText]';
+// Dark-mode edge only outside forced colours, where the system edge must win.
+export const SWATCH_EDGE = `dark:not-forced-colors:outline-1 dark:not-forced-colors:outline-white/25 ${FORCED_EDGE}`;
+// Underlays are drawn first and only shown in forced colors: a system-coloured
+// halo behind a glyph keeps it visible whatever data colour it carries.
+export const UNDERLAY = 'hidden forced-colors:block';
+// Drawn over a line's underlay at the foreground's width, so a translucent
+// stroke blends against the background, not the halo.
+export const KNOCKOUT = `${UNDERLAY} stroke-[Canvas]`;
+
+/**
+ * An exterior ring just outside the fill and any authored stroke, so a hollow or
+ * translucent glyph stays hollow. The svg lets it overflow rather than clip.
+ */
+function HaloRing({ cx, cy, r, s }: { cx: number; cy: number; r: number; s?: LegendSwatch | null }) {
+  // A zero radius draws nothing, so it gets no halo either.
+  if (r <= 0) return null;
+  return (
+    <circle
+      cx={cx} cy={cy} r={r + (s?.stroke?.width ?? 0) / 2 + 1}
+      fill="none" strokeWidth={HALO_STROKE}
+      className={`${UNDERLAY} stroke-[CanvasText]`}
+    />
+  );
+}
+const HALO_SVG = 'forced-colors:overflow-visible';
+const HALO_FIT_VAR = '--halo-fit';
+// Scales glyph and halo together about the cell centre in forced colors only.
+const FIT_HALO = 'forced-colors:[transform:scale(var(--halo-fit))]';
+const HALO_STROKE = 1.5;
+const RADIUS_CELL_HALF = 12;
+
+/** A class radius scaled with its list so the largest fits the cell and the classes stay distinct. */
+function radiusInCell(size: number | undefined, items: LegendClasses['items']): number {
+  const largest = Math.max(0, ...items.map((item) => item.size ?? 0));
+  const r = size ?? 0;
+  if (largest <= RADIUS_CELL_HALF || r <= 0) return r;
+  // Floored so an extreme ratio still draws the smaller classes.
+  return Math.max(1, (r / largest) * RADIUS_CELL_HALF);
+}
+
+/**
+ * One scale for a whole radius-class list, set by its largest class, so the
+ * largest halo fits its 24 px cell and the classes keep their relative sizes.
+ */
+function haloFit(items: LegendClasses['items'], s?: LegendSwatch | null): number {
+  const largest = Math.max(0, ...items.map((item) => radiusInCell(item.size, items)));
+  if (largest <= 0) return 1;
+  const outer = largest + (s?.stroke?.width ?? 0) / 2 + 1 + HALO_STROKE / 2;
+  return Math.min(1, RADIUS_CELL_HALF / outer);
+}
 
 /**
  * Element-level opacity for the LAYER opacity only. Each renderer applies
@@ -19,7 +76,10 @@ function swatchOpacityStyle(s?: LegendSwatch | null): React.CSSProperties | unde
 
 /** SVG stroke attributes for a swatch's ring: none when the layer draws no stroke. */
 function ringProps(s?: LegendSwatch | null) {
-  return s?.stroke ? { stroke: s.stroke.color, strokeWidth: s.stroke.width } : { strokeWidth: 0 };
+  // CSS stroke-width beats the attribute, so a ring-less dot gets a faint dark-mode edge.
+  return s?.stroke
+    ? { stroke: s.stroke.color, strokeWidth: s.stroke.width }
+    : { strokeWidth: 0, className: DARK_DOT_EDGE };
 }
 
 
@@ -35,7 +95,8 @@ export function GeometrySwatch({ geometryType, color, style: s }: GeometrySwatch
 
   if (gt.includes('POINT')) {
     return (
-      <svg width="14" height="14" viewBox="0 0 14 14" className="shrink-0" style={opacityStyle} aria-hidden="true">
+      <svg width="14" height="14" viewBox="0 0 14 14" className={`shrink-0 ${KEEP_DATA_COLOR} ${HALO_SVG}`} style={opacityStyle} aria-hidden="true">
+        <HaloRing cx={7} cy={7} r={5} s={s} />
         <circle
           cx="7" cy="7" r="5"
           fill={color}
@@ -47,15 +108,23 @@ export function GeometrySwatch({ geometryType, color, style: s }: GeometrySwatch
   }
 
   if (gt.includes('LINE')) {
+    const parts = lineStrokeParts(s?.dash ?? undefined, 2.5);
     return (
-      <svg width="14" height="14" viewBox="0 0 14 14" className="shrink-0" style={opacityStyle} aria-hidden="true">
-        <line
-          x1="1" y1="7" x2="13" y2="7"
-          stroke={color}
-          strokeOpacity={s?.fillOpacity}
-          strokeWidth={2.5}
-          strokeLinecap="round"
-        />
+      <svg width="14" height="14" viewBox="0 0 14 14" className={`shrink-0 ${KEEP_DATA_COLOR}`} style={opacityStyle} aria-hidden="true">
+        {parts.map((part, i) => (
+          <line key={`u${i}`} x1="1" y1="7" x2="13" y2="7" strokeWidth={4.5 * part.scale} strokeLinecap={part.cap} strokeDasharray={part.array} strokeDashoffset={part.offset} className={`${UNDERLAY} stroke-[CanvasText]`} />
+        ))}
+        {parts.map((part, i) => (
+          <line key={`k${i}`} x1="1" y1="7" x2="13" y2="7" strokeWidth={2.5 * part.scale} strokeLinecap={part.cap} strokeDasharray={part.array} strokeDashoffset={part.offset} className={KNOCKOUT} />
+        ))}
+        {parts.map((part, i) => (
+          <line
+            key={`f${i}`} x1="1" y1="7" x2="13" y2="7" stroke={color} strokeOpacity={s?.fillOpacity}
+            strokeWidth={2.5} strokeLinecap={part.cap} strokeDasharray={part.array} strokeDashoffset={part.offset}
+            className={part.scale < 1 ? 'forced-colors:[stroke-width:var(--dot-width)]' : undefined}
+            style={part.scale < 1 ? ({ '--dot-width': 2.5 * part.scale } as React.CSSProperties) : undefined}
+          />
+        ))}
       </svg>
     );
   }
@@ -79,7 +148,7 @@ export function GeometrySwatch({ geometryType, color, style: s }: GeometrySwatch
   }
   return (
     <div
-      className={cn('relative w-3.5 h-3.5 rounded-sm shrink-0 overflow-hidden', stroke && 'border')}
+      className={cn('relative w-3.5 h-3.5 rounded-sm shrink-0 overflow-hidden', KEEP_DATA_COLOR, stroke ? FORCED_EDGE : SWATCH_EDGE, stroke && 'border')}
       style={{
         ...(stroke ? { borderColor: stroke.color, borderWidth: stroke.width } : {}),
         ...opacityStyle,
@@ -95,6 +164,7 @@ export function GeometrySwatch({ geometryType, color, style: s }: GeometrySwatch
 interface ClassListProps {
   items: LegendClasses['items'];
   breaks: number[];
+  stops?: number[];
   geometryType?: string | null;
   style?: LegendSwatch | null;
   /** The label of the class every other value falls in. */
@@ -118,23 +188,34 @@ function ColorClassList({ items, breaks, geometryType, style: s, otherLabel }: C
   );
 }
 
+/** A size item's label: the value a continuous size draws it at, else its class range. */
+function sizeLabel(i: number, breaks: number[], stops?: number[]): string {
+  return stops ? formatBreakValue(stops[i]) : breakLabel(i, breaks);
+}
+
 /** Radius classes as circles of each class's size. */
-function RadiusClassList({ items, breaks, style: s }: ClassListProps) {
+function RadiusClassList({ items, breaks, stops, style: s }: ClassListProps) {
   const opacityStyle = swatchOpacityStyle(s);
+  const fit = haloFit(items, s);
   return (
     <ul className="space-y-0.5">
       {items.map((item, i) => (
         <li key={i} className="flex items-center gap-1.5">
-          <svg viewBox="0 0 24 24" width="24" height="24" className="shrink-0" style={opacityStyle}>
+          <svg
+            viewBox="0 0 24 24" width="24" height="24"
+            className={`shrink-0 ${KEEP_DATA_COLOR} ${HALO_SVG} ${FIT_HALO}`}
+            style={{ ...opacityStyle, [HALO_FIT_VAR]: fit } as React.CSSProperties}
+          >
+            <HaloRing cx={12} cy={12} r={radiusInCell(item.size, items)} s={s} />
             <circle
               cx="12" cy="12"
-              r={Math.min(item.size ?? 0, 12)}
+              r={radiusInCell(item.size, items)}
               fill={item.color}
               fillOpacity={s?.fillOpacity}
               {...ringProps(s)}
             />
           </svg>
-          <span className="text-muted-foreground min-w-0 break-words" title={breakLabel(i, breaks)}>{breakLabel(i, breaks)}</span>
+          <span className="text-muted-foreground min-w-0 break-words" title={sizeLabel(i, breaks, stops)}>{sizeLabel(i, breaks, stops)}</span>
         </li>
       ))}
     </ul>
@@ -142,16 +223,22 @@ function RadiusClassList({ items, breaks, style: s }: ClassListProps) {
 }
 
 /** Width classes as lines of each class's width. */
-function WidthClassList({ items, breaks, style: s }: ClassListProps) {
+function WidthClassList({ items, breaks, stops, style: s }: ClassListProps) {
   const opacityStyle = swatchOpacityStyle(s);
   return (
     <ul className="space-y-0.5">
       {items.map((item, i) => (
         <li key={i} className="flex items-center gap-1.5">
-          <svg width="24" height="16" className="shrink-0" style={opacityStyle}>
+          <svg width="24" height="16" className={`shrink-0 ${KEEP_DATA_COLOR}`} style={opacityStyle}>
+            {(item.size ?? 0) > 0 && (
+              <>
+                <line x1="0" y1="8" x2="24" y2="8" strokeWidth={Math.min(item.size ?? 0, 8) + 3} strokeLinecap="round" className={`${UNDERLAY} stroke-[CanvasText]`} />
+                <line x1="0" y1="8" x2="24" y2="8" strokeWidth={Math.min(item.size ?? 0, 8)} strokeLinecap="round" className={KNOCKOUT} />
+              </>
+            )}
             <line x1="0" y1="8" x2="24" y2="8" stroke={item.color} strokeOpacity={s?.fillOpacity} strokeWidth={Math.min(item.size ?? 0, 8)} strokeLinecap="round" />
           </svg>
-          <span className="text-muted-foreground min-w-0 break-words" title={breakLabel(i, breaks)}>{breakLabel(i, breaks)}</span>
+          <span className="text-muted-foreground min-w-0 break-words" title={sizeLabel(i, breaks, stops)}>{sizeLabel(i, breaks, stops)}</span>
         </li>
       ))}
     </ul>
@@ -179,7 +266,7 @@ export const LegendClassesList = memo(function LegendClassesList({ classes, geom
           ? t('viewer.legend.sizeLabel', { label: entry.title })
           : entry.target === 'width'
             ? t('viewer.legend.widthLabel', { label: entry.title })
-            : i > 0 ? t('viewer.legend.colorLabel', { label: entry.title }) : null;
+            : i > 0 && entry.title ? t('viewer.legend.colorLabel', { label: entry.title }) : null;
         const ClassList = CLASS_LISTS[entry.target];
         return (
           <Fragment key={i}>
@@ -189,6 +276,7 @@ export const LegendClassesList = memo(function LegendClassesList({ classes, geom
             <ClassList
               items={entry.items}
               breaks={entry.breaks}
+              stops={entry.stops}
               geometryType={geometryType}
               style={style}
               otherLabel={t('viewer.legend.other')}
@@ -227,7 +315,7 @@ export const HeatmapLegend = memo(function HeatmapLegend({
     <div style={opacity < 1 ? { opacity } : undefined}>
       {name && <div className="font-medium text-foreground mb-1 truncate">{name}</div>}
       <div
-        className="h-3 rounded-sm w-full"
+        className={`h-3 rounded-sm w-full ${KEEP_DATA_COLOR} ${SWATCH_EDGE}`}
         style={{ background: gradient }}
       />
       <div className="flex justify-between mt-0.5">

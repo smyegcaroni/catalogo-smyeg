@@ -292,6 +292,7 @@ def dataset_to_response(
         source_health=project_unknown(dataset.source_health),
         source_health_detail=dataset.source_health_detail,
         schema_drift_status=project_unknown(dataset.schema_drift_status),
+        feature_id_issue=dataset.feature_id_issue,
         # Clock read lives here so compute_source_freshness stays
         # a total function of its arguments, testable without freezing time.
         source_freshness=compute_source_freshness(
@@ -388,3 +389,49 @@ class WorkflowTransitionDenied(ValueError):
             "requested_stage": self.requested,
             "allowed_stages": self.allowed,
         }
+
+
+class PublicationStatusChanged(Exception):
+    """A status change refused because another one committed after it was planned.
+
+    Nothing was written, so a retry plans again from the committed status. The
+    API answers 409 with ``code`` on the problem and in ``detail``; see the
+    handler in ``app/api/main.py``.
+    """
+
+    code = "publication_status_changed"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The dataset's publication status changed while this request was "
+            "running. Reload the dataset and try again."
+        )
+
+
+class DatasetInSharedMapsError(ValueError):
+    """A narrowing or delete refused because the owner's shared maps show it.
+
+    ``str(exc)`` is the sentence clients already show, ``action`` names the
+    refused change (``unpublish``, ``restrict_visibility`` or ``delete``) and
+    ``shared_maps`` carries the blocking maps as ``{"id", "name"}`` pairs, so
+    no reader has to split them back out of the sentence. The API answers
+    422 with the sentence as ``detail`` and ``code``, ``action`` and
+    ``shared_maps`` beside it; see the handler in ``app/api/main.py``.
+    """
+
+    code = "dataset_in_shared_maps"
+
+    _ACTION_WORDS = {
+        "unpublish": "unpublish",
+        "restrict_visibility": "restrict visibility",
+        "delete": "delete",
+    }
+
+    def __init__(self, *, action: str, shared_maps: list[dict[str, str]]) -> None:
+        self.action = action
+        self.shared_maps = shared_maps
+        names = ", ".join(entry["name"] for entry in shared_maps)
+        super().__init__(
+            f"Cannot {self._ACTION_WORDS[action]}: dataset is used in "
+            f"shared maps: {names}"
+        )

@@ -12,6 +12,10 @@ import type { GeoJSONSource } from 'maplibre-gl';
 import type { PluginContext } from '../types';
 
 type MeasureMode = 'distance' | 'area';
+
+// The mode buttons and the unit button share one look.
+const BUTTON = 'flex items-center gap-1 px-2 py-1 rounded-sm text-xs border transition-colors';
+const BUTTON_IDLE = 'border-border hover:bg-accent/50';
 type Unit = 'metric' | 'imperial';
 
 interface LngLat {
@@ -129,41 +133,50 @@ export function MeasurementPlugin({ ctx }: { ctx: PluginContext }) {
   useEffect(() => {
     if (!map) return;
 
-    if (!map.getSource(MEASURE_SOURCE)) {
-      map.addSource(MEASURE_SOURCE, {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-      });
-    }
+    // A basemap switch replaces the whole style (BuilderMap turns style
+    // diffing off), which drops this source and its layers with it.
+    const addOverlay = () => {
+      if (!map.getSource(MEASURE_SOURCE)) {
+        map.addSource(MEASURE_SOURCE, {
+          type: 'geojson',
+          data: {
+            type: 'FeatureCollection',
+            features: rebuildMeasurement(pointsRef.current, modeRef.current).features,
+          },
+        });
+      }
 
-    if (!map.getLayer(MEASURE_LINE_LAYER)) {
-      map.addLayer({
-        id: MEASURE_LINE_LAYER,
-        type: 'line',
-        source: MEASURE_SOURCE,
-        filter: ['==', '$type', 'LineString'],
-        paint: {
-          'line-color': MAP_COLORS.measurement.color,
-          'line-width': 2,
-          'line-dasharray': [2, 1],
-        },
-      });
-    }
+      if (!map.getLayer(MEASURE_LINE_LAYER)) {
+        map.addLayer({
+          id: MEASURE_LINE_LAYER,
+          type: 'line',
+          source: MEASURE_SOURCE,
+          filter: ['==', '$type', 'LineString'],
+          paint: {
+            'line-color': MAP_COLORS.measurement.color,
+            'line-width': 2,
+            'line-dasharray': [2, 1],
+          },
+        });
+      }
 
-    if (!map.getLayer(MEASURE_POINTS_LAYER)) {
-      map.addLayer({
-        id: MEASURE_POINTS_LAYER,
-        type: 'circle',
-        source: MEASURE_SOURCE,
-        filter: ['==', '$type', 'Point'],
-        paint: {
-          'circle-radius': 5,
-          'circle-color': MAP_COLORS.measurement.color,
-          'circle-stroke-width': 2,
-          'circle-stroke-color': MAP_COLORS.measurement.pointOutline,
-        },
-      });
-    }
+      if (!map.getLayer(MEASURE_POINTS_LAYER)) {
+        map.addLayer({
+          id: MEASURE_POINTS_LAYER,
+          type: 'circle',
+          source: MEASURE_SOURCE,
+          filter: ['==', '$type', 'Point'],
+          paint: {
+            'circle-radius': 5,
+            'circle-color': MAP_COLORS.measurement.color,
+            'circle-stroke-width': 2,
+            'circle-stroke-color': MAP_COLORS.measurement.pointOutline,
+          },
+        });
+      }
+    };
+    addOverlay();
+    map.on('style.load', addOverlay);
 
     const restoreDoubleClickZoom = map.doubleClickZoom.isEnabled();
     map.doubleClickZoom.disable();
@@ -193,6 +206,20 @@ export function MeasurementPlugin({ ctx }: { ctx: PluginContext }) {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      // Escape inside a field or dialog belongs to that control, not the measurement.
+      // A surface marked data-escape-to-map hands its Escape to the map, even though
+      // it prevents the default to stay open.
+      const target = e.target;
+      const handedToMap = target instanceof Element && target.closest('[data-escape-to-map]') !== null;
+      if (!handedToMap) {
+        if (e.defaultPrevented) return;
+        if (
+          target instanceof Element &&
+          target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"], [role="listbox"], [role="menu"]')
+        ) {
+          return;
+        }
+      }
       e.preventDefault();
       if (pointsRef.current.length > 0) {
         clearMeasurement(map);
@@ -206,6 +233,7 @@ export function MeasurementPlugin({ ctx }: { ctx: PluginContext }) {
     window.addEventListener('keydown', handleKeyDown);
 
     return () => {
+      map.off('style.load', addOverlay);
       map.off('click', handleClick);
       map.off('dblclick', handleDoubleClick);
       window.removeEventListener('keydown', handleKeyDown);
@@ -252,10 +280,8 @@ export function MeasurementPlugin({ ctx }: { ctx: PluginContext }) {
         <button
           onClick={() => handleModeChange('distance')}
           className={cn(
-            'flex items-center gap-1 px-2 py-1 rounded-sm text-xs border transition-colors',
-            mode === 'distance'
-              ? 'bg-primary text-primary-foreground border-primary'
-              : 'border-border hover:bg-accent/50'
+            BUTTON,
+            mode === 'distance' ? 'bg-primary text-primary-foreground border-primary' : BUTTON_IDLE
           )}
           title={t('plugins.measurement.distance')}
           aria-pressed={mode === 'distance'}
@@ -266,10 +292,8 @@ export function MeasurementPlugin({ ctx }: { ctx: PluginContext }) {
         <button
           onClick={() => handleModeChange('area')}
           className={cn(
-            'flex items-center gap-1 px-2 py-1 rounded-sm text-xs border transition-colors',
-            mode === 'area'
-              ? 'bg-primary text-primary-foreground border-primary'
-              : 'border-border hover:bg-accent/50'
+            BUTTON,
+            mode === 'area' ? 'bg-primary text-primary-foreground border-primary' : BUTTON_IDLE
           )}
           title={t('plugins.measurement.area')}
           aria-pressed={mode === 'area'}
@@ -295,8 +319,9 @@ export function MeasurementPlugin({ ctx }: { ctx: PluginContext }) {
       {/* Unit toggle + clear */}
       <div className="flex items-center justify-between">
         <button
+          type="button"
           onClick={() => setUnit((u) => (u === 'metric' ? 'imperial' : 'metric'))}
-          className="text-xs text-muted-foreground hover:text-foreground transition-colors underline-offset-2 hover:underline"
+          className={cn(BUTTON, BUTTON_IDLE)}
         >
           {unit === 'metric' ? t('plugins.measurement.metric') : t('plugins.measurement.imperial')}
         </button>

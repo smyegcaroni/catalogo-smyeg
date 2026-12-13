@@ -26,7 +26,7 @@ import keyring
 import structlog
 import tomli_w
 import tomllib
-from keyring.errors import KeyringError
+from keyring.errors import KeyringError, NoKeyringError
 
 from . import config as _config
 
@@ -471,6 +471,84 @@ def _discard_unpaired_refresh_token(instance: str) -> None:
         log.warning("stale_refresh_token_file_cleanup_failed", error=str(exc))
 
 
+# ---------- Secrets outside a GeoLens instance ----------
+# An ArcGIS refresh token belongs to a portal, not a GeoLens instance. It
+# follows the same keyring-then-file rule under its own account name, which
+# no instance URL can equal.
+
+_SECRET_FIELD = "secret"
+
+
+def store_secret(account: str, value: str) -> str:
+    """Store *value* for *account*. Returns 'keyring' or 'file'; a file write
+    may raise ``CredentialsFileCorrupt`` or ``OSError``."""
+    try:
+        keyring.set_password(SERVICE, account, value)
+    except KeyringError as exc:
+        log.warning("keyring_unavailable_falling_back_to_file", error=str(exc))
+        _set_credential_field(account, _SECRET_FIELD, value)
+        return "file"
+    # A file copy is read first, so one that can't be removed is overwritten.
+    if not _delete_file_secret(account):
+        try:
+            _set_credential_field(account, _SECRET_FIELD, value)
+        except (CredentialsFileCorrupt, OSError) as exc:
+            log.warning("secret_file_cleanup_failed", error=str(exc))
+    return "keyring"
+
+
+def load_secrets(account: str) -> list[tuple[str, str]]:
+    """Each distinct stored value for *account* as (backend, value), the file
+    copy first; a backend that can't be read is skipped."""
+    return probe_secrets(account)[0]
+
+
+def probe_secrets(account: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """``load_secrets``' values, and the backends ('file', 'keyring') that
+    could not be read, so may hold one too."""
+    found: list[tuple[str, str]] = []
+    unreadable: list[str] = []
+    try:
+        value = _read_credentials_file().get(account, {}).get(_SECRET_FIELD)
+    except CredentialsFileCorrupt:
+        unreadable.append("file")
+        value = None
+    if value:
+        found.append(("file", value))
+    try:
+        value = keyring.get_password(SERVICE, account)
+    except KeyringError:
+        unreadable.append("keyring")
+        value = None
+    if value and all(value != v for _, v in found):
+        found.append(("keyring", value))
+    return found, unreadable
+
+
+def delete_secret(account: str, backend: Optional[str] = None) -> None:
+    """Best-effort delete of *account*'s value from *backend* ('file' or
+    'keyring'), or from both when it is None."""
+    if backend in (None, "keyring"):
+        try:
+            keyring.delete_password(SERVICE, account)
+        except (KeyringError, OSError):
+            pass
+    if backend in (None, "file"):
+        _delete_file_secret(account)
+
+
+def _delete_file_secret(account: str) -> bool:
+    """Remove *account*'s file section; False when one is left behind."""
+    if not _read_credentials_section_tolerant(account):
+        return True
+    try:
+        _clear_credential_section(account)
+    except (CredentialsFileCorrupt, OSError) as exc:
+        log.warning("secret_file_cleanup_failed", error=str(exc))
+        return False
+    return True
+
+
 #: Field name for the "active credential kind" marker in credentials.toml; see
 #: load_active_credential_kind().
 _ACTIVE_KIND_FIELD = "active_kind"
@@ -633,21 +711,67 @@ def ensure_credentials_file_readable() -> None:
 
 # ---------- Delete ----------
 
+class KeyringCredentialUndeletable(Exception):
+    """Raised by ``delete_credentials()`` when a keyring entry it found is not
+    confirmed gone after its delete, or the keyring could not be asked about a
+    credential stored in it (locked, no backend, backend down). The credentials.toml
+    section, active_kind marker included, is left in place so the credential
+    that survives still resolves under its marker and a retry can finish."""
+
+    def __init__(self, instance: str) -> None:
+        super().__init__(f"could not remove stored credentials for {instance} from the keyring")
+        self.instance = instance
+
+
 def delete_credentials(instance: str) -> None:
     """Remove every member of the credential set (_CREDENTIAL_SET:
     bearer, refresh, api_key, and the refresh token's pairing
     fingerprint) from the keyring, AND the credentials.toml section.
 
-    Missing entries are silently ignored — logout is idempotent.
+    Missing entries are ignored, so logout is idempotent. Raises
+    ``KeyringCredentialUndeletable`` when an entry it found is not confirmed
+    gone, or when the keyring cannot be asked and the active credential is not
+    one the file holds. A host with no keyring backend and no login recorded
+    for the instance has nothing to remove.
     """
+    unreachable = False
+    no_backend = False
+    remaining = False
     for _name, account_fn, _field in _CREDENTIAL_SET:
+        account = account_fn(instance)
         try:
-            keyring.delete_password(SERVICE, account_fn(instance))
+            found = keyring.get_password(SERVICE, account) is not None
+        except NoKeyringError:
+            no_backend = True
+            continue
         except (KeyringError, OSError):
-            # PasswordDeleteError and missing entries are ignored: logout is
-            # idempotent.
-            pass
+            unreachable = True
+            continue
+        if not found:
+            continue
+        # PasswordDeleteError means both "no such entry" and a refused delete
+        # on some backends, so only an entry that exists is deleted, and a
+        # failure after that is real. A chained backend can still answer from
+        # a second copy, so the entry is read again after the delete.
+        try:
+            keyring.delete_password(SERVICE, account)
+            remaining = remaining or keyring.get_password(SERVICE, account) is not None
+        except (KeyringError, OSError):
+            remaining = True
+    if no_backend and _ACTIVE_KIND_FIELD in _read_credentials_file().get(instance, {}):
+        unreachable = True
+    if remaining or (unreachable and not _active_credential_in_file(instance)):
+        raise KeyringCredentialUndeletable(instance)
     _clear_credential_section(instance)
+
+
+def _active_credential_in_file(instance: str) -> bool:
+    """True when the active_kind marker names a credential credentials.toml
+    holds, so a keyring that cannot be reached was not where it was stored."""
+    section = _read_credentials_file().get(instance, {})
+    kind = section.get(_ACTIVE_KIND_FIELD)
+    field = _FIELD_BY_KIND.get(kind) if isinstance(kind, str) else None
+    return field is not None and field in section
 
 
 # ---------- Atomic credential swap (login) ----------

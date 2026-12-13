@@ -30,12 +30,11 @@ def _session_answering_liveness_probe() -> AsyncMock:
     The DB-miss tile path re-checks that the cached authorization still has a
     catalog row behind it before reading the relation. These tests are about the
     hosted serving contract for datasets that ARE registered, so the double
-    answers with a row rather than the probe being patched out.
+    answers with the row's tile cache version and column fingerprint, the ones
+    the test's meta holds, rather than the probe being patched out.
     """
     db = AsyncMock()
-    db.execute.return_value = MagicMock(
-        scalar_one_or_none=MagicMock(return_value=uuid.uuid4())
-    )
+    db.execute.return_value = MagicMock(one_or_none=MagicMock(return_value=(1, None)))
     return db
 
 
@@ -155,10 +154,11 @@ async def test_read_paths_dispatch_warming_through_registered_extension(
     module = importlib.import_module(module_name)
     monkeypatch.setattr(module, "is_multi_tenant", lambda: True)
 
+    session_args = (
+        {"db": None, "user": None, "dataset_id": None} if "ogc" in module_name else {}
+    )
     response = await module._check_cold_rehydrate(
-        "roads",
-        "cold",
-        "tenant-1",
+        "roads", "cold", "tenant-1", **session_args
     )
 
     assert response is not None

@@ -13,6 +13,8 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import DataError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.db.pg_ranges import INT8_MAX
+from app.core.temporal import temporal_interval
 from app.core.identity import Identity
 from app.core.record_types import (
     RASTER_FAMILY_RECORD_TYPES,
@@ -21,7 +23,10 @@ from app.core.record_types import (
 )
 from app.platform.assets.keys import is_public_asset_key
 from app.platform.extensions import get_catalog_port
-from app.modules.auth.dependencies import get_optional_user
+from app.core.statement_timeout import bound_anonymous_reads, bound_every_read
+from app.modules.auth.dependencies import (
+    get_optional_user,
+)
 from app.modules.catalog.authorization import (
     apply_visibility_filter,
     check_dataset_access_or_anonymous,
@@ -39,6 +44,7 @@ from app.modules.catalog.datasets.domain.models import (
     RecordKeyword,
 )
 from app.core.dependencies import get_db
+from app.core.db.sqlstate import is_query_canceled
 from app.modules.catalog.search.router_saved import router as saved_search_router
 from app.standards.ogc.filtering import (
     build_queryables_response,
@@ -49,6 +55,7 @@ from app.standards.ogc.utils import (
     link_header_value,
     parse_accept_languages,
 )
+from app.standards.ogc.desktop import desktop_entry_gate
 from app.standards.ogc.errors import BAD_REQUEST_RESPONSE, ERROR_RESPONSES_PUBLIC
 from app.core.geo import extent_to_bbox, rollup_bbox, rollup_bbox_columns, shown_extent
 from app.core.public_urls import get_public_api_url, get_public_app_url
@@ -76,7 +83,6 @@ from app.modules.catalog.search.records_protocol import (
     validate_legacy_external_id_access,
 )
 from app.modules.catalog.search.service import (
-    UNRESOLVED,
     SearchFilters,
     consume_paired_query_claim,
     count_collections,
@@ -84,9 +90,10 @@ from app.modules.catalog.search.service import (
     dataset_to_ogc_record,
     get_facet_counts,
     record_paired_query_claim,
-    resolve_query_embedding,
+    resolve_query_embedding_released,
+    validate_search_filters,
     search_collections,
-    search_datasets,
+    search_dataset_page,
 )
 from app.core.persistent_config import (
     SEMANTIC_SEARCH_ENABLED,
@@ -156,12 +163,17 @@ async def _handle_search(
     params: SearchQueryParams,
     *,
     record_ids: tuple[uuid.UUID, ...] | None = None,
-    collection_ids: tuple[uuid.UUID, ...] | None = None,
     external_ids: tuple[str, ...] | None = None,
     resource_types: frozenset[str] | None = None,
     extra_pagination_params: dict[str, str | list[str]] | None = None,
+    page_collections: bool = False,
 ) -> OGCFeatureCollectionResponse:
-    """Parse parameters, run search, and return OGC FeatureCollection."""
+    """Parse parameters, run search, and return OGC FeatureCollection.
+
+    With ``page_collections`` (OGC API Records), only dataset records are
+    listed, since a collection has no record item URL. Without it, the
+    catalog's own search adds up to five matching collections to page 0.
+    """
     public_api_url = await get_public_api_url(db, request=request)
     # Raster/VRT raster_tiles assets are served at the
     # public APP origin (/raster-tiles/...), not the /api origin.
@@ -197,33 +209,46 @@ async def _handle_search(
     else:
         user_roles = set()
 
-    cache_key: str | None = None
-    if search_cache.is_anon_cacheable(user):
-        # The semantic flag is read only when caching applies; authed callers
-        # skip both reads.
-        semantic_enabled_for_key = await SEMANTIC_SEARCH_ENABLED.get(db)
-        cache_key = search_cache.build_cache_key(
-            endpoint="search",
+    async def anonymous_cache_key() -> str | None:
+        return await search_cache.build_cache_key(
+            db,
+            # Records lists no collections, so it can't share entries.
+            endpoint="records" if page_collections else "search",
             filters=filters,
             user_roles=user_roles,
             public_api_url=public_api_url,
             # raster_tiles asset hrefs depend on the app origin, so it
             # must be in the key (multi-origin deploys sharing one API host).
             public_app_url=public_app_url,
-            semantic_enabled=semantic_enabled_for_key,
+            semantic_enabled=await SEMANTIC_SEARCH_ENABLED.get(db),
             preferred_languages=tuple(preferred_languages),
         )
-        cached = await search_cache.get_cached(cache_key)
+
+    cache_key: str | None = None
+    if search_cache.is_anon_cacheable(user):
+        # The semantic flag is read only when caching applies; authed callers
+        # skip both reads.
+        cache_key = await anonymous_cache_key()
+        cached = (
+            await search_cache.get_cached(cache_key) if cache_key is not None else None
+        )
         if cached is not None:
             return OGCFeatureCollectionResponse(**cached)
 
-    # A typed search counts the untyped candidates too; resolving the query
-    # embedding once keeps a slow provider from being waited on twice.
-    embedding = (
-        await resolve_query_embedding(db, filters) if params.record_type else UNRESOLVED
+    # An invalid filter answers 400 before any provider call.
+    validate_search_filters(user, user_roles, filters)
+    # Resolved once, before any search statement: a typed search counts the
+    # untyped candidates too, and the provider wait holds no connection.
+    embedding, refreshed_roles = await resolve_query_embedding_released(
+        db, user, filters
     )
+    if refreshed_roles is not None:
+        user_roles = refreshed_roles
+        if cache_key is not None:
+            # The fill's key reads the semantic flag in the response's snapshot.
+            cache_key = await anonymous_cache_key()
     try:
-        datasets, total = await search_datasets(
+        dataset_page = await search_dataset_page(
             db,
             user,
             user_roles,
@@ -236,6 +261,7 @@ async def _handle_search(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid spatial filter geometry",
         )
+    datasets, total = dataset_page.datasets, dataset_page.total
 
     (
         stac_assets_by_dataset,
@@ -269,41 +295,19 @@ async def _handle_search(
         for d in datasets
     ]
 
-    collection_type_requested = bool(
-        resource_types is not None and "collection" in resource_types
-    )
-    text_search_requested = bool(params.q and params.q.strip())
-
-    # Collections are surfaced for text searches, explicit collection IDs, or
-    # an explicit public collection type when the request is not scoped to an
-    # internal record type or collection membership.
+    # The catalog's own text search adds up to five collections to page 0.
+    # Records lists none: a collection has no record item URL.
+    page0_collection_cap = 5
     collections_in_scope = bool(
-        (
-            text_search_requested
-            or collection_ids is not None
-            or collection_type_requested
-        )
+        not page_collections
+        and params.q
+        and params.q.strip()
         and not params.collection_id
-        and (resource_types is None or "collection" in resource_types)
     )
     collections_applicable = collections_in_scope and not params.record_type
-    collections_paginated = bool(
-        collections_applicable
-        and (collection_type_requested or collection_ids is not None)
-    )
-
-    # Retain the five-item page-0 augmentation for native text search.
-    # Explicit Records collection filters participate in the combined
-    # dataset-first result set, including its count and pagination.
-    page0_collection_cap = 5
 
     async def _collection_total() -> int:
-        count = await count_collections(
-            db, params.q or "", collection_ids=collection_ids
-        )
-        if collection_type_requested or collection_ids is not None:
-            return count
-        return min(count, page0_collection_cap)
+        return min(await count_collections(db, params.q or ""), page0_collection_cap)
 
     collection_total = await _collection_total() if collections_applicable else 0
 
@@ -317,12 +321,7 @@ async def _handle_search(
         if collections_in_scope:
             matched_all_types += await _collection_total()
 
-    if collections_paginated:
-        collection_limit = max(0, params.limit - len(features))
-        collection_offset = max(0, params.offset - total)
-    else:
-        collection_limit = page0_collection_cap if params.offset == 0 else 0
-        collection_offset = 0
+    collection_limit = page0_collection_cap if params.offset == 0 else 0
 
     if collections_applicable and collection_limit:
         coll_results = await search_collections(
@@ -331,8 +330,7 @@ async def _handle_search(
             user,
             user_roles,
             limit=collection_limit,
-            offset=collection_offset,
-            collection_ids=collection_ids,
+            offset=0,
         )
         for coll in coll_results:
             features.append(collection_search_feature(coll, public_api_url))
@@ -340,7 +338,11 @@ async def _handle_search(
     active_params = params.active_pagination_params()
     if extra_pagination_params:
         active_params.update(extra_pagination_params)
-    base_path = "/collections/datasets/items"
+    # Each route's links stay on that route, since the two page collections
+    # differently.
+    base_path = (
+        "/collections/datasets/items" if page_collections else "/search/datasets/"
+    )
 
     links = [
         OGCRecordLink(
@@ -366,8 +368,7 @@ async def _handle_search(
         ),
     ]
 
-    pagination_total = total + collection_total if collections_paginated else total
-    if params.offset + params.limit < pagination_total:
+    if params.offset + params.limit < total:
         links.append(
             OGCRecordLink(
                 rel="next",
@@ -402,8 +403,7 @@ async def _handle_search(
         timeStamp=datetime.now(timezone.utc)
         .isoformat(timespec="seconds")
         .replace("+00:00", "Z"),
-        # Stable across pages; explicitly selected
-        # collections are counted and paginated with datasets.
+        # Stable across pages.
         numberMatched=total + collection_total,
         numberMatchedAllTypes=matched_all_types,
         numberReturned=len(features),
@@ -416,6 +416,8 @@ async def _handle_search(
 
 
 search_router = APIRouter(prefix="/search", tags=["Search"])
+# Not router-wide: the saved-search routes included below write.
+_ANONYMOUS_READ = [Depends(bound_anonymous_reads)]
 
 
 _SUPPORTED_FILTER_LANGS = ("cql2-text", "cql2-json")
@@ -489,9 +491,13 @@ def _finalize_semantic_search_claim(request: Request) -> None:
     response_model=FacetCountResponse,
     include_in_schema=False,
     summary="Get search facet counts",
+    dependencies=_ANONYMOUS_READ,
 )
 @search_router.get(
-    "/facets/", response_model=FacetCountResponse, summary="Get search facet counts"
+    "/facets/",
+    response_model=FacetCountResponse,
+    summary="Get search facet counts",
+    dependencies=_ANONYMOUS_READ,
 )
 # Facets embed the query, so both routes draw on one semantic-search bucket. No
 # override_defaults: this limit_value is callable, so the global rate-limit
@@ -556,23 +562,46 @@ async def search_facets_endpoint(
 
     facet_cache_key: str | None = None
     if search_cache.is_anon_cacheable(user):
-        facet_cache_key = search_cache.build_cache_key(
+        facet_cache_key = await search_cache.build_cache_key(
+            db,
             endpoint="facets",
             filters=facet_filters,
             user_roles=user_roles,
             public_api_url=None,
             semantic_enabled=await SEMANTIC_SEARCH_ENABLED.get(db),
         )
-        cached = await search_cache.get_cached(facet_cache_key)
+        cached = (
+            await search_cache.get_cached(facet_cache_key)
+            if facet_cache_key is not None
+            else None
+        )
         if cached is not None:
             # FastAPI coerces dict -> FacetCountResponse via response_model.
             return cached
 
+    # An invalid filter answers 400 before any provider call.
+    validate_search_filters(user, user_roles, facet_filters)
+    embedding, refreshed_roles = await resolve_query_embedding_released(
+        db, user, facet_filters
+    )
+    if refreshed_roles is not None:
+        user_roles = refreshed_roles
+        if facet_cache_key is not None:
+            # The fill's key reads the semantic flag in the response's snapshot.
+            facet_cache_key = await search_cache.build_cache_key(
+                db,
+                endpoint="facets",
+                filters=facet_filters,
+                user_roles=user_roles,
+                public_api_url=None,
+                semantic_enabled=await SEMANTIC_SEARCH_ENABLED.get(db),
+            )
     result = await get_facet_counts(
         db,
         user,
         user_roles,
         facet_filters,
+        embedding=embedding,
     )
     if facet_cache_key is not None:
         await search_cache.set_cached(facet_cache_key, result)
@@ -585,12 +614,14 @@ async def search_facets_endpoint(
     response_model=OGCFeatureCollectionResponse,
     include_in_schema=False,
     summary="Search datasets",
+    dependencies=_ANONYMOUS_READ,
 )
 @search_router.get(
     "/datasets/",
     response_model=OGCFeatureCollectionResponse,
     responses={400: BAD_REQUEST_RESPONSE},
     summary="Search datasets",
+    dependencies=_ANONYMOUS_READ,
 )
 # The facets route's callable-limit note above applies here too: this route
 # can be the second of the pair.
@@ -606,7 +637,18 @@ async def search_datasets_endpoint(
     user: Identity | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> OGCFeatureCollectionResponse:
-    """Search datasets with text, spatial, and faceted filters."""
+    """Search datasets with text, spatial, and faceted filters.
+
+    Paging is best effort when a query ranks by meaning (hybrid or semantic
+    search). Pages are not a snapshot: a record removed, made private or newly
+    embedded between two page requests can repeat or drop a result.
+    ``numberMatched`` is exact until the catalog holds more than 5000 usable
+    embeddings (those for the current model and configuration); past that it
+    counts only the 200 nearest vector matches plus the text matches, so treat
+    it as an estimate. A last page with no ``next`` link does not mean every
+    semantic match was returned. Matching collections add at most five to
+    ``numberMatched``.
+    """
     _finalize_semantic_search_claim(request)
     params = _resolve_filter_lang(params, request)
     result = await _handle_search(db, user, request, params)
@@ -620,6 +662,7 @@ async def search_datasets_endpoint(
 
 collections_router = APIRouter(
     prefix="/collections",
+    dependencies=[Depends(desktop_entry_gate), Depends(bound_anonymous_reads)],
     tags=["OGC Features"],
     responses=ERROR_RESPONSES_PUBLIC,
 )
@@ -635,21 +678,22 @@ async def _build_collection_metadata(
 ) -> dict:
     """Build dynamic collection metadata with aggregated extents and summaries.
 
-    Results are cached for 60 seconds keyed by user-id (or 'anon') to avoid
-    redundant aggregate queries on every request.
+    Cached for 60 seconds per user and effective role set, which a publish key
+    narrows (or 'anon'), to avoid redundant aggregate queries on every request.
     """
-    cache_key = search_cache.collection_metadata_cache_key(
-        str(user.id) if user is not None else "anon"
+    if user is not None:
+        user_roles = await get_user_roles(db, user)
+    else:
+        user_roles = set()
+
+    cache_key = await search_cache.collection_metadata_cache_key(
+        db,
+        f"{user.id}:{','.join(sorted(user_roles))}" if user is not None else "anon",
     )
     cached = search_cache.get_collection_metadata_cached(cache_key)
     if cached is not None:
         cached["links"] = _build_collection_links(public_api_url)
         return cached
-
-    if user is not None:
-        user_roles = await get_user_roles(db, user)
-    else:
-        user_roles = set()
 
     # rollup_bbox_columns aggregates in two longitude domains so a
     # catalog with records either side of the antimeridian keeps the narrower
@@ -669,7 +713,9 @@ async def _build_collection_metadata(
     try:
         result = await db.execute(extent_stmt)
         row = result.one()
-    except Exception:  # broad: ST_Extent aggregation can fail on diverse PostGIS errors; degrade to no-extent metadata
+    except Exception as exc:  # broad: ST_Extent aggregation can fail on diverse PostGIS errors; degrade to no-extent metadata
+        if is_query_canceled(exc):
+            raise
         logger.error(
             "Failed to compute spatial extent for collection metadata", exc_info=True
         )
@@ -684,12 +730,7 @@ async def _build_collection_metadata(
         row.temporal_start is not None or row.temporal_end is not None
     ):
         temporal_extent = {
-            "interval": [
-                [
-                    row.temporal_start.isoformat() if row.temporal_start else "..",
-                    row.temporal_end.isoformat() if row.temporal_end else "..",
-                ]
-            ]
+            "interval": temporal_interval(row.temporal_start, row.temporal_end)
         }
 
     extent = {}
@@ -727,7 +768,9 @@ async def _build_collection_metadata(
     )
     try:
         summary_row = (await db.execute(summary_stmt)).one()
-    except Exception:  # broad: summary aggregation can hit diverse DB errors; degrade to no-summary metadata
+    except Exception as exc:  # broad: summary aggregation can hit diverse DB errors; degrade to no-summary metadata
+        if is_query_canceled(exc):
+            raise
         logger.error(
             "Failed to compute summaries for collection metadata", exc_info=True
         )
@@ -821,7 +864,10 @@ async def list_collections(
     request: Request,
     response: Response,
     offset: int = Query(
-        0, ge=0, description="Pagination offset for per-dataset collections"
+        0,
+        ge=0,
+        le=INT8_MAX,
+        description="Pagination offset for per-dataset collections",
     ),
     limit: int = Query(
         50, ge=1, le=200, description="Max per-dataset collections to return"
@@ -890,16 +936,9 @@ async def list_collections(
                 }
         if ds.record.temporal_start is not None or ds.record.temporal_end is not None:
             extent["temporal"] = {
-                "interval": [
-                    [
-                        ds.record.temporal_start.isoformat()
-                        if ds.record.temporal_start
-                        else "..",
-                        ds.record.temporal_end.isoformat()
-                        if ds.record.temporal_end
-                        else "..",
-                    ]
-                ]
+                "interval": temporal_interval(
+                    ds.record.temporal_start, ds.record.temporal_end
+                )
             }
 
         # Raster/VRT have no feature table -> mirror the detail
@@ -1042,6 +1081,7 @@ async def get_collection_metadata(
     "/datasets/queryables",
     response_class=JSONResponse,
     summary="Get the datasets collection queryables",
+    dependencies=[Depends(bound_every_read)],
 )
 async def get_queryables(
     request: Request,
@@ -1059,6 +1099,7 @@ async def get_queryables(
     "/datasets/schema",
     response_class=JSONResponse,
     summary="Get the catalog record schema",
+    dependencies=[Depends(bound_every_read)],
 )
 async def get_record_schema(
     request: Request,
@@ -1076,6 +1117,7 @@ async def get_record_schema(
     "/datasets/sortables",
     response_class=JSONResponse,
     summary="Get the datasets collection sortables",
+    dependencies=[Depends(bound_every_read)],
 )
 async def get_sortables(
     request: Request,
@@ -1142,8 +1184,8 @@ async def collection_items(
         default_factory=list,
         alias="type",
         description=(
-            "Public OGC resource types as repeated or comma-separated values "
-            "(for example, type=dataset,collection)"
+            "Public OGC resource types as repeated or comma-separated values. "
+            "Only type=dataset is listed; other types return no records."
         ),
     ),
     ids: list[str] = Query(
@@ -1170,7 +1212,17 @@ async def collection_items(
     user: Identity | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
-    """OGC API Records items endpoint -- mirrors /search/datasets."""
+    """OGC API Records items endpoint -- mirrors /search/datasets.
+
+    Paging is best effort when a query ranks by meaning (hybrid or semantic
+    search). Pages are not a snapshot: a record removed, made private or newly
+    embedded between two page requests can repeat or drop a result.
+    ``numberMatched`` is exact until the catalog holds more than 5000 usable
+    embeddings (those for the current model and configuration); past that it
+    counts only the 200 nearest vector matches plus the text matches, so treat
+    it as an estimate. A last page with no ``next`` link does not mean every
+    semantic match was returned.
+    """
     parsed_types = parse_array_query_values(type_param, parameter="type")
     resource_types = (
         frozenset(value.lower() for value in parsed_types)
@@ -1200,10 +1252,6 @@ async def collection_items(
     if identifier_sets:
         matching_ids = set.intersection(*identifier_sets)
         record_ids = tuple(sorted(matching_ids, key=str))
-
-    collection_ids = parsed_ids
-    if legacy_external_id is not None or parsed_external_ids is not None:
-        collection_ids = ()
 
     # Only the public Records type "dataset" is an accepted OGC resource type;
     # internal storage subtypes stay reachable via record_type instead.
@@ -1239,10 +1287,10 @@ async def collection_items(
         request,
         effective_params,
         record_ids=record_ids,
-        collection_ids=collection_ids,
         external_ids=parsed_external_ids,
         resource_types=resource_types,
         extra_pagination_params=pagination_params,
+        page_collections=True,
     )
     return JSONResponse(
         content=result.model_dump(mode="json"),
@@ -1322,7 +1370,9 @@ async def get_collection_item(
             item_raster_meta = await _build_raster_assets(
                 db, record_id, user, user_roles
             )
-        except Exception:  # broad: raster meta enrichment is best-effort; any DB error degrades to no raster props
+        except Exception as exc:  # broad: raster meta enrichment is best-effort; any DB error degrades to no raster props
+            if is_query_canceled(exc):
+                raise
             logger.warning(
                 "ogc_item_raster_meta_failed",
                 record_id=str(record_id),
@@ -1418,7 +1468,9 @@ async def _bulk_fetch_dataset_metadata(
             raster_meta.update(
                 await get_catalog_port().fetch_raster_meta_bulk(db, raster_ids)
             )
-        except Exception:  # broad: bulk raster meta fetch — degrade to empty so search response still ships
+        except Exception as exc:  # broad: bulk raster meta fetch — degrade to empty so search response still ships
+            if is_query_canceled(exc):
+                raise
             logger.warning(
                 "search_bulk_fetch_raster_meta_failed",
                 raster_count=len(raster_ids),
@@ -1439,7 +1491,9 @@ async def _bulk_fetch_dataset_metadata(
                 )
                 for vrt_id, count in source_counts.items():
                     raster_meta[str(vrt_id)]["source_count"] = count
-            except Exception:  # broad: VRT source-count enrichment is best-effort; any DB error skips the field
+            except Exception as exc:  # broad: VRT source-count enrichment is best-effort; any DB error skips the field
+                if is_query_canceled(exc):
+                    raise
                 logger.warning(
                     "search_bulk_fetch_vrt_source_count_failed",
                     raster_count=len(raster_ids),

@@ -120,15 +120,18 @@ export const queryKeys = {
   collections: {
     all: ['collections'] as const,
     list: (skip: number, limit: number) => ['collections', skip, limit] as const,
+    detailAll: ['collection'] as const,
     detail: (id: string) => ['collection', id] as const,
     datasets: (collectionId: string, skip: number, limit: number) =>
       ['collection-datasets', collectionId, skip, limit] as const,
+    datasetsAll: ['collection-datasets'] as const,
     datasetsPrefix: (collectionId: string) => ['collection-datasets', collectionId] as const,
   },
 
   search: {
     all: ['search'] as const,
     results: (params: Record<string, string>) => ['search', params] as const,
+    facetsAll: ['facets'] as const,
     facets: (params: Record<string, string>) => ['facets', params] as const,
     summary: ['catalog-summary'] as const,
     // Parallel maps lookup driven by the same `q` as the dataset catalog search.
@@ -216,6 +219,8 @@ export const queryKeys = {
       ['job-status-by-dataset', datasetId] as const,
     discoverTables: ['discover-tables'] as const,
     uploadConfig: ['upload-config'] as const,
+    capabilities: ['capabilities'] as const,
+    databaseTables: (connection: string | null) => ['database-tables', connection] as const,
   },
 
   savedSearches: {
@@ -252,6 +257,7 @@ export const queryKeys = {
   vrt: {
     sources: (datasetId: string) => ['vrt-sources', datasetId] as const,
     status: (datasetId: string) => ['vrt-status', datasetId] as const,
+    generationsAll: (datasetId: string) => ['vrt-generations', datasetId] as const,
     generations: (datasetId: string, params?: { limit?: number; offset?: number }) =>
       ['vrt-generations', datasetId, params] as const,
   },
@@ -260,6 +266,7 @@ export const queryKeys = {
     info: ['edition'] as const,
   },
 
+  serverVersion: ['server-version'] as const,
   authConfig: {
     config: ['auth', 'config'] as const,
     oauthProviders: ['auth', 'oauth-providers'] as const,
@@ -307,6 +314,7 @@ export const queryKeys = {
   },
 
   typeahead: {
+    all: ['typeahead'] as const,
     results: (query: string) => ['typeahead', query] as const,
   },
 } as const;

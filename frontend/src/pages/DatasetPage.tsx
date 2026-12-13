@@ -2,7 +2,7 @@ import { lazy, Suspense, useState, useCallback, useEffect, useMemo, useRef } fro
 import { useParams, Link, useNavigate, useLocation } from 'react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, ArrowLeft, Download, Trash2, Upload, Globe, GlobeLock, Layers, Eye, EyeOff, ShieldAlert, Database, ChevronDown } from 'lucide-react';
+import { AlertTriangle, ImageOff, ArrowLeft, Download, Trash2, Upload, Globe, GlobeLock, Layers, Eye, EyeOff, ShieldAlert, Database, ChevronDown } from 'lucide-react';
 import { toast } from 'sonner';
 import { PageShell } from '@/components/layout/PageShell';
 import { ErrorState } from '@/components/layout/ErrorState';
@@ -10,9 +10,11 @@ import { ApiError } from '@/api/client';
 import { useDataset, useUpdateDataset, useSetTargetStatus, useValidation, useDatasetRefreshWatch } from '@/components/dataset/hooks/use-dataset';
 import { useDatasetJobStatus } from '@/components/import/hooks/use-ingest';
 import { IngestWarningsBanner } from '@/components/import/IngestWarningsBanner';
+import { FeatureIdIssueBanner } from '@/components/dataset/FeatureIdIssueBanner';
 import { useDatasetEditCapabilities, EDITABLE_FIELDS, type DatasetEditField } from '@/components/dataset/hooks/use-dataset-edit-capabilities';
 import { useDraftEditing } from '@/components/dataset/hooks/use-draft-editing';
 import { useFeatureGid } from '@/components/dataset/hooks/use-feature-gid';
+import { useTileToken } from '@/hooks/use-tile-token';
 import { useHeroState } from '@/components/dataset/hooks/use-hero-state';
 import { useFeatureFlags } from '@/hooks/use-settings';
 import { useCanMutate } from '@/hooks/use-can-mutate';
@@ -102,6 +104,21 @@ function getTabFromHash(hashValue: string): string | null {
 /** Initial tab from the URL hash, defaulting to "overview". */
 function getInitialTab(): string {
   return getTabFromHash(window.location.hash) ?? 'overview';
+}
+
+/**
+ * Whether the server refuses to replace this dataset's data, from a file or a
+ * service, as far as the dataset response shows: a replacement would rename
+ * the table an operator registered. A null `origin_ref` counts as registered,
+ * as on the server. The server also reads the live relation and its version
+ * row, which the response doesn't carry, so it can still refuse one this lets
+ * through.
+ */
+function refusesReplacement(dataset: DatasetResponse): boolean {
+  if (!recordTypeCapabilities(dataset.record_type).featureTable) return false;
+  if (dataset.origin !== 'postgis') return false;
+  const ref = dataset.origin_ref;
+  return !(ref && typeof ref === 'object' && ref.managed === true);
 }
 
 const FOCUSABLE_SELECTOR = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
@@ -233,7 +250,11 @@ export function DatasetPage() {
   const isDrawing = useDrawingStore((s) => s.isDrawing);
   const isGeometryEditDirty = useDrawingStore((s) => s.isEditDirty);
   const hasUnsavedMapWork = useDrawingStore((s) => s.hasUnsavedMapWork);
-  useDocumentTitle(dataset?.title ?? t('common:pageTitle.dataset'));
+  // A 404 wins over a cached title: the page shows the error even when an
+  // earlier load is still cached.
+  useDocumentTitle(
+    notFound ? t('common:pageTitle.datasetNotFound') : (dataset?.title ?? t('common:pageTitle.dataset')),
+  );
 
   const {
     stagePendingDraft,
@@ -259,7 +280,37 @@ export function DatasetPage() {
     datasetId: id,
     recordType: dataset?.record_type,
     hasTileUrl: !!dataset?.raster?.tile_url,
+    tileUrl: dataset?.raster?.tile_url,
   });
+
+  // A DEM whose extent is withheld still gets the mosaic bounds in its tile
+  // token; the query is shared with DatasetMap's own token fetch.
+  const demNeedsTokenBounds =
+    !!dataset?.raster?.is_dem && !!dataset.raster.tile_url && !(dataset.extent_bbox && dataset.extent_bbox.length >= 4);
+  const {
+    data: demToken,
+    isPending: demTokenPending,
+    isError: demTokenIsError,
+    isFetching: demTokenFetching,
+    refetch: refetchDemToken,
+  } = useTileToken(
+    demNeedsTokenBounds ? id : undefined,
+  );
+
+  // A timeout while the token was pending left the hero in error; once the
+  // bounds arrive the map must start a fresh load rather than mount under it.
+  const demBoundsArrived = demToken?.kind === 'raster' && !!demToken.bounds && demToken.bounds.length >= 4;
+  const timedOutAwaitingBounds = useRef(false);
+  useEffect(() => {
+    if (demNeedsTokenBounds && demTokenPending) {
+      if (heroState === 'error') timedOutAwaitingBounds.current = true;
+      return;
+    }
+    if (demBoundsArrived && timedOutAwaitingBounds.current) {
+      timedOutAwaitingBounds.current = false;
+      handleReplaceComplete();
+    }
+  }, [demBoundsArrived, demNeedsTokenBounds, demTokenPending, heroState, handleReplaceComplete]);
 
   // The ingest job carries structured warnings. A 404 is normal: the dataset
   // was registered from an existing table or created via a non-ingest path.
@@ -361,13 +412,12 @@ export function DatasetPage() {
           message={error instanceof Error ? error.message : t('page.errorMessage')}
           onRetry={notFound ? undefined : () => refetch()}
           action={
-            <Link
-              to="/"
-              className="text-sm text-primary hover:underline inline-flex items-center gap-1 transition-colors duration-150"
-            >
-              <ArrowLeft className="h-4 w-4 rtl-mirror" />
-              {t('page.backToSearch')}
-            </Link>
+            <Button variant="outline" size="sm" asChild>
+              <Link to="/">
+                <ArrowLeft className="me-2 size-4 rtl-mirror" />
+                {t('page.backToSearch')}
+              </Link>
+            </Button>
           }
         />
       </PageShell>
@@ -378,6 +428,19 @@ export function DatasetPage() {
     dataset.extent_bbox && dataset.extent_bbox.length >= 4
       ? (dataset.extent_bbox as [number, number, number, number])
       : null;
+
+  // The DEM source opens at world zoom without bounds, where empty tiles beside
+  // the data tile make maplibre drop the data tile, so it waits for the token's
+  // bounds and shows no preview when there are none.
+  const tokenBounds = demToken?.kind === 'raster' && demToken.bounds && demToken.bounds.length >= 4
+    ? (demToken.bounds.slice(0, 4) as [number, number, number, number])
+    : null;
+  const mapBbox = bbox ?? (demNeedsTokenBounds ? tokenBounds : null);
+  const demAwaitingBounds = demNeedsTokenBounds && !mapBbox && demTokenPending;
+  // A failed token request is retryable; only a token that arrived without
+  // bounds means there is nothing to frame.
+  const demTokenFailed = demNeedsTokenBounds && demTokenIsError && !demTokenFetching && !demBoundsArrived;
+  const demWithoutExtent = demNeedsTokenBounds && !mapBbox && !!demToken;
 
   const isRaster = dataset.record_type === 'raster_dataset';
   const isVrt = dataset.record_type === 'vrt_dataset';
@@ -396,6 +459,7 @@ export function DatasetPage() {
   const { featureTable, mapLayerType, tileToken: tileKind } = recordTypeCapabilities(dataset.record_type);
   const canAddToMap = !isTable && mapLayerType !== null;
   const canReupload = featureTable || isRaster;
+  const replacementRefused = refusesReplacement(dataset);
   // DetailPanel deep-links Data/Structure to Overview for record types without
   // those tabs. The page-level map must use the same effective tab, or an
   // activeTab left over from a table-backed dataset would render this one's
@@ -462,9 +526,10 @@ export function DatasetPage() {
   // upload. The header labels both axes so "Unpublish" never sits beside only a
   // "Private" badge.
   const origin = datasetOrigin(dataset);
-  // The table name in the header lets psql, QGIS and ogr2ogr hit the data
-  // directly. Raster/VRT data lives in object storage, so it skips the readout.
-  const showTableReadout = featureTable && Boolean(dataset.table_name);
+  // The table name lets psql, QGIS and ogr2ogr hit the data directly, which is
+  // an editor concern; readers see it in the Details list. Raster/VRT data
+  // lives in object storage, so it skips the readout.
+  const showTableReadout = canEdit && featureTable && Boolean(dataset.table_name);
 
   const statsLine = (
     <>
@@ -515,6 +580,10 @@ export function DatasetPage() {
       // Raster reupload skips the vector schema-preview step. VRT is excluded;
       // it keeps the regenerate action.
       visible: canEdit && canReupload,
+      disabled: replacementRefused,
+      disabledReason: replacementRefused
+        ? t('common:errors.reuploadRegisteredTableUnsupported')
+        : undefined,
       variant: 'outline',
     },
     {
@@ -582,6 +651,7 @@ export function DatasetPage() {
       {datasetJob?.status === 'complete' && (
         <IngestWarningsBanner key={datasetJob.id} job={datasetJob} compact className="mb-3" />
       )}
+      <FeatureIdIssueBanner issue={dataset.feature_id_issue} className="mb-3" />
 
       {/* Hero Data Grid for table datasets (no map) */}
       {isTable && <TableHero />}
@@ -623,10 +693,10 @@ export function DatasetPage() {
               isDrawing ? 'h-[60vh]' : isOverview ? 'h-72 lg:h-96' : 'h-52 lg:h-56',
             )}
           >
-            {tracksHero && heroState === 'loading' && (
+            {tracksHero && !demWithoutExtent && heroState === 'loading' && (
               <Skeleton data-testid="hero-skeleton" className="absolute inset-0 z-10 rounded-lg" />
             )}
-            <MapErrorBoundary>
+            {!demWithoutExtent && !demAwaitingBounds && !demTokenFailed && <MapErrorBoundary>
               <Suspense
                 fallback={
                   <Skeleton
@@ -642,12 +712,13 @@ export function DatasetPage() {
                   // A map keeps every source it was given, so each dataset needs
                   // its own instance (for raster/VRT also per tile kind, DEM or
                   // imagery source type, and DEM extent).
-                  key={`${dataset.id}:${isRasterOrVrt ? `${mapKey}:${dataset.raster?.is_dem ? `dem:${bbox?.join(',')}` : 'img'}` : tileKind ?? 'no-tiles'}`}
-                  bbox={bbox}
+                  key={`${dataset.id}:${isRasterOrVrt ? `${mapKey}:${dataset.raster?.is_dem ? `dem:${mapBbox?.join(',')}` : 'img'}` : tileKind ?? 'no-tiles'}`}
+                  bbox={mapBbox}
                   tableName={dataset.table_name}
                   geometryType={dataset.geometry_type ?? null}
                   hasGenericGeometry={dataset.has_generic_geometry}
                   datasetId={id}
+                  dataRevision={`${dataset.current_version}:${dataset.last_refreshed_at ?? ''}`}
                   columnInfo={dataset.column_info}
                   containerRef={mapContainerRef}
                   canEdit={canEditData && featureTable && !isTable}
@@ -665,18 +736,27 @@ export function DatasetPage() {
                   } : {})}
                 />
               </Suspense>
-            </MapErrorBoundary>
+            </MapErrorBoundary>}
+            {demWithoutExtent && (
+              <div
+                data-testid="dem-no-preview"
+                className="absolute inset-0 flex flex-col items-center justify-center bg-background/80 rounded-lg z-10"
+              >
+                <ImageOff className="size-8 text-muted-foreground mb-2" />
+                <p className="text-sm text-muted-foreground">{t('raster.previewUnavailable')}</p>
+              </div>
+            )}
             {dataset.record_type === 'raster_dataset' && !dataset.raster?.tile_url && heroState === 'loaded' && (
               <div className="absolute bottom-2 start-2 z-10 px-2 py-1 rounded-sm bg-muted/80 text-xs text-muted-foreground">
                 {t('raster.noTiles')}
               </div>
             )}
-            {tracksHero && heroState === 'error' && (
+            {tracksHero && !demWithoutExtent && (heroState === 'error' || demTokenFailed) && (
               <div className="absolute inset-0 flex flex-col items-center justify-center bg-background/80 rounded-lg z-10">
                 <AlertTriangle className="size-8 text-destructive mb-2" />
                 <p className="text-sm text-muted-foreground mb-3">{t('raster.previewUnavailable')}</p>
                 {retryCount < 3 ? (
-                  <Button size="sm" onClick={handleRetry}>{t('raster.retry')}</Button>
+                  <Button size="sm" onClick={() => { if (demNeedsTokenBounds) void refetchDemToken(); handleRetry(); }}>{t('raster.retry')}</Button>
                 ) : (
                   <p className="text-xs text-muted-foreground">{t('raster.tilesProcessing')}</p>
                 )}
@@ -754,6 +834,8 @@ export function DatasetPage() {
       {canEdit && canReupload && (
         <Suspense fallback={null}>
           <ReuploadDialog
+            // A dataset change discards the pending work and the visible state together.
+            key={dataset.id}
             dataset={dataset}
             open={activeDialog === 'reupload'}
             onOpenChange={(open) => setActiveDialog(open ? 'reupload' : null)}

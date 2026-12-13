@@ -214,12 +214,16 @@
     "parquet": "GeoParquet",
     "fgb": "FlatGeobuf",
     "pmtiles": "PMTiles",
+    "kml": "KML",
+    "kmz": "KMZ",
     "duckdbHint": "Interroger avec DuckDB",
     "failed": "Échec de l'exportation"
   },
   "attributes": {
     "noData": "Aucune donnée disponible",
-    "showing": "Affichage {{start}}-{{end}} sur ~{{total}} lignes",
+    "showing_one": "Affichage {{start}}-{{end}} sur ~{{total}} ligne",
+    "showing_many": "Affichage {{start}}-{{end}} sur ~{{total}} de lignes",
+    "showing_other": "Affichage {{start}}-{{end}} sur ~{{total}} lignes",
     "previous": "Précédent",
     "editSaved": "Cellule mise à jour",
     "editFailed": "Échec de la mise à jour de la cellule",
@@ -227,8 +231,12 @@
     "filter": "Filtrer...",
     "filterColumn": "Filtrer {{column}}",
     "noResults": "Aucune ligne correspondante trouvée.",
-    "showingExact": "Affichage {{start}}-{{end}} sur {{total}} lignes",
-    "showingAtLeast": "Affichage {{start}}-{{end}} sur plus de {{total}} lignes",
+    "showingExact_one": "Affichage {{start}}-{{end}} sur {{total}} ligne",
+    "showingExact_many": "Affichage {{start}}-{{end}} sur {{total}} de lignes",
+    "showingExact_other": "Affichage {{start}}-{{end}} sur {{total}} lignes",
+    "showingAtLeast_one": "Affichage {{start}}-{{end}} sur plus de {{total}} ligne",
+    "showingAtLeast_many": "Affichage {{start}}-{{end}} sur plus de {{total}} de lignes",
+    "showingAtLeast_other": "Affichage {{start}}-{{end}} sur plus de {{total}} lignes",
     "rowsPerPage": "Lignes par page",
     "columns": "Colonnes",
     "loadFailed": "Impossible de charger les données. Veuillez réessayer.",
@@ -257,12 +265,42 @@
     "system": "Système",
     "changed": "Modifié :",
     "changedFields": "Modifié : {{fields}}",
+    "exportFormat": "Format : {{format}}",
+    "retentionClearedMissing": "Rétention désactivée : la colonne {{column}} est absente",
+    "retentionClearedNotTemporal": "Rétention désactivée : la colonne {{column}} n’est plus une date ni un horodatage",
+    "retentionClearedOther": "Rétention désactivée : la colonne {{column}} n’est plus utilisable",
     "actions": {
       "metadataEdit": "Métadonnées mises à jour",
       "datasetDelete": "Jeu de données supprimé",
       "datasetCreate": "Jeu de données créé",
       "datasetTransferOwner": "Propriétaire modifié",
-      "datasetRetentionPrune": "Nettoyage de rétention"
+      "datasetRetentionPrune": "Nettoyage de rétention",
+      "datasetExport": "Jeu de données exporté",
+      "datasetDownloadCog": "COG téléchargé",
+      "datasetPointcloudRead": "Nuage de points lu",
+      "datasetRestore": "Jeu de données restauré",
+      "datasetBindingRepair": "Liaisons réparées",
+      "datasetPreviousVersionDetached": "Version précédente détachée",
+      "datasetPreviousVersionDropped": "Version précédente supprimée",
+      "featureInsert": "Entité ajoutée",
+      "featureUpdate": "Entité mise à jour",
+      "featureDelete": "Entité supprimée",
+      "featureBulkInsert": "Entités ajoutées en lot",
+      "featureBulkDelete": "Entités supprimées en lot",
+      "featureReplace": "Entités remplacées",
+      "refreshDispatch": "Actualisation lancée",
+      "refreshSucceeded": "Actualisation réussie",
+      "refreshFailed": "Actualisation échouée",
+      "refreshCancelled": "Actualisation annulée",
+      "refreshBlocked": "Actualisation bloquée",
+      "refreshAbandoned": "Actualisation abandonnée",
+      "reuploadCommit": "Données remplacées",
+      "layerAddColumn": "Colonne ajoutée",
+      "layerRenameColumn": "Colonne renommée",
+      "layerDropColumn": "Colonne supprimée",
+      "layerAlterColumnType": "Type de colonne modifié",
+      "attributeEdit": "Métadonnées d'attribut modifiées",
+      "attributeReset": "Métadonnées d'attribut réinitialisées"
     },
     "retentionPruned_one": "{{formattedCount}} ligne supprimée",
     "retentionPruned_other": "{{formattedCount}} lignes supprimées",
@@ -350,7 +388,10 @@
     "deleting": "Suppression...",
     "deleteDataset": "Supprimer le jeu de données",
     "failed": "Échec de la suppression du jeu de données",
-    "dependentVrtMessage": "Ce jeu de données est utilisé comme source dans les VRTs suivants. Supprimez-le de ces VRTs avant de le supprimer."
+    "dependentVrtMessage": "Ce jeu de données est utilisé comme source dans les VRTs suivants. Supprimez-le de ces VRTs avant de le supprimer.",
+    "hiddenVrts_one": "{{count}} VRT que vous ne pouvez pas voir",
+    "hiddenVrts_many": "{{count}} VRTs que vous ne pouvez pas voir",
+    "hiddenVrts_other": "{{count}} VRTs que vous ne pouvez pas voir"
   },
   "reupload": {
     "title": "Recharger le jeu de données",
@@ -419,6 +460,8 @@
     "reviewReasonsLabel": "Modifications à vérifier",
     "warningSchemaChanges": "Attention : ce rechargement inclut des modifications de schéma qui peuvent affecter les requêtes existantes.",
     "confirmReupload": "Confirmer le rechargement",
+    "crsInvalid": "Saisissez un code EPSG entier, par exemple 27700.",
+    "crsMissing": "GeoLens n'a pas pu lire de système de coordonnées dans ce fichier. Saisissez le code EPSG de ses coordonnées ; le remplacement échoue sans lui.",
     "committingMessage": "Validation du rechargement...",
     "processingMessage": "Traitement du rechargement...",
     "trackingBackground": "Le jeu de données est en cours de mise à jour en arrière-plan.",
@@ -687,13 +730,17 @@
     "accessPermissions": "Qui peut accéder à ce jeu de données",
     "primary": "Principal",
     "copyUrl": "Copier l'URL",
-    "downloadUrl": "Télécharger",
+    "downloadNamed": "Télécharger {{name}}",
+    "downloadTitle": "Téléchargement {{format}}",
+    "copyNamedUrl": "Copier l'URL de {{name}}",
     "downloadFailed": "Échec du téléchargement.",
     "loadError": "Impossible de charger les distributions.",
     "setPrimary": "Définir {{name}} comme principal",
     "currentPrimary": "{{name}} est la distribution principale",
     "primaryUpdated": "Distribution principale mise à jour.",
-    "setPrimaryFailed": "Impossible de définir la distribution principale."
+    "setPrimaryFailed": "Impossible de définir la distribution principale.",
+    "nameWithFormat": "{{name}} ({{format}})",
+    "nameWithPosition": "{{name}} n° {{position}}"
   },
   "publish": {
     "publish": "Publier",
@@ -821,6 +868,10 @@
     "resolution": "Résolution",
     "reviewIssues": "Réviser les problèmes",
     "source": "Source",
+    "derivedFrom": "Dérivé de",
+    "derivedWith": "avec",
+    "derivedUnknownDataset": "un autre jeu de données",
+    "derivedOperationUnknown": "Analyse",
     "tagsTitle": "Étiquettes",
     "vrtType": "Type VRT",
     "detailsTitle": "Détails",
@@ -852,7 +903,8 @@
       "stac": "Référencé à distance depuis un catalogue STAC. La ressource source doit rester disponible.",
       "created": "Créé dans GeoLens et stocké comme un jeu de données propre et modifiable.",
       "vrt": "Composé d’autres jeux de données raster gérés par GeoLens.",
-      "unknown": "Aucune origine lisible par machine n’est enregistrée pour ce jeu de données."
+      "unknown": "Aucune origine lisible par machine n’est enregistrée pour ce jeu de données.",
+      "database": "Importé depuis une base de données connectée. GeoLens garde une copie propre ; une actualisation recopie la table."
     },
     "storage": {
       "upload": "Copie propre",
@@ -861,7 +913,8 @@
       "stac": "Référence distante",
       "created": "Copie propre",
       "vrt": "Composite",
-      "unknown": "Non enregistré"
+      "unknown": "Non enregistré",
+      "database": "Copie propre"
     },
     "openInArcgis": "Ouvrir dans ArcGIS",
     "opensInNewTab": "s'ouvre dans un nouvel onglet",
@@ -874,7 +927,9 @@
       "endpoint": "URL de la source (identifiants retirés)",
       "collection": "Collection STAC",
       "asset": "Ressource STAC",
-      "item": "Élément STAC"
+      "item": "Élément STAC",
+      "connection": "Connexion à la base de données",
+      "sourceTable": "Table source"
     },
     "status": {
       "health": {
@@ -920,7 +975,7 @@
     },
     "refresh": {
       "action": "Actualiser depuis la source",
-      "busyHint": "Une actualisation est déjà en cours. Consultez l'historique des actualisations ci-dessous.",
+      "busyHint": "Une actualisation, un remplacement ou une restauration est déjà en cours. Consultez l'historique des actualisations ci-dessous.",
       "featureEditBlockedHint": "Terminez la modification ou désélectionnez l'entité avant d'actualiser.",
       "dialogTitle": "Actualiser depuis la source",
       "dialogDescription": "Récupère à nouveau les données de ce jeu de données depuis son origine d'importation. Le jeu de données continue de servir ses données actuelles jusqu'à ce que les nouvelles soient prêtes.",
@@ -1336,5 +1391,11 @@
     "confirmDescription_other": "{{formattedCount}} lignes sont antérieures au {{cutoff}}. Les exécutions horaires les suppriment par lots, donc un gros volume peut demander plusieurs exécutions. Cette action est irréversible.",
     "confirmDescription_many": "{{formattedCount}} lignes sont antérieures au {{cutoff}}. Les exécutions horaires les suppriment par lots, donc un gros volume peut demander plusieurs exécutions. Cette action est irréversible.",
     "confirmAction": "Supprimer et enregistrer"
+  },
+  "featureIds": {
+    "repeatTitle": "Identifiants d'entité en double ou manquants",
+    "repeatDescription": "Certaines lignes de cette vue partagent un gid ou n'en ont pas : les cartes, les listes d'entités et l'API OGC peuvent afficher une entité à la place d'une autre ou l'omettre. Donnez à chaque ligne un gid qui lui est propre et ne change pas, comme la clé de sa table de base, puis actualisez le jeu de données.",
+    "unverifiedTitle": "Identifiants d'entité non vérifiés",
+    "unverifiedDescription": "GeoLens n'a pas pu terminer de vérifier que chaque ligne de cette vue a un gid qui lui est propre. Si deux lignes en partagent un, ou si une ligne n'en a pas, les cartes, les listes d'entités et l'API OGC peuvent afficher une entité à la place d'une autre ou l'omettre."
   }
 }

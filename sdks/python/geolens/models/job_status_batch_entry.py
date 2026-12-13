@@ -25,8 +25,18 @@ from uuid import UUID
 if TYPE_CHECKING:
     from ..models.dbf_truncation_collision_warning import DbfTruncationCollisionWarning
     from ..models.job_refresh_run_summary import JobRefreshRunSummary
+    from ..models.manifest_attribute_unmatched_warning import (
+        ManifestAttributeUnmatchedWarning,
+    )
+    from ..models.manifest_collection_refused_warning import (
+        ManifestCollectionRefusedWarning,
+    )
+    from ..models.manifest_groups_left_off_warning import ManifestGroupsLeftOffWarning
+    from ..models.manifest_public_fallback_warning import ManifestPublicFallbackWarning
+    from ..models.manifest_widening_kept_warning import ManifestWideningKeptWarning
     from ..models.mercator_clip_warning import MercatorClipWarning
     from ..models.reserved_rename_warning import ReservedRenameWarning
+    from ..models.zm_dropped_warning import ZmDroppedWarning
 
 
 T = TypeVar("T", bound="JobStatusBatchEntry")
@@ -43,9 +53,13 @@ class JobStatusBatchEntry:
         progress (float | None | Unset):
         current_step (JobStatusBatchEntryCurrentStepType0 | None | Unset):
         error_code (None | str | Unset):
-        warnings (list[DbfTruncationCollisionWarning | MercatorClipWarning | ReservedRenameWarning] | Unset):
+        warnings (list[DbfTruncationCollisionWarning | ManifestAttributeUnmatchedWarning |
+            ManifestCollectionRefusedWarning | ManifestGroupsLeftOffWarning | ManifestPublicFallbackWarning |
+            ManifestWideningKeptWarning | MercatorClipWarning | ReservedRenameWarning | ZmDroppedWarning] | Unset):
         can_retry (bool | Unset):  Default: False.
         refresh_run (JobRefreshRunSummary | None | Unset): The refresh run bound to a reupload or manifest update job.
+        accepted_by_job_id (None | Unset | UUID): For a replacement held for review and since accepted: the job the
+            accept queued, which publishes it. Poll that id from here on. Null otherwise.
     """
 
     id: UUID
@@ -56,12 +70,21 @@ class JobStatusBatchEntry:
     error_code: None | str | Unset = UNSET
     warnings: (
         list[
-            DbfTruncationCollisionWarning | MercatorClipWarning | ReservedRenameWarning
+            DbfTruncationCollisionWarning
+            | ManifestAttributeUnmatchedWarning
+            | ManifestCollectionRefusedWarning
+            | ManifestGroupsLeftOffWarning
+            | ManifestPublicFallbackWarning
+            | ManifestWideningKeptWarning
+            | MercatorClipWarning
+            | ReservedRenameWarning
+            | ZmDroppedWarning
         ]
         | Unset
     ) = UNSET
     can_retry: bool | Unset = False
     refresh_run: JobRefreshRunSummary | None | Unset = UNSET
+    accepted_by_job_id: None | Unset | UUID = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,7 +92,21 @@ class JobStatusBatchEntry:
             DbfTruncationCollisionWarning,
         )
         from ..models.job_refresh_run_summary import JobRefreshRunSummary
+        from ..models.manifest_attribute_unmatched_warning import (
+            ManifestAttributeUnmatchedWarning,
+        )
+        from ..models.manifest_collection_refused_warning import (
+            ManifestCollectionRefusedWarning,
+        )
+        from ..models.manifest_groups_left_off_warning import (
+            ManifestGroupsLeftOffWarning,
+        )
+        from ..models.manifest_public_fallback_warning import (
+            ManifestPublicFallbackWarning,
+        )
+        from ..models.mercator_clip_warning import MercatorClipWarning
         from ..models.reserved_rename_warning import ReservedRenameWarning
+        from ..models.zm_dropped_warning import ZmDroppedWarning
 
         id = str(self.id)
 
@@ -116,6 +153,18 @@ class JobStatusBatchEntry:
                     warnings_item = warnings_item_data.to_dict()
                 elif isinstance(warnings_item_data, DbfTruncationCollisionWarning):
                     warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, MercatorClipWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ZmDroppedWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ManifestCollectionRefusedWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ManifestAttributeUnmatchedWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ManifestPublicFallbackWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ManifestGroupsLeftOffWarning):
+                    warnings_item = warnings_item_data.to_dict()
                 else:
                     warnings_item = warnings_item_data.to_dict()
 
@@ -130,6 +179,14 @@ class JobStatusBatchEntry:
             refresh_run = self.refresh_run.to_dict()
         else:
             refresh_run = self.refresh_run
+
+        accepted_by_job_id: None | str | Unset
+        if isinstance(self.accepted_by_job_id, Unset):
+            accepted_by_job_id = UNSET
+        elif isinstance(self.accepted_by_job_id, UUID):
+            accepted_by_job_id = str(self.accepted_by_job_id)
+        else:
+            accepted_by_job_id = self.accepted_by_job_id
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -153,6 +210,8 @@ class JobStatusBatchEntry:
             field_dict["can_retry"] = can_retry
         if refresh_run is not UNSET:
             field_dict["refresh_run"] = refresh_run
+        if accepted_by_job_id is not UNSET:
+            field_dict["accepted_by_job_id"] = accepted_by_job_id
 
         return field_dict
 
@@ -162,8 +221,22 @@ class JobStatusBatchEntry:
             DbfTruncationCollisionWarning,
         )
         from ..models.job_refresh_run_summary import JobRefreshRunSummary
+        from ..models.manifest_attribute_unmatched_warning import (
+            ManifestAttributeUnmatchedWarning,
+        )
+        from ..models.manifest_collection_refused_warning import (
+            ManifestCollectionRefusedWarning,
+        )
+        from ..models.manifest_groups_left_off_warning import (
+            ManifestGroupsLeftOffWarning,
+        )
+        from ..models.manifest_public_fallback_warning import (
+            ManifestPublicFallbackWarning,
+        )
+        from ..models.manifest_widening_kept_warning import ManifestWideningKeptWarning
         from ..models.mercator_clip_warning import MercatorClipWarning
         from ..models.reserved_rename_warning import ReservedRenameWarning
+        from ..models.zm_dropped_warning import ZmDroppedWarning
 
         d = dict(src_dict)
         id = UUID(d.pop("id"))
@@ -248,8 +321,14 @@ class JobStatusBatchEntry:
         warnings: (
             list[
                 DbfTruncationCollisionWarning
+                | ManifestAttributeUnmatchedWarning
+                | ManifestCollectionRefusedWarning
+                | ManifestGroupsLeftOffWarning
+                | ManifestPublicFallbackWarning
+                | ManifestWideningKeptWarning
                 | MercatorClipWarning
                 | ReservedRenameWarning
+                | ZmDroppedWarning
             ]
             | Unset
         ) = UNSET
@@ -261,8 +340,14 @@ class JobStatusBatchEntry:
                     data: object,
                 ) -> (
                     DbfTruncationCollisionWarning
+                    | ManifestAttributeUnmatchedWarning
+                    | ManifestCollectionRefusedWarning
+                    | ManifestGroupsLeftOffWarning
+                    | ManifestPublicFallbackWarning
+                    | ManifestWideningKeptWarning
                     | MercatorClipWarning
                     | ReservedRenameWarning
+                    | ZmDroppedWarning
                 ):
                     try:
                         if not isinstance(data, dict):
@@ -282,11 +367,67 @@ class JobStatusBatchEntry:
                         return warnings_item_type_1
                     except (TypeError, ValueError, AttributeError, KeyError):
                         pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_2 = MercatorClipWarning.from_dict(data)
+
+                        return warnings_item_type_2
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_3 = ZmDroppedWarning.from_dict(data)
+
+                        return warnings_item_type_3
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_4 = (
+                            ManifestCollectionRefusedWarning.from_dict(data)
+                        )
+
+                        return warnings_item_type_4
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_5 = (
+                            ManifestAttributeUnmatchedWarning.from_dict(data)
+                        )
+
+                        return warnings_item_type_5
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_6 = ManifestPublicFallbackWarning.from_dict(
+                            data
+                        )
+
+                        return warnings_item_type_6
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_7 = ManifestGroupsLeftOffWarning.from_dict(
+                            data
+                        )
+
+                        return warnings_item_type_7
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
                     if not isinstance(data, dict):
                         raise TypeError()
-                    warnings_item_type_2 = MercatorClipWarning.from_dict(data)
+                    warnings_item_type_8 = ManifestWideningKeptWarning.from_dict(data)
 
-                    return warnings_item_type_2
+                    return warnings_item_type_8
 
                 warnings_item = _parse_warnings_item(warnings_item_data)
 
@@ -311,6 +452,25 @@ class JobStatusBatchEntry:
 
         refresh_run = _parse_refresh_run(d.pop("refresh_run", UNSET))
 
+        def _parse_accepted_by_job_id(data: object) -> None | Unset | UUID:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, str):
+                    raise TypeError()
+                accepted_by_job_id_type_0 = UUID(data)
+
+                return accepted_by_job_id_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(None | Unset | UUID, data)
+
+        accepted_by_job_id = _parse_accepted_by_job_id(
+            d.pop("accepted_by_job_id", UNSET)
+        )
+
         job_status_batch_entry = cls(
             id=id,
             status=status,
@@ -321,6 +481,7 @@ class JobStatusBatchEntry:
             warnings=warnings,
             can_retry=can_retry,
             refresh_run=refresh_run,
+            accepted_by_job_id=accepted_by_job_id,
         )
 
         job_status_batch_entry.additional_properties = d

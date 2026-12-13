@@ -4,9 +4,12 @@ import logging
 import math
 import os
 import posixpath
+import re
 import shutil
 import subprocess
+from pathlib import Path
 
+from app.core.failure_reason import FixedReason
 from app.core.geo import LON_EPSILON_DEGREES, wrap_longitude
 
 # Re-exported. The clamps live in platform/ so modules/catalog/ can reach them;
@@ -379,12 +382,167 @@ def shift_vrt_longitude_frame(vrt_path: str) -> None:
     tree.write(vrt_path, encoding="utf-8", xml_declaration=True)
 
 
+def vrt_resampling(*, is_dem: bool) -> str | None:
+    """The ``gdalbuildvrt -r`` value for a mosaic, or None to leave it out.
+
+    Continuous elevation data resamples with bilinear, so a coarse member
+    does not repeat its pixels as blocks at the mosaic's resolution. Any
+    other raster keeps nearest, so categorical values are never blended
+    into values no source holds. Nearest is gdalbuildvrt's default, so it
+    is omitted: a non-DEM mosaic stays byte-identical to a plain build.
+    """
+    return "bilinear" if is_dem else None
+
+
+class VrtMemberRejected(RuntimeError):
+    """gdalbuildvrt would have left a member out of the VRT."""
+
+
+# gdalbuildvrt's reasons for leaving a member out, matched by a fragment so
+# the message states the category and repeats nothing read from the member.
+# gdalbuildvrt compares every member with the first, so a difference names the
+# first and the members that differ from it, whichever is the odd one out.
+_CRS_DIFFERS = FixedReason(
+    "The VRT was not built: member {first} has a different coordinate reference system from "
+    "member(s) {members}.",
+    code="vrt_member_crs_differs",
+)
+_BANDS_DIFFER = FixedReason(
+    "The VRT was not built: member {first} has a different number of bands from "
+    "member(s) {members}.",
+    code="vrt_member_band_count_differs",
+)
+_DATA_TYPE_DIFFERS = FixedReason(
+    "The VRT was not built: member {first} has a different band data type from "
+    "member(s) {members}.",
+    code="vrt_member_data_type_differs",
+)
+_COLOR_INTERPRETATION_DIFFERS = FixedReason(
+    "The VRT was not built: member {first} has a different band color interpretation from "
+    "member(s) {members}.",
+    code="vrt_member_color_interpretation_differs",
+)
+_COLOR_TABLE_DIFFERS = FixedReason(
+    "The VRT was not built: member {first} has a different color table from "
+    "member(s) {members}.",
+    code="vrt_member_color_table_differs",
+)
+_NOT_NORTH_UP = FixedReason(
+    "The VRT was not built: member(s) {members} are not georeferenced north-up "
+    "without rotation, as every member of a mosaic must be.",
+    code="vrt_member_not_north_up",
+)
+_SKIP_REASONS: tuple[tuple[str, FixedReason], ...] = (
+    ("projection", _CRS_DIFFERS),
+    ("band numbers", _BANDS_DIFFER),
+    ("data type", _DATA_TYPE_DIFFERS),
+    ("color interpretation", _COLOR_INTERPRETATION_DIFFERS),
+    ("color table", _COLOR_TABLE_DIFFERS),
+    ("positive NS resolution", _NOT_NORTH_UP),
+    ("rotated", _NOT_NORTH_UP),
+    ("ungeoreferenced", _NOT_NORTH_UP),
+)
+_UNREADABLE = FixedReason(
+    "The VRT was not built: member(s) {members} could not be opened.",
+    code="vrt_member_unreadable",
+)
+_LEFT_OUT = FixedReason(
+    "The VRT was not built: member(s) {members} would be left out of it, as a "
+    "member smaller than one pixel at the chosen resolution is.",
+    code="vrt_member_below_one_pixel",
+)
+_NOT_COMBINED = FixedReason(
+    "The VRT was not built: member(s) {members} can't be combined with member {first}.",
+    code="vrt_member_rejected",
+)
+# GDAL ends some reasons with a period before "Skipping" and some without.
+_SKIPPED_RE = re.compile(r"^Warning \d+: (?P<reason>.*?)\.? Skipping (?P<path>.+)$")
+_CANT_OPEN = "Can't open "
+_STRICT_REFUSAL = "gdalbuildvrt does not support "
+
+
+def _skip_reason(reason: str) -> FixedReason:
+    """The sentence for a member GDAL skips for ``reason``."""
+    for fragment, sentence in _SKIP_REASONS:
+        if fragment in reason:
+            return sentence
+    return _NOT_COMBINED
+
+
+def _skipped_members(
+    cmd: list[str], source_paths: list[str], output_path: str
+) -> list[tuple[int, FixedReason]]:
+    """Each member a non-strict build leaves out, with its ``_skip_reason``.
+
+    ``-strict`` reports why a build failed but not which member caused it,
+    so the same build runs again without it into a scratch file and the
+    members it skips are read from its warnings.
+    """
+    check_path = f"{output_path}.check.vrt"
+    check_cmd = [
+        "-non_strict" if arg == "-strict" else check_path if arg == output_path else arg
+        for arg in cmd
+    ]
+    try:
+        result = run_gdal(check_cmd, env=gdal_safe_env(), tool="gdalbuildvrt")
+    finally:
+        Path(check_path).unlink(missing_ok=True)
+    skipped: list[tuple[int, FixedReason]] = []
+    for line in result.stderr.splitlines():
+        match = _SKIPPED_RE.match(line)
+        if match is None:
+            continue
+        reason, path = match["reason"], match["path"]
+        if path == "it" and reason.startswith(_CANT_OPEN):
+            path, sentence = reason[len(_CANT_OPEN) :], _UNREADABLE
+        else:
+            sentence = _skip_reason(reason)
+        if path in source_paths:
+            skipped.append((source_paths.index(path), sentence))
+    return skipped
+
+
+def _member_rejection(
+    skipped: list[tuple[int, FixedReason]], names: list[str]
+) -> FixedReason:
+    """The failure reason for the members a build would leave out."""
+    sentences = {sentence for _, sentence in skipped}
+    sentence = sentences.pop() if len(sentences) == 1 else _NOT_COMBINED
+    return sentence.fill(
+        first=names[0], members=", ".join(names[i] for i, _ in skipped)
+    )
+
+
+def _absent_members(output_path: str, source_paths: list[str]) -> list[int]:
+    """The members a successful build still left out of the VRT it wrote.
+
+    An output that can't be read is left to the metadata read that follows
+    every build, as the seam correction leaves it.
+    """
+    from xml.etree.ElementTree import ParseError, parse
+
+    try:
+        tree = parse(output_path)
+    except (OSError, ParseError):
+        return []
+    base = os.path.dirname(output_path)
+    present = set()
+    for node in tree.iter("SourceFilename"):
+        name = node.text or ""
+        if node.get("relativeToVRT") == "1":
+            name = os.path.normpath(os.path.join(base, name))
+        present.add(name)
+    return [i for i, path in enumerate(source_paths) if path not in present]
+
+
 def _build_vrt(
     source_paths: list[str],
     output_path: str,
     resolution_strategy: str,
     *,
     separate: bool = False,
+    is_dem: bool = False,
+    member_names: list[str] | None = None,
 ) -> str:
     """Core VRT builder wrapping gdalbuildvrt.
 
@@ -393,19 +551,47 @@ def _build_vrt(
         output_path: Destination .vrt file path (must be writable).
         resolution_strategy: One of "finest", "coarsest", or "average".
         separate: If True, pass ``-separate`` to produce a band-stack VRT.
+        is_dem: If True, the members are elevation data and the mosaic
+            resamples with bilinear; otherwise it resamples with nearest
+            so categorical rasters keep their exact values.
+        member_names: How the failure message names each source, in the
+            same order; by default its position.
 
     Raises:
+        VrtMemberRejected: If gdalbuildvrt would leave a source out.
         RuntimeError: If gdalbuildvrt exits with a non-zero return code.
         KeyError: If an unrecognised resolution_strategy is supplied.
     """
     gdal_res = _RES_MAP[resolution_strategy]
-    cmd = ["gdalbuildvrt"]
+    # Without -strict, gdalbuildvrt skips a member it can't combine with the
+    # first (another CRS, band count or data type, palette beside gray, or
+    # one it can't open) with a warning and exits 0.
+    cmd = ["gdalbuildvrt", "-strict"]
     if separate:
         cmd.append("-separate")
-    cmd.extend(["-resolution", gdal_res, output_path, *source_paths])
+    cmd.extend(["-resolution", gdal_res])
+    resampling = vrt_resampling(is_dem=is_dem)
+    if resampling is not None:
+        cmd.extend(["-r", resampling])
+    cmd.extend([output_path, *source_paths])
     result = run_gdal(cmd, env=gdal_safe_env(), tool="gdalbuildvrt")
+    names = member_names or [str(i + 1) for i in range(len(source_paths))]
     if result.returncode != 0:
+        skipped = (
+            _skipped_members(cmd, source_paths, output_path)
+            if _STRICT_REFUSAL in result.stderr or _CANT_OPEN in result.stderr
+            else []
+        )
+        if skipped:
+            raise VrtMemberRejected(_member_rejection(skipped, names))
         raise RuntimeError(f"gdalbuildvrt failed: {result.stderr}")
+    # -strict passes a member the chosen resolution shrinks below one pixel
+    # and drops it from the VRT anyway.
+    absent = _absent_members(output_path, source_paths)
+    if absent:
+        raise VrtMemberRejected(
+            _member_rejection([(i, _LEFT_OUT) for i in absent], names)
+        )
     # Corrects the antimeridian frame after the build, from the XML
     # gdalbuildvrt wrote; opens nothing and no-ops unless sources straddle ±180.
     shift_vrt_longitude_frame(output_path)
@@ -417,13 +603,23 @@ def build_vrt(
     source_paths: list[str],
     output_path: str,
     resolution_strategy: str,
+    *,
+    is_dem: bool = False,
+    member_names: list[str] | None = None,
 ) -> str:
-    """Build a VRT file. Dispatches to mosaic or band-stack based on vrt_type."""
+    """Build a VRT file. Dispatches to mosaic or band-stack based on vrt_type.
+
+    ``is_dem`` selects the resampling: bilinear for elevation mosaics,
+    nearest for everything else (see :func:`vrt_resampling`).
+    ``member_names`` name the sources in a :class:`VrtMemberRejected`.
+    """
     return _build_vrt(
         source_paths,
         output_path,
         resolution_strategy,
         separate=(vrt_type == "band_stack"),
+        is_dem=is_dem,
+        member_names=member_names,
     )
 
 
@@ -450,27 +646,31 @@ def overview_keys_for(vrt_key: str) -> list[str]:
     ]
 
 
-def members_lack_overviews(source_paths: list[str]) -> bool:
-    """Whether any member has no internal overviews, so a low-zoom read is full-size.
+def mosaic_needs_overview(vrt_path: str) -> bool:
+    """Whether GDAL exposes no overviews for the VRT, so a low-zoom read is full-size.
 
-    A member without overviews makes every coarse read decode it at full
-    resolution, so a single such member is enough. Stops at the first one.
-    A member the probe cannot read counts as lacking them: a broken member
-    fails the translate safely, and skipping would hide it from every
+    GDAL derives a VRT's overviews from its member's only when there is one
+    member. A mosaic of several has none even when every member has its own,
+    and a reprojected low-zoom read then decodes the full grid. Opening the VRT
+    reads its members, which can sit in object storage, so the probe gets the
+    render timeout. A VRT the probe cannot read counts as needing one: a broken
+    member fails the translate safely, and skipping would hide it from every
     low-zoom read.
     """
-    from app.processing.raster.probe import RasterProbeError, read_raster_metadata
+    from app.processing.raster.probe import (
+        RENDER_TIMEOUT_SECONDS,
+        RasterProbeError,
+        read_raster_metadata,
+    )
 
-    for path in source_paths:
-        try:
-            if not read_raster_metadata(path).get("overview_levels"):
-                return True
-        except RasterProbeError:
-            return True
-    return False
+    try:
+        meta = read_raster_metadata(vrt_path, timeout=RENDER_TIMEOUT_SECONDS)
+    except RasterProbeError:
+        return True
+    return not meta.get("overview_levels")
 
 
-# Bytes per sample by VRT data type, for the scratch-space estimate.
+# Bytes per sample by VRT data type, for the overview size estimate.
 _SAMPLE_BYTES = {
     "Byte": 1,
     "Int8": 1,
@@ -504,14 +704,38 @@ def _unshareable_reason(root, bands) -> str | None:
     return None
 
 
-def _overview_exceeds_free_space(vrt_path: str, root, bands) -> bool:
-    """Whether the half-resolution image, uncompressed, would not fit beside the VRT."""
-    estimate = sum(
-        (int(root.get("rasterXSize")) // 2)
-        * (int(root.get("rasterYSize")) // 2)
-        * _SAMPLE_BYTES.get(band.get("dataType", ""), 8)
-        for band in bands
+def _overview_bytes(root, bands) -> int:
+    """The half-resolution image's size, uncompressed."""
+    from app.processing.raster.probe import uncompressed_bytes
+
+    return uncompressed_bytes(
+        int(root.get("rasterXSize")) // 2,
+        int(root.get("rasterYSize")) // 2,
+        (_SAMPLE_BYTES.get(band.get("dataType", ""), 8) for band in bands),
     )
+
+
+def _overview_exceeds_size_limit(estimate: int) -> bool:
+    """Whether the half-resolution image is over ``MAX_RASTER_UNCOMPRESSED_MB``.
+
+    Members far apart give a mosaic a large, mostly empty grid, and the
+    translate's time follows the grid, not the members.
+    """
+    from app.processing.raster.probe import raster_size_limit_mb
+
+    limit_mb = raster_size_limit_mb()
+    if estimate <= limit_mb * 1024 * 1024:
+        return False
+    logger.info(
+        "VRT overview skipped: %d bytes uncompressed, over the %d MB raster limit",
+        estimate,
+        limit_mb,
+    )
+    return True
+
+
+def _overview_exceeds_free_space(vrt_path: str, estimate: int) -> bool:
+    """Whether the half-resolution image, uncompressed, would not fit beside the VRT."""
     free = shutil.disk_usage(posixpath.dirname(vrt_path) or ".").free
     if estimate > free:
         logger.info(
@@ -522,12 +746,12 @@ def _overview_exceeds_free_space(vrt_path: str, root, bands) -> bool:
     return estimate > free
 
 
-def add_vrt_overview(vrt_path: str, source_paths: list[str]) -> list[str] | None:
+def add_vrt_overview(vrt_path: str) -> list[str] | None:
     """Build overview images beside a VRT and reference each from every band.
 
-    Returns the files, finest first, or None when every member already has
-    overviews or the build was skipped or failed (the VRT is then left as it
-    was). The first is a half-resolution COG; each next one halves the previous
+    Returns the files, finest first, or None when GDAL already exposes
+    overviews for the VRT or the build was skipped or failed (the VRT is then
+    left as it was). The first is a half-resolution COG; each next one halves the previous
     until the longer side is at most 512 px, resampled by ``nearest`` for integer
     data and ``average`` for float. GDAL lists only the levels named by
     ``<Overview>`` elements, and TiTiler opens with
@@ -551,12 +775,15 @@ def add_vrt_overview(vrt_path: str, source_paths: list[str]) -> list[str] | None
     if reason:
         logger.info("VRT overview skipped: %s", reason)
         return None
-    if not members_lack_overviews(source_paths):
+    if not mosaic_needs_overview(vrt_path):
         return None
 
     from app.processing.raster.cog import _is_float_dtype
 
-    if _overview_exceeds_free_space(vrt_path, root, bands):
+    estimate = _overview_bytes(root, bands)
+    if _overview_exceeds_size_limit(estimate) or _overview_exceeds_free_space(
+        vrt_path, estimate
+    ):
         return None
 
     # The COG driver would resample integer classes with cubic and invent

@@ -61,7 +61,9 @@ function parseTableConfig(config: unknown): TableConfig | null {
 
 export const tableWidget = defineWidget<TableConfig>({
   type: 'table',
-  v: 1,
+  v: 2,
+  storedVersion: () => 1,
+  filterVersion: 2,
   surfaces: ['dashboard'],
   labelKey: 'types.table.label',
   i18nKeys: [
@@ -97,6 +99,7 @@ export const tableWidget = defineWidget<TableConfig>({
   dataRequest: (config) => ({
     op: 'group_by',
     group_column: config.group_column,
+    blank_text_as_null: true,
     stats: config.stats.map(({ stat, column }) => ({
       stat: aggregateStat(stat),
       ...(column === null ? {} : { column }),

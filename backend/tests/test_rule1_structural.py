@@ -272,6 +272,10 @@ ALLOWLIST: dict[str, str] = {
         "duplicate-source check scoped to the caller's own records "
         "(Record.created_by == user.id)"
     ),
+    "app.modules.catalog.sources.database_router.import_database_table": (
+        "duplicate-source check scoped to the caller's own records "
+        "(Record.created_by == user.id)"
+    ),
     # Batch duplicate check on Dataset.source_url for STAC imports; gated by
     # create_layers. Reveals only that an href (which the caller supplied) is
     # already registered — no record content is returned.
@@ -303,19 +307,21 @@ ALLOWLIST: dict[str, str] = {
         "ops-gated (manage_users / manage_tenants); acts on the stale set, "
         "returns counts and no job content"
     ),
-    # On the single-job status/retry routes:
-    # Owner-or-policy: creator passes, everyone else goes through
-    # _can_access_another_users_job (the effective permission matrix), and a
-    # refusal answers 404 "Job not found", identical to an unknown id.
-    # Cross-user publish keys are rejected earlier without a permission-denial
-    # record; policy refusals are still recorded as permission denials.
+    # The status routes pass the job's creator and the account whose held file
+    # replacement the job was accepted from; retry passes the creator. Any
+    # other caller goes through _can_access_another_users_job.
+    #
+    # A refusal answers as an unknown id does. Cross-user publish keys are
+    # rejected earlier without a permission-denial record; policy refusals
+    # are still recorded as permission denials.
     "app.platform.jobs.router.get_job_status": (
-        "owner-or-policy via _may_read_job; a refused id is "
-        'reported as 404 "Job not found", identical to an unknown id'
+        "creator, held-replacement submitter or policy via _may_read_job; a "
+        'refused id is reported as 404 "Job not found", identical to an '
+        "unknown id"
     ),
     "app.platform.jobs.router.get_job_statuses": (
-        "owner-or-policy via _may_read_job; a refused id is "
-        "reported as not_found, identical to an unknown id"
+        "creator, held-replacement submitter or policy via _may_read_job; a "
+        "refused id is reported as not_found, identical to an unknown id"
     ),
     "app.platform.jobs.router.retry_job": (
         "owner-or-policy via _can_access_another_users_job; a refused id is "
@@ -1226,6 +1232,142 @@ def test_every_map_fetching_handler_checks_the_map() -> None:
     )
 
 
+# Catalog modules the processing side reaches only through a ProcessingPort
+# method, which the route walk can't follow: each names its entry point and
+# the guards that entry must reach.
+_PORT_REACHED_MODULES: dict[str, tuple[str, frozenset[str]]] = {
+    # Publish manifest maps: the map a key names is written only by its owner
+    # or an admin, and every layer's dataset must be one the caller can read.
+    "app.modules.catalog.maps.manifest_apply": (
+        "apply_manifest_maps",
+        frozenset(
+            {
+                "check_map_ownership",
+                "bulk_check_dataset_access",
+                "apply_visibility_filter",
+            }
+        ),
+    ),
+}
+
+
+# Port-reached functions that read a guarded model without a guard, each by
+# design. Asserted exact.
+_PORT_REACHED_ALLOWLIST: dict[str, str] = {
+    "app.modules.catalog.maps.manifest_apply._settling_now": (
+        "reads only whether a pending or running job writes into datasets "
+        "_readable_datasets already returned to the caller; returns no job"
+    ),
+}
+
+
+def _module_functions(module: Any) -> list[Any]:
+    return [
+        obj
+        for obj in vars(module).values()
+        if inspect.isfunction(obj) and obj.__module__ == module.__name__
+    ]
+
+
+def _reached_from(entry: Any, functions: list[Any]) -> list[Any]:
+    """``entry`` and the module functions it names, called or passed on, one
+    after another."""
+    by_name = {fn.__name__: fn for fn in functions}
+    reached = {entry.__name__: entry}
+    queue = [entry]
+    while queue:
+        tree = _parse(_source_of(queue.pop()))
+        for node in ast.walk(tree) if tree is not None else ():
+            name = node.id if isinstance(node, ast.Name) else None
+            if name in by_name and name not in reached:
+                reached[name] = by_name[name]
+                queue.append(by_name[name])
+    return list(reached.values())
+
+
+def _delegates_to(method: Any, module_path: str, entry: str) -> bool:
+    """Whether ``method`` imports ``entry`` from ``module_path`` and calls it."""
+    tree = _parse(_source_of(method))
+    if tree is None:
+        return False
+    imported = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == module_path
+        and any(alias.name == entry and alias.asname is None for alias in node.names)
+        for node in ast.walk(tree)
+    )
+    called = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == entry
+        for node in ast.walk(tree)
+    )
+    return imported and called
+
+
+@pytest.mark.architecture
+def test_port_reached_catalog_reads_are_guarded() -> None:
+    """Every function in a port-reached module that fetches a guarded model
+    calls a guard itself or in a helper it calls, a Map fetch a map guard,
+    and the entry, through the module functions it calls, reaches every
+    guard it names.
+
+    The default port must delegate the entry, so a module that stops being
+    reached is noticed rather than kept here."""
+    import importlib
+
+    from app.platform.extensions.defaults import DefaultProcessingPort
+
+    for module_path, (entry, required) in _PORT_REACHED_MODULES.items():
+        module = importlib.import_module(module_path)
+        assert _delegates_to(
+            getattr(DefaultProcessingPort, entry), module_path, entry
+        ), f"DefaultProcessingPort.{entry} no longer calls {module_path}.{entry}"
+        fetching: set[str] = set()
+        unguarded: list[str] = []
+        evidence_by_name: dict[str, str] = {}
+        functions = _module_functions(module)
+        reached: set[str] = set()
+        for fn in _reached_from(getattr(module, entry), functions):
+            reached |= _scan_effective(fn, _source_of(fn))[1]
+        for fn in functions:
+            evidence, guards, map_fetch = _scan_effective(fn, _source_of(fn))
+            if not evidence:
+                continue
+            fetching.add(fn.__name__)
+            if not guards or (map_fetch and not guards & _MAP_WRITE_GUARDS):
+                unguarded.append(f"{module_path}.{fn.__name__}")
+                evidence_by_name[f"{module_path}.{fn.__name__}"] = evidence[0]
+        assert fetching, f"no fetch detected in {module_path}; the scan is blind"
+        missing = sorted(set(unguarded) - set(_PORT_REACHED_ALLOWLIST))
+        assert not missing, (
+            "Rule 1 violation: port-reached function(s) fetch a guarded model "
+            "without a sanctioned guard:\n  "
+            + "\n  ".join(f"{name}: {evidence_by_name[name]}" for name in missing)
+        )
+        stale = sorted(
+            name
+            for name in _PORT_REACHED_ALLOWLIST
+            if name.startswith(f"{module_path}.") and name not in unguarded
+        )
+        assert not stale, f"Stale _PORT_REACHED_ALLOWLIST entries: {stale}"
+        missing = sorted(required - reached)
+        assert not missing, f"{module_path}.{entry} no longer reaches {missing}"
+
+
+def test_port_reached_scan_sees_the_manifest_map_reads() -> None:
+    """Liveness: the reads this guard is for are the ones it detects."""
+    from app.modules.catalog.maps import manifest_apply
+
+    for fn in (manifest_apply._writable_map, manifest_apply._readable_datasets):
+        evidence, guards, _ = _scan_effective(fn, _source_of(fn))
+        assert evidence and guards, f"{fn.__name__}: {evidence} {guards}"
+    _, _, map_fetch = _scan_effective(
+        manifest_apply._writable_map, _source_of(manifest_apply._writable_map)
+    )
+    assert map_fetch
+
+
 # A map guard says nothing about a story, so a stories route that fetches a
 # Story needs a story guard; a write needs the ownership guard.
 _STORY_READ_GUARDS = frozenset(
@@ -1274,7 +1416,8 @@ def test_every_story_route_checks_the_story() -> None:
 def _disclosure_deciders() -> tuple[Any, ...]:
     """The predicates that settle how much of a run's record a caller sees.
 
-    ``_may_read_job`` is the owner-or-policy answer, owners included, over
+    ``_may_read_job`` passes the job's creator and the account whose held
+    file replacement the job was accepted from, and sends anyone else to
     ``_can_access_another_users_job``: the caller gets the whole row or is
     refused. ``can_view_dataset_provenance`` is
     the graded answer ``list_dataset_refresh_runs`` uses: the full payload
@@ -1979,7 +2122,11 @@ def test_delegated_guards_still_enforce_access() -> None:
         "restricted grants would stop resolving"
     )
 
-    from app.modules.catalog.search import service_candidates, service_datasets
+    from app.modules.catalog.search import (
+        service_candidates,
+        service_datasets,
+        service_semantic,
+    )
 
     # The shared candidate selection is credited as a guard only
     # while it still routes every base statement through apply_visibility_filter.
@@ -1988,8 +2135,19 @@ def test_delegated_guards_still_enforce_access() -> None:
     )
     # The results PAGE statement is vetted by its own direct call, which the
     # count's credited select_candidates call does not cover.
-    assert "vetting_filters" in _calls_in(service_datasets.search_datasets), (
-        "search search_datasets no longer vets its page statement"
+    assert "vetting_filters" in _calls_in(service_datasets._dataset_page), (
+        "search _dataset_page no longer vets its page statement"
+    )
+    assert "_dataset_page" in _calls_in(service_datasets.search_dataset_page), (
+        "search search_dataset_page no longer pages through _dataset_page"
+    )
+    assert _calls_in(service_datasets.search_datasets) == {"search_dataset_page"}, (
+        "search search_datasets no longer pages through search_dataset_page"
+    )
+    # The semantic page loads its ranked ids through the vetted statement it is
+    # handed, so an id that stopped passing visibility stays off the page.
+    assert "select" not in _calls_in(service_semantic._run_rrf_merge), (
+        "search _run_rrf_merge builds its own page statement instead of the vetted one"
     )
     vetting_calls = _calls_in(service_candidates.vetting_filters)
     assert "apply_visibility_filter" in vetting_calls, (
@@ -2003,11 +2161,17 @@ def test_delegated_guards_still_enforce_access() -> None:
 
     tile_auth_calls = _calls_in(tiles_router._authorize_vector_tile_request)
     assert {
-        "verify_tile_signature",
+        "_signed_template_authorizes",
         "validate_embed_token_access",
     } <= tile_auth_calls, (
         "tiles _authorize_vector_tile_request no longer verifies tile "
         "signatures / embed tokens"
+    )
+    assert {"verify_tile_signature", "embed_token_still_admits"} <= _calls_in(
+        tiles_router._signed_template_authorizes
+    ), (
+        "tiles _signed_template_authorizes no longer verifies the signature "
+        "and the liveness of the embed token a template names"
     )
     assert "check_dataset_access" in tile_auth_calls, (
         "tiles _authorize_vector_tile_request no longer delegates a caller's "

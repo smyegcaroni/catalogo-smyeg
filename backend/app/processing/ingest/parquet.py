@@ -23,6 +23,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from sqlalchemy import text
 
+from app.core.async_io import run_in_thread_draining
+from app.platform.sql_text import quote_ident_for_text
+
 if TYPE_CHECKING:
     from app.processing.ingest.ogr import OgrinfoResult
 
@@ -350,7 +353,8 @@ async def parquet_info(file_path: str, sample_limit: int = 0) -> "OgrinfoResult"
             info["sample_rows"] = rows
         return info
 
-    return await asyncio.to_thread(_read)
+    # Drained, so a cancelled preview keeps its slot until the read stops.
+    return await run_in_thread_draining(_read)
 
 
 def _column_plan(
@@ -420,9 +424,6 @@ async def load_parquet_to_postgis(
         pf.metadata.num_rows, len(plan) + (1 if geom_col is not None else 0)
     )
 
-    def _q(ident: str) -> str:
-        return '"' + ident.replace('"', '""') + '"'
-
     has_z = has_m = False
     if geom_col is not None:
         has_z, has_m = await asyncio.to_thread(
@@ -430,7 +431,9 @@ async def load_parquet_to_postgis(
         )
 
     ddl_cols = ["gid serial PRIMARY KEY"]
-    ddl_cols += [f"{_q(pg_name)} {pg_type}" for _, pg_name, pg_type, _ in plan]
+    ddl_cols += [
+        f"{quote_ident_for_text(pg_name)} {pg_type}" for _, pg_name, pg_type, _ in plan
+    ]
     if geom_col is not None:
         # A 2D typmod rejects Z WKB ("Geometry has Z dimension but column
         # does not"), so the type follows the source's dimensions.
@@ -441,7 +444,7 @@ async def load_parquet_to_postgis(
         }.get((has_z, has_m), "Geometry")
         ddl_cols.append(f"_geolens_geom geometry({gtype}, {int(srid)})")
 
-    insert_cols = [_q(pg_name) for _, pg_name, _, _ in plan]
+    insert_cols = [quote_ident_for_text(pg_name) for _, pg_name, _, _ in plan]
     insert_vals = [f":p{i}" for i in range(len(plan))]
     if geom_col is not None:
         insert_cols.append("_geolens_geom")

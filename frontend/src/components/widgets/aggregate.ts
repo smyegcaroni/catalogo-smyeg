@@ -51,11 +51,23 @@ export function aggregateResult<Op extends keyof AggregateResults>(
 }
 
 /**
- * An exact aggregate value in the reader's locale. The endpoint sends a number
- * JSON can't carry exactly, such as an integer past 2^53, as text.
+ * Decimals worth printing: none once a value reaches 1,000, two from 1 up, and
+ * enough below 1 to show two significant digits, so 0.004 doesn't read "0".
+ */
+export function aggregateFractionDigits(value: number): number {
+  const magnitude = Math.abs(value);
+  if (magnitude >= 1000) return 0;
+  if (magnitude >= 1 || magnitude === 0 || !Number.isFinite(magnitude)) return 2;
+  return Math.min(Math.max(2, Math.ceil(-Math.log10(magnitude)) + 1), 20);
+}
+
+/**
+ * An aggregate value in the reader's locale, rounded to the decimals that
+ * matter. The endpoint sends a number JSON can't carry exactly, such as an
+ * integer past 2^53, as text, and that text keeps every digit.
  */
 export function formatAggregateValue(value: number | string | null | undefined): string {
-  if (typeof value === 'number') return formatNumber(value, { maximumFractionDigits: 2 });
+  if (typeof value === 'number') return formatNumber(value, { maximumFractionDigits: aggregateFractionDigits(value) });
   if (typeof value === 'string') {
     return /^-?\d+$/.test(value) ? new Intl.NumberFormat(i18n.language).format(BigInt(value)) : value;
   }

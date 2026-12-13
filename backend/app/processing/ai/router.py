@@ -21,7 +21,11 @@ from app.processing.ai.chat_service import (
     build_dataset_chat_system_prompt,
     chat_edit_map,
 )
-from app.processing.ai.llm_loop import ToolLoopExhaustedError
+from app.processing.ai.llm_loop import (
+    ToolLoopExhaustedError,
+    UserFacingAIError,
+    safe_stream_error_message,
+)
 from app.processing.ai.schemas import (
     ChatMapLayer,
     ChatRequest,
@@ -166,6 +170,9 @@ def _sse_error_event(
 # Shared permission handle so the availability probe and the budget gate below
 # resolve the same `use_ai_chat` check exactly once.
 _require_ai_chat = require_permission("use_ai_chat")
+# Generation creates a map, which POST /maps/ allows only with edit_metadata.
+# Route dependencies run before the budget gate and the handler.
+_CREATES_A_MAP = [Depends(require_permission("edit_metadata"))]
 
 
 class AIAvailabilityResponse(BaseModel):
@@ -257,12 +264,19 @@ _IN_FLIGHT_SLOT_TTL_SECONDS = 600
 
 
 async def _claim_in_flight_slot(user: Identity) -> tuple[str, str] | None:
-    """Take one of the user's in-flight slots: ``(key, token)``, or None when all are held."""
+    """Take one of the user's in-flight slots: ``(key, token)``, or None when all are held.
+
+    With Valkey configured but unreachable no slot is granted, since per-worker
+    slots would multiply the bound by the worker count. Without Valkey the
+    process-local cache holds the slots.
+    """
     cache = get_cache()
     token = uuid_mod.uuid4().hex
     for slot in range(_MAX_AI_REQUESTS_IN_FLIGHT):
         key = f"ai:in_flight:{user.id}:{slot}"
-        if await cache.set_if_absent(key, token, ttl=_IN_FLIGHT_SLOT_TTL_SECONDS):
+        if await cache.set_if_absent(
+            key, token, ttl=_IN_FLIGHT_SLOT_TTL_SECONDS, security=True
+        ):
             return key, token
     return None
 
@@ -418,6 +432,7 @@ async def _validate_chat_layers(
     response_model=MapGenerateResponse,
     responses={502: BAD_GATEWAY_RESPONSE},
     summary="Generate a map from a prompt",
+    dependencies=_CREATES_A_MAP,
 )
 @limiter.limit(_AI_GENERATE_LIMIT)
 async def generate_map_endpoint(
@@ -450,6 +465,7 @@ async def generate_map_endpoint(
     response_class=EventSourceResponse,
     responses=_MAP_STREAM_RESPONSES,
     summary="Generate a map from a prompt as a stream",
+    dependencies=_CREATES_A_MAP,
 )
 @limiter.limit(_AI_GENERATE_LIMIT)
 async def generate_map_stream_endpoint(
@@ -775,7 +791,8 @@ async def _call_llm_endpoint(
     """Shared error handler for AI endpoints (chat, generate-map, metadata).
 
     Maps the standard LLM exception taxonomy to HTTP errors:
-      - ValueError                      → 422 (caller-supplied detail)
+      - ValueError                      → 422; only a ``UserFacingAIError``
+                                          message reaches the caller
       - ToolLoopExhaustedError          → 422 (when tool_loop_message is set)
       - APIConnectionError (provider)   → 502 "Could not connect to LLM provider"
       - APIError (provider)             → 502 "LLM provider returned an error"
@@ -792,9 +809,11 @@ async def _call_llm_endpoint(
     try:
         return await coro
     except ValueError as e:
+        if not isinstance(e, UserFacingAIError):
+            logger.warning(f"{error_prefix} rejected", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(e),
+            detail=safe_stream_error_message(e),
         )
     except ToolLoopExhaustedError:
         if tool_loop_message is None:
@@ -877,8 +896,11 @@ async def generate_metadata_summary(
     """Generate an AI-drafted summary for a dataset."""
     await _check_ai_available(db)
     await _authorize_metadata_dataset(db, body.dataset_id, user, port)
+    user_roles = await port.get_user_roles(db, user)
     return await _call_llm_endpoint(
-        generate_summary_draft(db, body.dataset_id, port=port, user_id=user.id),
+        generate_summary_draft(
+            db, body.dataset_id, port=port, user=user, user_roles=user_roles
+        ),
         error_prefix="AI metadata summary generation",
     )
 
@@ -949,9 +971,10 @@ async def generate_metadata_quality_statement(
     """Generate an AI-drafted quality statement for a dataset."""
     await _check_ai_available(db)
     await _authorize_metadata_dataset(db, body.dataset_id, user, port)
+    user_roles = await port.get_user_roles(db, user)
     return await _call_llm_endpoint(
         generate_quality_statement_draft(
-            db, body.dataset_id, port=port, user_id=user.id
+            db, body.dataset_id, port=port, user=user, user_roles=user_roles
         ),
         error_prefix="AI metadata quality statement generation",
     )

@@ -6,6 +6,8 @@ import { patternPreviewStyle } from '@/lib/fill-pattern-preview';
 import type { MapLayerResponse } from '@/types/api';
 import { legendFacts, rampGradient } from './legend-facts';
 import type { LegendFacts, LegendRamp, LegendSwatch } from './legend-facts';
+import { lineStrokeParts } from './line-dash';
+import { FORCED_EDGE, KEEP_DATA_COLOR, KNOCKOUT, SWATCH_EDGE, UNDERLAY } from './LegendEntries';
 
 /** Shape hints for the icon glyph. Its stroke, fill opacity and pattern come from the layer's legend swatch. */
 interface StyleHints {
@@ -102,7 +104,7 @@ function HeatmapIcon({ colors, layerId, opacityStyle, ramp }: IconSubProps) {
   const stops = ramp ? rampGradient(ramp) : colors.map((color, i) => ({ color, offset: i / (colors.length - 1) }));
   return (
     <span className="relative inline-flex h-3.5 w-3.5 items-center justify-center" style={opacityStyle}>
-      <svg width="14" height="14" viewBox="0 0 14 14" className="h-3.5 w-3.5">
+      <svg width="14" height="14" viewBox="0 0 14 14" className={`h-3.5 w-3.5 rounded-full ${KEEP_DATA_COLOR} ${SWATCH_EDGE}`}>
         <defs>
           <radialGradient id={gradientId}>
             {stops.map(({ color, offset }, i) => (
@@ -122,14 +124,18 @@ function LineIcon({ colors, layerId, opacityStyle, styleHints, swatch, discrete 
   const color = colors[0] ?? MAP_COLORS.icon.fallback;
   const hasGradient = colors.length > 1;
   const gradientId = `layer-grad-${layerId}`;
-  const dashArray = styleHints?.dashPattern
-    ? styleHints.dashPattern.map((v) => v * 1.5).join(' ')
-    : undefined;
+  const parts = lineStrokeParts(styleHints?.dashPattern, svgStrokeWidth);
   const strokeColor = hasGradient ? `url(#${gradientId})` : color;
 
   return (
     <span className="relative inline-flex h-3.5 w-3.5 items-center justify-center" style={opacityStyle}>
-      <svg width="14" height="14" viewBox="0 0 14 14" className="h-3.5 w-3.5">
+      <svg width="14" height="14" viewBox="0 0 14 14" className={`h-3.5 w-3.5 ${KEEP_DATA_COLOR}`}>
+        {parts.map((part, i) => (
+          <line key={`u${i}`} x1="1" y1="7" x2="13" y2="7" strokeWidth={(svgStrokeWidth + 2) * part.scale} strokeLinecap={part.cap} strokeDasharray={part.array} strokeDashoffset={part.offset} className={`${UNDERLAY} stroke-[CanvasText]`} />
+        ))}
+        {parts.map((part, i) => (
+          <line key={`k${i}`} x1="1" y1="7" x2="13" y2="7" strokeWidth={svgStrokeWidth * part.scale} strokeLinecap={part.cap} strokeDasharray={part.array} strokeDashoffset={part.offset} className={KNOCKOUT} />
+        ))}
         {hasGradient && (
           <defs>
             {/* userSpaceOnUse, not the objectBoundingBox default: a horizontal
@@ -144,7 +150,18 @@ function LineIcon({ colors, layerId, opacityStyle, styleHints, swatch, discrete 
             </linearGradient>
           </defs>
         )}
-        <line x1="1" y1="7" x2="13" y2="7" stroke={strokeColor} strokeOpacity={fillOpacityOf(swatch)} strokeWidth={svgStrokeWidth} strokeLinecap="round" strokeDasharray={dashArray} />
+        {/* One group opacity, so overlapping dot and dash strokes blend once. */}
+        <g opacity={fillOpacityOf(swatch)}>
+          {parts.map((part, i) => (
+            // The dot shrinks only in forced colors, where its halo needs the room.
+            <line
+              key={`f${i}`} x1="1" y1="7" x2="13" y2="7" stroke={strokeColor}
+              strokeWidth={svgStrokeWidth} strokeLinecap={part.cap} strokeDasharray={part.array} strokeDashoffset={part.offset}
+              className={part.scale < 1 ? 'forced-colors:[stroke-width:var(--dot-width)]' : undefined}
+              style={part.scale < 1 ? ({ '--dot-width': svgStrokeWidth * part.scale } as React.CSSProperties) : undefined}
+            />
+          ))}
+        </g>
       </svg>
     </span>
   );
@@ -156,6 +173,12 @@ function ShapeIcon({ colors, layerId, opacityStyle, styleHints, swatch, isPoint,
     sizeClass = styleHints.radius <= 3 ? 'h-2.5 w-2.5' : styleHints.radius > 7 ? 'h-4.5 w-4.5' : 'h-3.5 w-3.5';
   }
   const Icon = isPoint ? Circle : Pentagon;
+  // A ring-less glyph gets a system-coloured stroke; an authored ring stays as
+  // drawn and gets an edge outside the glyph, which leaves a translucent fill's
+  // colour alone.
+  const glyphEdge = swatch?.stroke
+    ? `${FORCED_EDGE}${isPoint ? ' rounded-full' : ''}`
+    : 'dark:not-forced-colors:stroke-white/25 dark:not-forced-colors:[stroke-width:1] forced-colors:[stroke:CanvasText] forced-colors:[stroke-width:1.5px]';
   const ring = swatch?.stroke ?? null;
   const fillOpacity = fillOpacityOf(swatch);
 
@@ -172,7 +195,7 @@ function ShapeIcon({ colors, layerId, opacityStyle, styleHints, swatch, isPoint,
     if (fillOpacity !== undefined) patternFillStyle.opacity = fillOpacity;
     return (
       <span
-        className="relative inline-block h-3.5 w-3.5 shrink-0 overflow-hidden rounded-sm border"
+        className={`relative inline-block h-3.5 w-3.5 shrink-0 overflow-hidden rounded-sm border ${KEEP_DATA_COLOR} ${ring ? FORCED_EDGE : SWATCH_EDGE}`}
         style={{
           borderColor: ring?.color ?? 'transparent',
           ...opacityStyle,
@@ -191,7 +214,7 @@ function ShapeIcon({ colors, layerId, opacityStyle, styleHints, swatch, isPoint,
       <span style={opacityStyle} className="inline-flex">
         {/* fillOpacity on the SVG fill, not the span: a stroke-only style
             (fill-opacity: 0) must leave the outline visible. */}
-        <Icon className={sizeClass} fill={color} fillOpacity={fillOpacity} {...stroke} />
+        <Icon className={`${sizeClass} ${KEEP_DATA_COLOR} ${glyphEdge}`} fill={color} fillOpacity={fillOpacity} {...stroke} />
       </span>
     );
   }
@@ -202,14 +225,14 @@ function ShapeIcon({ colors, layerId, opacityStyle, styleHints, swatch, isPoint,
   return (
     <span className="relative inline-flex" style={opacityStyle}>
       <span className={`relative inline-flex ${sizeClass}`}>
-        <svg width="0" height="0" className="absolute">
+        <svg width="0" height="0" className={`absolute ${KEEP_DATA_COLOR}`}>
           <defs>
             <linearGradient id={gradientId}>
               {gradientStops(colors, discrete)}
             </linearGradient>
           </defs>
         </svg>
-        <Icon className={sizeClass} fill={`url(#${gradientId})`} fillOpacity={fillOpacity} {...stroke} />
+        <Icon className={`${sizeClass} ${KEEP_DATA_COLOR} ${glyphEdge}`} fill={`url(#${gradientId})`} fillOpacity={fillOpacity} {...stroke} />
       </span>
     </span>
   );

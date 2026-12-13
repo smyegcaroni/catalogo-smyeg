@@ -33,9 +33,11 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       startsWith(github.event.workflow_run.head_branch, 'v')
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 20
+    # attestations: read lets the provenance step fetch install.sh's bundle.
     permissions:
       contents: write
+      attestations: read
     env:
       TAG: ${{ github.event.workflow_run.head_branch }}
     steps:
@@ -59,11 +61,23 @@ jobs:
             exit 1
           fi
 
+      # The tag, checked against the commit the smoke tested: a tag moved
+      # after its smoke stops the release here, before anything is published.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: refs/tags/${{ env.TAG }}
           fetch-depth: 0
+
+      - name: Require the tag to point at the smoked commit
+        env:
+          SMOKED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "${HEAD_SHA}" != "${SMOKED_SHA}" ]; then
+            echo "::error::${TAG} points at ${HEAD_SHA}, but the smoke tested ${SMOKED_SHA}; refusing to release"
+            exit 1
+          fi
 
       - name: Get previous tag
         id: prev
@@ -186,6 +200,79 @@ jobs:
           ( cd scripts && sha256sum install.sh ) > SHA256SUMS
           gh release upload "${TAG}" SHA256SUMS --clobber
 
+      # publish.yml's attest-installer job attests install.sh on the tag push.
+      # This step looks that attestation up by the digest of the script it
+      # just uploaded, verifies it was signed by publish.yml for this tag and
+      # the smoked commit, and attaches it. install.sh is often unchanged
+      # between releases, so one digest carries an attestation per tag; gh
+      # filters by ref only after fetching, hence the --limit at its maximum.
+      # gh, not a bare API call, because the attestations endpoint returns a
+      # compressed bundle_url rather than an inline bundle.
+      #
+      # The release and its other assets are already up, so a missing
+      # attestation never holds the release back: the step waits a bounded
+      # time for that job, then reports and moves on. continue-on-error keeps
+      # the job's conclusion, which verify-published.yml reads, on the release
+      # itself.
+      - name: Attach the install script's provenance
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SMOKED_SHA: ${{ github.event.workflow_run.head_sha }}
+          WAIT_SECONDS: "300"
+          POLL_SECONDS: "30"
+        run: |
+          report() {
+            {
+              echo "### Install script provenance"
+              echo
+              echo "- $1"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          missing() {
+            echo "::warning title=Install script provenance missing::$1 ${TAG} was released without install.sh.intoto.jsonl."
+            report "MISSING for ${TAG}: $1"
+            exit 1
+          }
+
+          deadline=$((SECONDS + WAIT_SECONDS))
+          until timeout 60 gh attestation verify scripts/install.sh \
+              --repo "${GITHUB_REPOSITORY}" \
+              --source-ref "refs/tags/${TAG}" \
+              --source-digest "${SMOKED_SHA}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/publish.yml" \
+              --limit 1000 \
+              --format json --jq '.[0].attestation.bundle' > bundle.json; do
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              missing "No verified attestation of install.sh for ${TAG} within ${WAIT_SECONDS}s; check publish.yml's 'Attest the install script' job for the tag."
+            fi
+            sleep "${POLL_SECONDS}"
+          done
+          jq -ce 'select(type == "object")' bundle.json > install.sh.intoto.jsonl \
+            || missing "The verified attestation had no bundle."
+          gh release upload "${TAG}" install.sh.intoto.jsonl --clobber \
+            || missing "Uploading the bundle failed."
+          report "attached install.sh.intoto.jsonl for ${TAG}"
+
+      # The org's GitHub App for the image rebuild is installed only on
+      # geolens-io/geolens-deploy, so this token has Actions: write on that one
+      # repository and nothing else, the narrowest grant that can start a
+      # workflow. It lasts an hour and doesn't depend on any member's access.
+      # Without the App's client ID the step is skipped, and the next step
+      # reports that.
+      - name: Token for the marketplace image rebuild
+        id: deploy-token
+        if: ${{ !contains(env.TAG, '-') && vars.DEPLOY_DISPATCH_APP_CLIENT_ID != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ vars.DEPLOY_DISPATCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPLOY_DISPATCH_APP_KEY }}
+          owner: geolens-io
+          repositories: geolens-deploy
+          permission-actions: write
+
       # The site repo (geolens-io/getgeolens.com) listens for this dispatch to
       # run release-drift immediately and to open its docs-contract sync PR
       # (release-sync.yml).
@@ -218,13 +305,13 @@ jobs:
         # this" behavior visible instead of silent.
         if: ${{ !contains(env.TAG, '-') }}
         env:
-          # Three tokens for three jobs: reading THIS repo's latest release
-          # needs only the default GITHUB_TOKEN, and each dispatch target
-          # needs a PAT scoped to that target (neither dispatch token has
-          # read access here, and the default token has access to neither
-          # target). Fine-grained PATs, Contents: read/write on
-          # geolens-io/getgeolens.com and on geolens-io/geolens-examples
-          # respectively; absent = skipped with a ::notice::.
+          # Reading THIS repo's latest release needs only the default
+          # GITHUB_TOKEN, and each dispatch target needs a token scoped to that
+          # target (no dispatch token has read access here, and the default
+          # token has access to no target). Fine-grained PATs: Contents:
+          # read/write on geolens-io/getgeolens.com and on
+          # geolens-io/geolens-examples. geolens-io/geolens-deploy gets the App
+          # token from the step above. Absent = skipped with a ::notice::.
           #
           # EXAMPLES_DISPATCH_TOKEN falls back to SITE_DISPATCH_TOKEN, so one
           # PAT scoped to both targets is enough and two separate ones also
@@ -234,14 +321,17 @@ jobs:
           DEFAULT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SITE_DISPATCH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
           EXAMPLES_DISPATCH_TOKEN: ${{ secrets.EXAMPLES_DISPATCH_TOKEN }}
+          DEPLOY_DISPATCH_APP_CLIENT_ID: ${{ vars.DEPLOY_DISPATCH_APP_CLIENT_ID }}
+          DEPLOY_DISPATCH_TOKEN: ${{ steps.deploy-token.outputs.token }}
           # Buttondown API key (Buttondown -> Settings -> Programming). Absent
           # = skipped with a ::notice::, like the dispatch tokens above.
           BUTTONDOWN_API_KEY: ${{ secrets.BUTTONDOWN_API_KEY }}
         # The release is already published by this point in the job. A failed
         # dispatch must never fail the release on a downstream repo's account —
         # worst case, the site's own nightly release-drift check catches the
-        # gap, the examples repo's daily pin check warns, and the manual sync
-        # step still exists as a fallback for both.
+        # gap, the examples repo's daily pin check warns, the manual sync
+        # step still exists as a fallback for both, and the marketplace images
+        # still rebuild on their monthly schedule.
         continue-on-error: true
         timeout-minutes: 5
         run: |
@@ -279,7 +369,8 @@ jobs:
           # Each target is reported on its own and NEITHER short-circuits the
           # other: a site outage must not cost the examples repo its release
           # notification, and vice versa. So the failures below set a flag and
-          # the step exits on it once, at the end, after both have been tried.
+          # the step exits on it once, at the end, after every target has been
+          # tried.
           failed=0
 
           if [ -z "$SITE_DISPATCH_TOKEN" ]; then
@@ -306,6 +397,22 @@ jobs:
           else
             echo "::warning title=Examples dispatch failed::Could not notify geolens-io/geolens-examples of release ${TAG}. The GeoLens release itself published fine; the examples repo's daily ci/check-pins.py run will still warn that the demo has moved past its pins."
             summary "examples: FAILED for ${TAG} (see the warning above)"
+            failed=1
+          fi
+
+          # The AWS and DigitalOcean marketplace images rebuild from the newest
+          # release. Only the App token is tried there: a configured App whose
+          # token step failed must show as a failure, not as a skip.
+          if [ -z "$DEPLOY_DISPATCH_APP_CLIENT_ID" ]; then
+            echo "::notice title=Image rebuild not started::DEPLOY_DISPATCH_APP_CLIENT_ID is not set, so no marketplace image rebuild was started for ${TAG}. To enable this, set that variable and the secret DEPLOY_DISPATCH_APP_KEY from the org's GitHub App with Actions: read/write, installed on geolens-io/geolens-deploy."
+            summary "images: skipped (no DEPLOY_DISPATCH_APP_CLIENT_ID)"
+          elif [ -n "$DEPLOY_DISPATCH_TOKEN" ] \
+            && GH_TOKEN="$DEPLOY_DISPATCH_TOKEN" gh api repos/geolens-io/geolens-deploy/actions/workflows/image-rebuild.yml/dispatches \
+              -f ref=main; then
+            summary "images: started the marketplace image rebuild for ${TAG}"
+          else
+            echo "::warning title=Image rebuild dispatch failed::Could not start the marketplace image rebuild for ${TAG}: the App token step failed or the dispatch was refused. The GeoLens release itself published fine; the images still rebuild on their monthly schedule, or image-rebuild.yml can be started by hand."
+            summary "images: FAILED for ${TAG} (see the warning above)"
             failed=1
           fi
 

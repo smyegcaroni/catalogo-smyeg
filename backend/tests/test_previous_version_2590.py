@@ -27,7 +27,7 @@ _CITIES = {
 }
 
 
-async def _seed(session, *, visibility: str = "public"):
+async def _seed(session, *, visibility: str = "public", generated_4326: bool = False):
     """A point dataset holding New York, owned by the admin."""
     admin_id = await get_user_id(session, "admin")
     table = f"prev2590_{uuid.uuid4().hex[:10]}"
@@ -43,19 +43,36 @@ async def _seed(session, *, visibility: str = "public"):
     )
     # Plain values: the commits below expire the ORM instance.
     dataset = SimpleNamespace(id=dataset.id, table_name=table)
-    await session.execute(
-        text(
-            f'CREATE TABLE "data"."{table}" (gid serial PRIMARY KEY, '
-            "geom geometry(Point, 4326), geom_4326 geometry(Point, 4326), name text)"
+    if generated_4326:
+        await session.execute(
+            text(
+                f'CREATE TABLE "data"."{table}" (gid serial PRIMARY KEY, '
+                "geom geometry(Point, 4326), name text)"
+            )
         )
-    )
-    await session.execute(
-        text(
-            f'INSERT INTO "data"."{table}" (geom, geom_4326, name) VALUES '
-            "(ST_SetSRID(ST_MakePoint(-74.0, 40.7), 4326), "
-            "ST_SetSRID(ST_MakePoint(-74.0, 40.7), 4326), 'New York')"
+        from app.processing.ingest.metadata_projection import add_4326_column
+
+        await add_4326_column(session, table, 4326, generated=True)
+        await session.execute(
+            text(
+                f'INSERT INTO "data"."{table}" (geom, name) VALUES '
+                "(ST_SetSRID(ST_MakePoint(-74.0, 40.7), 4326), 'New York')"
+            )
         )
-    )
+    else:
+        await session.execute(
+            text(
+                f'CREATE TABLE "data"."{table}" (gid serial PRIMARY KEY, '
+                "geom geometry(Point, 4326), geom_4326 geometry(Point, 4326), name text)"
+            )
+        )
+        await session.execute(
+            text(
+                f'INSERT INTO "data"."{table}" (geom, geom_4326, name) VALUES '
+                "(ST_SetSRID(ST_MakePoint(-74.0, 40.7), 4326), "
+                "ST_SetSRID(ST_MakePoint(-74.0, 40.7), 4326), 'New York')"
+            )
+        )
     await session.commit()
     return admin_id, dataset
 
@@ -261,12 +278,13 @@ async def _kept(session, dataset_id) -> dict[int, str]:
 
 
 async def _mark_kept(session, dataset_id, number: int, table: str) -> None:
-    """Record ``table`` as keeping version ``number``, as a swap does."""
+    """Record ``table`` as keeping version ``number`` with the dataset's format, as a swap does."""
     await session.execute(
         text(
             "INSERT INTO catalog.dataset_versions "
-            "(dataset_id, version_number, kept_table, kept_at) "
-            "VALUES (:id, :n, :t, now()) ON CONFLICT (dataset_id, version_number) "
+            "(dataset_id, version_number, source_format, kept_table, kept_at) "
+            "SELECT :id, :n, d.source_format, :t, now() FROM catalog.datasets d "
+            "WHERE d.id = :id ON CONFLICT (dataset_id, version_number) "
             "DO UPDATE SET kept_table = EXCLUDED.kept_table, kept_at = now()"
         ),
         {"id": dataset_id, "n": number, "t": table},
@@ -456,6 +474,49 @@ async def test_a_restore_publishes_the_previous_version(
         await release_scheduled_refresh_hold(session, dataset.id)
         await session.commit()
         assert (await _dataset_row(session, dataset.id)).scheduled_refresh_hold is None
+    finally:
+        await _cleanup(session, dataset)
+
+
+async def test_a_generated_geom_4326_does_not_block_replace_and_restore(
+    client: AsyncClient, test_db_session, admin_auth_header
+) -> None:
+    """A stored generated geom_4326 is the table's own column, not an outside dependent."""
+    session = test_db_session
+    admin_id, dataset = await _seed(session, generated_4326=True)
+    kept_v1 = previous_version_table(dataset.table_name, dataset.id, 1)
+    kept_v2 = previous_version_table(dataset.table_name, dataset.id, 2)
+    try:
+        await _replace(session, dataset, admin_id, ["paris", "london"])
+        assert await _names(session, dataset.table_name) == ["London", "Paris"]
+        assert await _names(session, kept_v1) == ["New York"]
+        # Release the reads' locks: the restore locks the live table exclusively.
+        await session.commit()
+
+        await _restore(
+            client,
+            admin_auth_header,
+            session,
+            dataset,
+            1,
+            # Leaves the job's follow-up record as the terminal commit wrote it.
+            **{"app.processing.ingest.publication.run_publish_followups": AsyncMock()},
+        )
+        assert await _names(session, dataset.table_name) == ["New York"]
+        assert await _names(session, kept_v2) == ["London", "Paris"]
+        assert await _kept(session, dataset.id) == {2: kept_v2}
+        row = await _dataset_row(session, dataset.id)
+        assert row.current_version == 3
+        assert row.previous_version_number == 2
+        generated = await session.scalar(
+            text(
+                "SELECT is_generated FROM information_schema.columns "
+                "WHERE table_schema = 'data' AND table_name = :t "
+                "AND column_name = 'geom_4326'"
+            ),
+            {"t": dataset.table_name},
+        )
+        assert generated == "ALWAYS"
     finally:
         await _cleanup(session, dataset)
 
@@ -784,6 +845,7 @@ async def test_a_scheduled_admission_waiting_on_a_restore_sees_its_hold(
             if await _admission_waits_on_a_lock(observer):
                 break
             assert not scheduler.done(), "the admission did not wait on the restore"
+            # test-wait: poll interval until the admission waits on the restore
             await asyncio.sleep(0.05)
         else:
             pytest.fail("the admission never waited on the restore")
@@ -1015,6 +1077,7 @@ async def test_a_delete_waiting_on_a_first_replacement_drops_what_it_kept(
             if await _admission_waits_on_a_lock(observer):
                 break
             assert not deleting.done(), "the delete did not wait on the job row"
+            # test-wait: poll interval until the delete waits on the job row
             await asyncio.sleep(0.05)
         else:
             pytest.fail("the delete never waited on the replacement")
@@ -2186,4 +2249,146 @@ async def test_a_raised_limit_holds_at_the_very_next_replacement(
             )
         )
         await session.commit()
+        await _cleanup(session, dataset)
+
+
+async def test_a_restore_clears_the_feature_id_flag(
+    client: AsyncClient, test_db_session, admin_auth_header
+) -> None:
+    """Restoring a kept table clears the feature id flag the live relation carried."""
+    session = test_db_session
+    admin_id, dataset = await _seed(session)
+    try:
+        await _replace(session, dataset, admin_id, ["paris"])
+        await session.execute(
+            text(
+                "UPDATE catalog.datasets SET feature_id_issue = :issue WHERE id = :id"
+            ),
+            {"issue": "feature_ids_repeat", "id": dataset.id},
+        )
+        await session.commit()
+
+        await _restore(
+            client,
+            admin_auth_header,
+            session,
+            dataset,
+            1,
+            **{"app.processing.ingest.publication.run_publish_followups": AsyncMock()},
+        )
+
+        assert await _names(session, dataset.table_name) == ["New York"]
+        assert (
+            await session.scalar(
+                text("SELECT feature_id_issue FROM catalog.datasets WHERE id = :id"),
+                {"id": dataset.id},
+            )
+            is None
+        )
+    finally:
+        await _cleanup(session, dataset)
+
+
+async def test_a_restored_view_is_checked_for_repeated_feature_ids(
+    client: AsyncClient, test_db_session, admin_auth_header
+) -> None:
+    """A nonspatial view a replacement kept, restored after its gid started repeating, is flagged."""
+    session = test_db_session
+    admin_id, dataset = await _seed(session)
+    base = f"{dataset.table_name}_base"
+    await session.execute(
+        text(f'ALTER TABLE "data"."{dataset.table_name}" RENAME TO "{base}"')
+    )
+    await session.execute(
+        text(
+            f'CREATE VIEW "data"."{dataset.table_name}" AS '
+            f'SELECT 1 AS gid, name FROM "data"."{base}"'
+        )
+    )
+    await session.commit()
+    try:
+        # A view at the live name is refused now; earlier releases kept it.
+        with patch(
+            "app.processing.ingest.tasks_reupload._refuse_operator_relation",
+            new=AsyncMock(),
+        ):
+            await _replace(session, dataset, admin_id, ["paris"])
+        kept = previous_version_table(dataset.table_name, dataset.id, 1)
+        assert (
+            await session.scalar(
+                text("SELECT relkind::text FROM pg_class WHERE oid = to_regclass(:t)"),
+                {"t": f'"data"."{kept}"'},
+            )
+            == "v"
+        )
+        await session.execute(
+            text(
+                f'INSERT INTO "data"."{base}" (geom, geom_4326, name) SELECT geom, geom_4326, name FROM "data"."{base}"'
+            )
+        )
+        await session.commit()
+
+        await _restore(
+            client,
+            admin_auth_header,
+            session,
+            dataset,
+            1,
+            **{"app.processing.ingest.publication.run_publish_followups": AsyncMock()},
+        )
+
+        assert (
+            await session.scalar(
+                text("SELECT feature_id_issue FROM catalog.datasets WHERE id = :id"),
+                {"id": dataset.id},
+            )
+            == "feature_ids_repeat"
+        )
+    finally:
+        await session.rollback()
+        await session.execute(text(f'DROP TABLE IF EXISTS "data"."{base}" CASCADE'))
+        await session.commit()
+        await _cleanup(session, dataset)
+
+
+async def test_a_restored_table_whose_kind_cannot_be_read_stays_unflagged(
+    client: AsyncClient, test_db_session, admin_auth_header
+) -> None:
+    """A restore whose feature id check cannot read the relation kind leaves the cleared flag cleared."""
+    session = test_db_session
+    admin_id, dataset = await _seed(session)
+    try:
+        await _replace(session, dataset, admin_id, ["paris"])
+        await session.execute(
+            text(
+                "UPDATE catalog.datasets SET feature_id_issue = :issue WHERE id = :id"
+            ),
+            {"issue": "feature_ids_repeat", "id": dataset.id},
+        )
+        await session.commit()
+
+        async def _failing_lookup(session, table_name, *, schema):
+            await session.execute(text("SELECT 1 / 0"))
+
+        await _restore(
+            client,
+            admin_auth_header,
+            session,
+            dataset,
+            1,
+            **{
+                "app.processing.ingest.publication.run_publish_followups": AsyncMock(),
+                "app.processing.ingest.gid_uniqueness._relkind": _failing_lookup,
+            },
+        )
+
+        assert await _names(session, dataset.table_name) == ["New York"]
+        assert (
+            await session.scalar(
+                text("SELECT feature_id_issue FROM catalog.datasets WHERE id = :id"),
+                {"id": dataset.id},
+            )
+            is None
+        )
+    finally:
         await _cleanup(session, dataset)

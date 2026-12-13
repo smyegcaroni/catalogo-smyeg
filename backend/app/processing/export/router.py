@@ -1,6 +1,7 @@
 """Export API endpoint: download datasets in various formats."""
 
 import asyncio
+import functools
 import os
 import re
 import shutil
@@ -10,10 +11,11 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 import structlog
-from sqlalchemy import text
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
+from app.core.db.read_snapshot import read_committed_session
 from app.modules.audit.service import AuditEvent, audit_emit
 from app.core.failure_reason import redact_failure_reason
 from app.core.identity import Identity
@@ -22,33 +24,21 @@ from app.modules.auth.dependencies import get_optional_user
 from app.core.dependencies import get_db
 from app.core.db.tenant_schema import tenant_data_schema
 from app.core.db.tenant_session import current_tenant_var
-from app.platform.dataset_origin import geolens_owns_table
 from app.platform.extensions import get_processing_port
 from app.platform.http.ranges import (
     if_match_passes,
     if_none_match_matches,
     not_modified_response,
-    parse_byte_range,
 )
 from app.platform.storage import get_storage
-from app.processing.export import artifact_cache, artifact_response
-from app.processing.export.ogr import (
-    FORMAT_MAP,
-    MAX_EXPORT_FEATURES as _MAX_EXPORT_FEATURES,
-    PARQUET_MEDIA_TYPE,
-    ExportError,
-    bbox_where_sql,
-    pmtiles_maxzoom_for_extent,
-)
+from app.processing.export import artifact_cache, artifact_response, selection
+from app.processing.export.artifact_cache import ExportArtifact
+from app.processing.export.ogr import FORMAT_MAP, PARQUET_MEDIA_TYPE, ExportError
 from app.processing.export.schemas import ExportFormat
 from app.processing.export.service import (
-    export_dataset,
     export_descriptor,
     file_response_content_disposition,
-    validate_where_clause,
 )
-from app.processing.export.where_validator import canonical_where
-from app.processing.ingest.metadata import _qtable
 from app.processing.ingest.url_fetch import EDGE_PROXY_READ_TIMEOUT_SECONDS
 from app.standards.ogc.errors import (
     BAD_REQUEST_RESPONSE,
@@ -87,25 +77,6 @@ _EXPORT_BODY = {
 # concurrent ones are capped per process and the overflow is shed with a retry.
 _MAX_CONCURRENT_CONVERSIONS = 4
 _conversion_slots = asyncio.Semaphore(_MAX_CONCURRENT_CONVERSIONS)
-
-
-def _bare_satisfiable_range(request: Request, size: int) -> tuple[int, int] | None:
-    """The resolved slice a bare Range (no If-Range) asks for, if it could be a 206.
-
-    Parsed with the function ``read_response`` uses, so a malformed,
-    multi-range or unsatisfiable header, which the response ignores or
-    rejects, never costs the URL-history listing.
-    """
-    if request.headers.get("if-range") is not None:
-        return None
-    resolved = parse_byte_range(request.headers.get("range"), size)
-    return resolved if isinstance(resolved, tuple) else None
-
-
-def _leading_bare_range(request: Request, size: int) -> bool:
-    """A bare, satisfiable Range whose first byte is 0 — the only one a fresh build honours."""
-    resolved = _bare_satisfiable_range(request, size)
-    return resolved is not None and resolved[0] == 0
 
 
 def _cleanup_export(path: str) -> None:
@@ -156,64 +127,9 @@ async def _emit_export_audit(
     # would be invisible to it.
 
 
-async def _count_selected_features(
-    db: AsyncSession,
-    *,
-    table_name: str,
-    where: str | None,
-    column_info: list[dict] | None,
-    bbox: list[float] | None,
-    has_geometry: bool,
-    schema: str,
-) -> int:
-    """Bounded COUNT of the rows an export's filters actually select.
-
-    Cap guard for oversized datasets: validated WHERE (AST allowlist + column
-    check), then an inner LIMIT stops the scan at cap+1, strictly less work than
-    the export it gates.
-    """
-    clauses: list[str] = []
-    params: dict = {"limit": _MAX_EXPORT_FEATURES + 1}
-    if where is not None:
-        try:
-            validate_where_clause(where, column_info)
-            # The canonical AST re-render, never the caller's raw bytes, so
-            # the count query splices no unvalidated user input.
-            safe_where = canonical_where(where)
-        except ValueError as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(e),
-            )
-        # Mirrors parquet.py: text() reads ":name" as a bind, so a colon in a
-        # validated string literal (e.g. an ISO timestamp) is escaped to
-        # text()'s literal-colon form (\:); the real :limit/:minx binds below
-        # stay unescaped.
-        safe_where = safe_where.replace(":", "\\:")
-        clauses.append(f"({safe_where})")
-    if bbox is not None and has_geometry:
-        # A crossing bbox counts with the predicate the export runs
-        # (bbox_where_sql). An ordinary bbox counts with && only: ogr2ogr -spat
-        # permits envelope false positives, so an exact ST_Intersects count
-        # could pass <=cap while -spat exports more. && errs toward 413.
-        if bbox[0] > bbox[2]:
-            clauses.append(bbox_where_sql(bbox))
-        else:
-            clauses.append(
-                "geom_4326 && ST_MakeEnvelope(:minx, :miny, :maxx, :maxy, 4326)"
-            )
-        params.update(minx=bbox[0], miny=bbox[1], maxx=bbox[2], maxy=bbox[3])
-    where_sql = " AND ".join(clauses) if clauses else "TRUE"
-    sql = (
-        f"SELECT COUNT(*) FROM (SELECT 1 FROM "
-        f"{_qtable(table_name, schema=schema)} "
-        f"WHERE {where_sql} LIMIT :limit) sub"
-    )
-    result = await db.execute(text(sql).bindparams(**params))
-    return result.scalar_one()
-
-
-def _head_export_response(dataset_title: str, format_key: str) -> Response:
+def _head_export_response(
+    dataset_title: str, format_key: str, *, gzipped: bool = False
+) -> Response:
     """The HEAD half of the export route.
 
     Not `_register_standards_head_routes` (app/api/main.py): that clones the
@@ -240,6 +156,7 @@ def _head_export_response(dataset_title: str, format_key: str) -> Response:
             "content-disposition": file_response_content_disposition(filename),
             # vsicurl learns the length from the first range response.
             "accept-ranges": "bytes",
+            **artifact_response.representation_headers(media_type, gzipped=gzipped),
         },
     )
     # Starlette defaults an empty body to `content-length: 0`, a wrong answer
@@ -250,96 +167,23 @@ def _head_export_response(dataset_title: str, format_key: str) -> Response:
     return response
 
 
-# HEAD alongside GET, which FastAPI's APIRoute doesn't add automatically;
-# GDAL/QGIS probe with it. include_in_schema=False: a derived route publishes
-# nothing new.
-@router.head(
-    "/{dataset_id}/export", include_in_schema=False, summary="Export a dataset"
-)
-@router.get(
-    "/{dataset_id}/export",
-    response_class=FileResponse,
-    # The handler raises 412 on both the cache-hit and rebuild branches
-    # (If-Match no longer matching).
-    responses={
-        200: {"description": "The exported file", "content": _EXPORT_BODY},
-        206: {
-            "description": "One byte range of the exported file",
-            "content": _EXPORT_BODY,
-        },
-        304: {"description": "The caller already holds this version of the file"},
-        412: PRECONDITION_FAILED_RESPONSE,
-        429: RATE_LIMIT_RESPONSE,
-    },
-    summary="Export a dataset",
-)
-async def export_dataset_endpoint(
-    dataset_id: uuid.UUID,
-    request: Request,
-    format: ExportFormat = Query(ExportFormat.gpkg, description="Export format"),
-    target_crs: str | None = Query(None, description="Target CRS, e.g. EPSG:3857"),
-    bbox: str | None = Query(
-        None, description="Bounding box: minx,miny,maxx,maxy (WGS84)"
-    ),
-    where: str | None = Query(
-        None, description="Attribute filter expression, e.g. pop > 1000"
-    ),
-    # Optional: every caller gets public+published datasets without the
-    # export capability (OGC/tiles parity); the body gates the rest.
-    user: Identity | None = Depends(get_optional_user),
-    db: AsyncSession = Depends(get_db),
-) -> Response:
-    """Export a dataset as a downloadable file.
+def _request_deadline(request: Request) -> float:
+    """When the edge proxy gives up on this request, on the monotonic clock.
 
-    Supports GeoPackage, GeoJSON, Shapefile (zipped), CSV, GeoParquet,
-    FlatGeobuf, and PMTiles formats. Optional CRS reprojection, spatial
-    filtering, and attribute filtering. GeoParquet is always emitted in
-    EPSG:4326 (OGC:CRS84). PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).
+    Runs from the request's start (stamped by RequestLoggingMiddleware), not
+    the handler's, because `Depends` resolution can block on a pool checkout.
+    Monotonic, so an NTP step can't shorten or extend a running export.
     """
-    # The conversion's bound is what's left of the request clock after
-    # everything before it, so a slow pre-conversion step (count scan, parquet
-    # plan) eats into it. It runs from the request's start (stamped by
-    # RequestLoggingMiddleware), not this function, because `Depends`
-    # resolution can block on a pool checkout a later clock would miss.
-    # Monotonic, so an NTP step can't shorten or extend a running export.
     request_started = getattr(request.state, "started_at_monotonic", None)
     if request_started is None:
         request_started = time.monotonic()
-    request_deadline = request_started + EDGE_PROXY_READ_TIMEOUT_SECONDS
+    return request_started + EDGE_PROXY_READ_TIMEOUT_SECONDS
 
-    port = get_processing_port()
-    data_schema = tenant_data_schema(current_tenant_var.get())
-    # 1. Fetch dataset
-    dataset = await port.get_dataset(db, dataset_id)
-    if dataset is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Dataset not found",
-        )
 
-    # 2. Visibility + permission check. Function-level import: processing/
-    # must not import app.modules.catalog at module scope (test_layering.py).
-    from app.modules.catalog.authorization import (
-        can_export_dataset,
-        check_dataset_access_or_anonymous,
-    )
-
-    user_roles = await check_dataset_access_or_anonymous(db, dataset, dataset_id, user)
-    if not await can_export_dataset(db, dataset, dataset_id, user, user_roles):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "Anonymous export requires public dataset"
-                if user is None
-                else "Missing permission: export"
-            ),
-        )
-
-    # Read while the session that loaded it is still in a transaction: `user`
-    # is the ORM instance on this session, and the release below expires it.
-    user_id = user.id if user is not None else None
-
-    # 3. Parse bbox
+def _validated_bbox(
+    dataset, *, format: ExportFormat, target_crs: str | None, bbox: str | None
+) -> list[float] | None:
+    """The parsed bbox, after refusing as 400 a request this dataset can't serve."""
     from app.modules.catalog.features.service import parse_bbox
 
     bbox_parsed: list[float] | None = None
@@ -352,24 +196,28 @@ async def export_dataset_endpoint(
                 detail=f"Invalid bbox: {e}",
             )
 
-    # 4. Validate target_crs
     if target_crs is not None:
         if not re.fullmatch(r"EPSG:[0-9]{1,6}", target_crs, re.IGNORECASE):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid target_crs: must match EPSG:<code> (e.g. EPSG:3857)",
             )
-        # GeoParquet is written directly via pyarrow in EPSG:4326 (OGC:CRS84);
-        # reprojection/PROJJSON isn't implemented on that path, so reject a
-        # conflicting target rather than silently emitting 4326.
+        # The pyarrow writer has no reprojection, so a conflicting target is
+        # refused rather than silently emitting 4326.
         if format == ExportFormat.parquet and target_crs.upper() != "EPSG:4326":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="GeoParquet export is emitted in EPSG:4326; omit target_crs.",
             )
-        # PMTiles ignores -t_srs (always tiles in Web Mercator) and only warns
-        # on stderr while ogr2ogr exits 0, so a caller asking for another CRS
-        # would silently get EPSG:3857 back.
+        if format in (ExportFormat.kml, ExportFormat.kmz) and (
+            target_crs.upper() != "EPSG:4326"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="KML and KMZ export is emitted in EPSG:4326; omit target_crs.",
+            )
+        # ogr2ogr ignores -t_srs for PMTiles and exits 0, so another CRS would
+        # silently come back as EPSG:3857.
         if format == ExportFormat.pmtiles and target_crs.upper() != "EPSG:3857":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -379,9 +227,8 @@ async def export_dataset_endpoint(
                 ),
             )
 
-    # 5. Reject raster/VRT: no tabular feature table. Keyed on record_type, not
-    # geometry_type: a non-spatial TABLE dataset also has geometry_type=None but
-    # is CSV-exportable.
+    # Keyed on record_type, not geometry_type: a non-spatial TABLE dataset also
+    # has geometry_type=None but is CSV-exportable.
     if not capabilities(dataset.record.record_type).feature_table:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -391,7 +238,6 @@ async def export_dataset_endpoint(
             ),
         )
 
-    # 6. Check geometry compatibility
     if dataset.geometry_type is None and format in (
         "gpkg",
         "geojson",
@@ -399,208 +245,81 @@ async def export_dataset_endpoint(
         "parquet",
         "fgb",
         "pmtiles",
+        "kml",
+        "kmz",
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Cannot export non-spatial dataset as {format}. Use csv format.",
         )
+    return bbox_parsed
 
-    # 6c. The cached artifact for this selection, if usable. Resolved before
-    # the expensive work below, which would otherwise run `plan_parquet_export`'s
-    # bounded count on every range slice of an existing artifact; the ogr COUNT
-    # sits below it for the same reason. Safe by construction: an artifact
-    # exists only because an earlier request with this key
-    # (table_name+title+tile_cache_version) passed every gate.
-    selection = artifact_cache.selection_key(
-        dataset_id=dataset_id,
-        table_name=dataset.table_name,
-        dataset_title=dataset.record.title,
-        tile_cache_version=dataset.tile_cache_version,
-        format_key=str(format),
-        target_crs=target_crs,
-        bbox=bbox,
-        where=where,
-        exporter_version=request.app.version,
-    )
-    # filename/media_type are derived, not stored: `export_descriptor` answers
-    # both from title+format without touching the DB.
-    cached_filename, cached_media_type = export_descriptor(
-        dataset.record.title, str(format)
-    )
-    held_before_build: set[str] = set()
-    artifact = await artifact_cache.lookup(
-        dataset_id,
-        selection,
-        filename=cached_filename,
-        media_type=cached_media_type,
-        seen_digests=held_before_build,
-    )
 
-    if artifact is not None:
-        # Preconditions first, in RFC 9110 13.2.2 order (If-Match,
-        # If-None-Match, Range/If-Range), above the HEAD return since a probe
-        # revalidates too.
-        if not if_match_passes(request.headers.get("if-match"), artifact.etag):
-            raise HTTPException(
-                status_code=status.HTTP_412_PRECONDITION_FAILED,
-                detail="Export has changed since the version you hold",
-                headers={"etag": artifact.etag},
-            )
-        if if_none_match_matches(request.headers.get("if-none-match"), artifact.etag):
-            return not_modified_response(artifact.etag)
-        # Answered here, above planning, so a cached parquet probe, the request
-        # a range-reading client makes first and most, never runs the planner.
-        if request.method == "HEAD":
-            return artifact_response.head_response(artifact)
-        # A cache hit still audits (bytes transfer); built only if the response
-        # carries bytes, since `read_response` may 416.
-        #
-        # A contested selection (more than one distinct digest fresh under this
-        # key) answers ranges whole; overlapping cold builders are common. So
-        # does a hit inside the first TTL after this URL's bytes changed,
-        # closing the resume-splice window; the URL's prefix says whether other
-        # bytes were answered recently.
-        may_serve_range = not artifact.contested
-        if may_serve_range and _bare_satisfiable_range(request, artifact.size):
-            may_serve_range = (
-                not await artifact_cache.url_answered_other_bytes_recently(
-                    dataset_id, selection, artifact.digest
-                )
-            )
-        response = artifact_response.read_response(
-            get_storage(),
-            artifact,
-            range_header=request.headers.get("range"),
-            if_range=request.headers.get("if-range"),
-            may_serve_range=may_serve_range,
+async def _answer_from_artifact(
+    request: Request,
+    artifact: ExportArtifact,
+    *,
+    dataset_id: uuid.UUID,
+    selection_key: str,
+    gzipped: bool,
+) -> tuple[Response, bool]:
+    """Answer from a fresh cached artifact; the flag says whether bytes transfer.
+
+    Preconditions run in RFC 9110 13.2.2 order, above the HEAD return since a
+    probe revalidates too. HEAD answers before planning, so a cached parquet
+    probe never runs the planner.
+    """
+    if not if_match_passes(request.headers.get("if-match"), artifact.etag):
+        raise HTTPException(
+            status_code=status.HTTP_412_PRECONDITION_FAILED,
+            detail="Export has changed since the version you hold",
+            headers={"etag": artifact.etag},
         )
-        await _emit_export_audit(
-            db,
-            request,
-            user_id=user_id,
-            dataset_id=dataset_id,
-            format=format,
-            target_crs=target_crs,
-            bbox=bbox,
-            where=where,
-        )
-        await db.commit()
-        return response
-
-    # 6b. Bound full-table exports (a filter must actually narrow the selection
-    # under the cap). Below the cache hit, as above: an artifact exists only
-    # because an earlier request passed this gate. Parquet is exempt: it owns
-    # its own bounded-count cap against live columns.
-    if (
-        format != ExportFormat.parquet
-        and dataset.feature_count is not None
-        and dataset.feature_count > _MAX_EXPORT_FEATURES
+    if artifact_response.revalidates(
+        request.headers.get("if-none-match"), artifact.etag, gzipped=gzipped
     ):
-        if bbox_parsed is None and where is None:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=(
-                    f"Dataset has {dataset.feature_count} features, exceeding the "
-                    f"{_MAX_EXPORT_FEATURES} unfiltered-export limit; narrow the "
-                    "export with a bbox or attribute filter."
-                ),
-            )
-
-        selected = await _count_selected_features(
-            db,
-            table_name=dataset.table_name,
-            where=where,
-            column_info=dataset.column_info,
-            bbox=bbox_parsed,
-            has_geometry=dataset.geometry_type is not None,
-            schema=data_schema,
-        )
-        if selected > _MAX_EXPORT_FEATURES:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=(
-                    f"Export filter still selects more than "
-                    f"{_MAX_EXPORT_FEATURES} features; narrow the export with a "
-                    "more selective bbox or attribute filter."
-                ),
-            )
-
-    # 6d. Remaining status-deciding checks, above the HEAD return so HEAD does
-    # not answer 200 for a request the GET refuses.
-    parquet_plan = None
-    if format == ExportFormat.parquet:
-        # Parquet validates the filter against the LIVE columns, not the
-        # nullable dataset.column_info (see plan_parquet_export), and owns the
-        # bounded count the cap guard above deliberately skips for it.
-        from app.processing.export.parquet import (
-            ExportTooLargeError,
-            plan_parquet_export,
-        )
-
-        try:
-            parquet_plan = await plan_parquet_export(
-                db,
-                dataset.table_name,
-                schema=data_schema,
-                bbox=bbox_parsed,
-                where=where,
-            )
-        except ValueError as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(e),
-            )
-        except ExportTooLargeError as e:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=str(e),
-            )
-    elif where is not None:
-        # ogr2ogr path: same check export_dataset runs, against the same
-        # column_info, just early enough for HEAD to see it.
-        try:
-            validate_where_clause(where, dataset.column_info)
-        except ValueError as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(e),
-            )
-
-    # 6d-b. Hand the pooled connection back before conversion:
-    # `port.get_dataset` checked one out and nothing released it, so a handful
-    # of concurrent exports could starve the pool (the same hazard as in
-    # tiles/router.py). Every value the handler needs is copied out first,
-    # because rollback expires the ORM instances and a later attribute read
-    # raises MissingGreenlet; dropping the name makes that a NameError instead.
-    dataset_title = dataset.record.title
-    dataset_table = dataset.table_name
-    dataset_columns = dataset.column_info
-    dataset_has_geometry = dataset.geometry_type is not None
-    dataset_extent = dataset.record.spatial_extent
-    # Every in-app write to a table GeoLens owns rolls tile_cache_version or
-    # the title, both in the selection key. A registered table can change in
-    # place by direct SQL, and a `where` filter can resolve against the clock
-    # ('now', 'today'); only the TTL bounds either. Parquet only: ogr2ogr reads
-    # a PostGIS layer in heap order, which an UPDATE or synchronized scan moves.
-    bytes_follow_key = (
-        where is None
-        and parquet_plan is not None
-        and parquet_plan.has_gid
-        and geolens_owns_table(
-            dataset.source_format, dataset.record.record_type, dataset.origin_ref
-        )
+        return artifact_response.not_modified(artifact.etag, gzipped=gzipped), False
+    if request.method == "HEAD":
+        return artifact_response.head_response(artifact, gzipped=gzipped), False
+    may_serve_range = await selection.cached_range_allowed(
+        artifact,
+        dataset_id=dataset_id,
+        selection=selection_key,
+        range_header=request.headers.get("range"),
+        if_range=request.headers.get("if-range"),
     )
-    del dataset
-    await db.rollback()
+    response = artifact_response.read_response(
+        get_storage(),
+        artifact,
+        range_header=request.headers.get("range"),
+        if_range=request.headers.get("if-range"),
+        may_serve_range=may_serve_range,
+        gzipped=gzipped,
+    )
+    return response, True
 
-    # A HEAD with nothing fresh still answers a real length and validator when
-    # the stored artifact is the only bytes this URL holds; it never builds.
+
+async def _answer_unbuilt(
+    request: Request,
+    *,
+    dataset_id: uuid.UUID,
+    chosen: selection.ArtifactSelection,
+    bytes_follow_key: bool,
+    gzipped: bool,
+    dataset_title: str,
+    format: ExportFormat,
+) -> Response | None:
+    """The answer for a request no fresh artifact serves; None when a GET must build.
+
+    HEAD never builds. It answers from the stored artifact when that is the
+    only bytes this URL holds, else without a length (RFC 9110 9.3.2).
+    """
     if request.method == "HEAD" and bytes_follow_key:
         settled = await artifact_cache.settled_artifact(
             dataset_id,
-            selection,
-            filename=cached_filename,
-            media_type=cached_media_type,
+            chosen.key,
+            filename=chosen.filename,
+            media_type=chosen.media_type,
         )
         if settled is not None:
             if not if_match_passes(request.headers.get("if-match"), settled.etag):
@@ -615,31 +334,37 @@ async def export_dataset_endpoint(
                 return not_modified_response(settled.etag)
             return artifact_response.head_response(settled)
 
-    # 6e. HEAD stops here, after every status-deciding gate and before the
-    # conversion. No audit event: nothing exported. With an artifact in hand,
-    # HEAD answers a real Content-Length/ETag; without one, length is omitted
-    # (RFC 9110 9.3.2) because building to learn it is the DoS foot-gun this
-    # avoids.
-    #
-    # Preconditions run against no validator on the cold path, in RFC 9110
-    # 13.2.2 order (If-Match before If-None-Match). HEAD refuses a specific
-    # If-Match rather than guessing (`If-Match: *` still passes). A wildcard
-    # If-None-Match against no validator answers 304 for both verbs, for GET
-    # before the conversion.
+    # Preconditions against no validator, If-Match first. HEAD refuses a
+    # specific If-Match rather than guessing (`If-Match: *` still passes); a
+    # wildcard If-None-Match answers 304 for both verbs, for GET before building.
     if_match_ok_unbuilt = if_match_passes(request.headers.get("if-match"), None)
     if request.method == "HEAD" and not if_match_ok_unbuilt:
         raise HTTPException(
             status_code=status.HTTP_412_PRECONDITION_FAILED,
             detail="Export has changed since the version you hold",
         )
-    if if_match_ok_unbuilt and if_none_match_matches(
-        request.headers.get("if-none-match"), None
+    if if_match_ok_unbuilt and artifact_response.revalidates(
+        request.headers.get("if-none-match"), None, gzipped=gzipped
     ):
-        return not_modified_response(None)
+        return artifact_response.not_modified(None, gzipped=gzipped)
     if request.method == "HEAD":
-        # Only the cold case reaches here; a hit returned above.
-        return _head_export_response(dataset_title, format)
+        return _head_export_response(dataset_title, format, gzipped=gzipped)
+    return None
 
+
+async def _convert(
+    db: AsyncSession,
+    source: selection.ExportSource,
+    format: ExportFormat,
+    *,
+    dataset_id: uuid.UUID,
+    **options,
+) -> tuple[str, str, str, float]:
+    """Run the conversion in a slot; returns its file, name, type and start time.
+
+    The start time is when conversion begins reading, not publication, so the
+    artifact ages from before build+upload+TTL.
+    """
     if _conversion_slots.locked():
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -647,55 +372,11 @@ async def export_dataset_endpoint(
             headers={"Retry-After": "5", "Cache-Control": "no-store"},
         )
     await _conversion_slots.acquire()
-
-    # 7. Run export. GeoParquet uses the pyarrow writer (no Arrow driver in
-    # Debian's GDAL); every other format uses ogr2ogr.
-    #
-    # Stamped when conversion starts reading, not at publication, so the
-    # artifact ages from before build+upload+TTL and is never older than that.
     snapshot_at = time.time()
     try:
-        if format == ExportFormat.parquet:
-            from app.processing.export.parquet import export_parquet
-
-            assert parquet_plan is not None  # set by the parquet branch above
-            file_path, filename, media_type = await export_parquet(
-                db,
-                dataset_table,
-                dataset_title,
-                schema=data_schema,
-                plan=parquet_plan,
-                ordered=bytes_follow_key,
-                # Bounds the row stream by the edge window, like the ogr2ogr
-                # formats below.
-                deadline=request_deadline,
-            )
-        else:
-            pmtiles_maxzoom = None
-            if format == ExportFormat.pmtiles:
-                # MAXZOOM is budgeted from the dataset extent, not the request
-                # bbox, since -spat selects whole features without clipping.
-                from geoalchemy2.shape import to_shape
-
-                bounds: tuple[float, float, float, float] | None = None
-                if dataset_extent is not None:
-                    bounds = to_shape(dataset_extent).bounds
-                pmtiles_maxzoom = pmtiles_maxzoom_for_extent(bounds)
-
-            file_path, filename, media_type = await export_dataset(
-                dataset_table,
-                dataset_title,
-                format,
-                schema=data_schema,
-                target_srs=target_crs,
-                # A bbox only travels with geometry; csv is the one ogr format
-                # a non-spatial dataset can reach, where -spat is a no-op.
-                bbox=bbox_parsed if dataset_has_geometry else None,
-                where=where,
-                column_info=dataset_columns,
-                pmtiles_maxzoom=pmtiles_maxzoom,
-                deadline=request_deadline,
-            )
+        file_path, filename, media_type = await selection.convert(
+            db, source, format, **options
+        )
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -719,56 +400,51 @@ async def export_dataset_endpoint(
         )
     finally:
         _conversion_slots.release()
+    return file_path, filename, media_type, snapshot_at
 
-    # The export file exists from here, but nothing owns it until the response
-    # below attaches background cleanup.
-    temp_dir = os.path.dirname(file_path)
 
-    # 8. Publish before the response, so the next range-probing request is a
-    # slice of this object. A store failure isn't a download failure (`store`
-    # returns None rather than raising). If this request lost the publish race,
-    # `store` returns the incumbent, and that is served.
-    #
-    # Under the same cancellation ownership as the audit step: CancelledError
-    # is a BaseException, so a disconnect during hash/upload/sweep must not
-    # strand the conversion directory (the four-hour orphan sweep bounds it).
-    #
-    # Hashed here, before `store`, since the preconditions below must be
-    # answered from what was built whether or not it's published.
+async def _publish_conversion(
+    db: AsyncSession,
+    *,
+    dataset_id: uuid.UUID,
+    selection_key: str,
+    file_path: str,
+    filename: str,
+    media_type: str,
+    snapshot_at: float,
+) -> tuple[ExportArtifact | None, str | None]:
+    """Publish the conversion so the next range request slices it; returns it and its ETag.
+
+    A store failure isn't a download failure: `store` returns None, or the
+    incumbent when this request lost the publish race.
+    """
+    # The post-build check read through this session, whose connection the
+    # hash and upload would otherwise hold.
+    await db.rollback()
     try:
-        # Released again: the GeoParquet branch streams rows through this
-        # session, which the hash/upload below would otherwise hold (a no-op
-        # on the ogr2ogr branch).
-        await db.rollback()
-        try:
-            digest, size = await artifact_cache.digest_and_size(file_path)
-        except Exception:  # broad: an unhashable file still downloads
-            digest, size = None, None
-        stored = await artifact_cache.store(
-            dataset_id,
-            selection,
-            file_path=file_path,
-            filename=filename,
-            media_type=media_type,
-            digest=digest,
-            size=size,
-            snapshot_at=snapshot_at,
-        )
-    except BaseException:
-        _cleanup_export(temp_dir)
-        raise
-    # The validator comes from the published artifact when there is one:
-    # `store` recomputes the digest if handed None, so a mismatch with the
-    # digest hashed here must not leave `etag` stale.
-    if stored is not None:
-        etag = stored.etag
-    elif digest is not None:
-        etag = artifact_cache.strong_etag(digest)
-    else:
-        etag = None
+        digest, size = await artifact_cache.digest_and_size(file_path)
+    except Exception:  # broad: an unhashable file still downloads
+        digest, size = None, None
+    stored = await artifact_cache.store(
+        dataset_id,
+        selection_key,
+        file_path=file_path,
+        filename=filename,
+        media_type=media_type,
+        digest=digest,
+        size=size,
+        snapshot_at=snapshot_at,
+    )
+    return stored, selection.built_etag(stored, digest)
 
-    # The hit path's preconditions, evaluated here too, so a matching client
-    # isn't sent an export it already has and a stale If-Match is refused.
+
+def _built_not_modified(
+    request: Request, etag: str | None, *, gzipped: bool, temp_dir: str
+) -> Response | None:
+    """The hit path's preconditions against a fresh build, releasing it on either exit.
+
+    A matching client isn't sent an export it already has, and a stale If-Match is refused.
+    """
     if not if_match_passes(request.headers.get("if-match"), etag):
         _cleanup_export(temp_dir)
         raise HTTPException(
@@ -776,41 +452,315 @@ async def export_dataset_endpoint(
             detail="Export has changed since the version you hold",
             headers={"etag": etag} if etag is not None else None,
         )
-    if if_none_match_matches(request.headers.get("if-none-match"), etag):
+    if artifact_response.revalidates(
+        request.headers.get("if-none-match"), etag, gzipped=gzipped
+    ):
         _cleanup_export(temp_dir)
-        return not_modified_response(etag)
+        return artifact_response.not_modified(etag, gzipped=gzipped)
+    return None
 
-    # 8b. Build the response before the audit row, on both branches.
-    # `read_response` can still 416 after preconditions pass; building first
-    # releases the conversion directory on that exit, and the audit row is
-    # written only once bytes exist. Cleanup rides the response because eager
-    # deletion can remove more than the export when the temp dir isn't
-    # per-export (test_export_antimeridian).
+
+async def _vet_after_build(
+    db: AsyncSession,
+    user: Identity | None,
+    dataset_id: uuid.UUID,
+    source: selection.ExportSource,
+    *,
+    built_from_version: int,
+) -> None:
+    """Refuse a built file the caller may no longer read or export, and one
+    built from rows a later edit replaced.
+
+    The rows were read after the first check, so the check runs again once
+    they are in the file: a change that hid the dataset before they were read
+    has committed by now.
+    """
+    from app.modules.catalog.authorization import (
+        can_export_dataset,
+        check_dataset_access_or_anonymous,
+    )
+
+    # The GeoParquet branch streams rows through this session and leaves its
+    # transaction open. The re-check compares a key's expiry with now(), which
+    # PostgreSQL fixes at transaction start, so it runs in a transaction begun
+    # after the build.
+    await db.rollback()
+    # A caller whose account, session or key ended during the build gets 401.
+    await get_processing_port().refresh_caller(db, user)
+    dataset = await get_processing_port().get_dataset(db, dataset_id)
+    if dataset is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
+        )
+    user_roles = await check_dataset_access_or_anonymous(db, dataset, dataset_id, user)
+    if not await can_export_dataset(db, dataset, dataset_id, user, user_roles):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Anonymous export requires public dataset"
+                if user is None
+                else "Missing permission: export"
+            ),
+        )
+    if (dataset.tile_cache_version, dataset.table_name, dataset.record.title) != (
+        built_from_version,
+        source.table_name,
+        source.title,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Export temporarily unavailable",
+        )
+
+
+# HEAD alongside GET, which FastAPI's APIRoute doesn't add automatically;
+# GDAL/QGIS probe with it. include_in_schema=False: a derived route publishes
+# nothing new.
+@router.head(
+    "/{dataset_id}/export",
+    include_in_schema=False,
+    summary="Export a dataset",
+    dependencies=[Depends(read_committed_session)],
+)
+@router.get(
+    "/{dataset_id}/export",
+    response_class=FileResponse,
+    # The handler raises 412 on both the cache-hit and rebuild branches
+    # (If-Match no longer matching).
+    responses={
+        200: {"description": "The exported file", "content": _EXPORT_BODY},
+        206: {
+            "description": "One byte range of the exported file",
+            "content": _EXPORT_BODY,
+        },
+        304: {"description": "The caller already holds this version of the file"},
+        412: PRECONDITION_FAILED_RESPONSE,
+        429: RATE_LIMIT_RESPONSE,
+    },
+    summary="Export a dataset",
+    dependencies=[Depends(read_committed_session)],
+)
+async def export_dataset_endpoint(
+    dataset_id: uuid.UUID,
+    request: Request,
+    format: ExportFormat = Query(ExportFormat.gpkg, description="Export format"),
+    target_crs: str | None = Query(None, description="Target CRS, e.g. EPSG:3857"),
+    bbox: str | None = Query(
+        None, description="Bounding box: minx,miny,maxx,maxy (WGS84)"
+    ),
+    where: str | None = Query(
+        None, description="Attribute filter expression, e.g. pop > 1000"
+    ),
+    xy: bool = Query(
+        False,
+        description=(
+            "CSV only: add WGS 84 longitude and latitude columns after the "
+            "geometry, filled for a point or a one-point multipoint and empty "
+            "otherwise. Ignored for other formats, for layers that are not "
+            "point or multipoint, and for a dataset that already has a "
+            "longitude or latitude column."
+        ),
+    ),
+    # Optional: every caller gets public+published datasets without the
+    # export capability (OGC/tiles parity); the body gates the rest.
+    user: Identity | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Export a dataset as a downloadable file.
+
+    Supports GeoPackage, GeoJSON, Shapefile (zipped), CSV, GeoParquet,
+    FlatGeobuf, PMTiles, KML, and KMZ formats. Optional CRS reprojection,
+    spatial filtering, and attribute filtering. GeoParquet, KML and KMZ are
+    always emitted in EPSG:4326 (OGC:CRS84), and GeoJSON is unless
+    ``target_crs`` names another CRS; KML styling is not exported. PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).
+    """
+    request_deadline = _request_deadline(request)
+    port = get_processing_port()
+    data_schema = tenant_data_schema(current_tenant_var.get())
+    dataset = await port.get_dataset(db, dataset_id)
+    if dataset is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Dataset not found",
+        )
+
+    # Function-level import: processing/ must not import app.modules.catalog at
+    # module scope (test_layering.py).
+    from app.modules.catalog.authorization import (
+        can_export_dataset,
+        check_dataset_access_or_anonymous,
+    )
+
+    user_roles = await check_dataset_access_or_anonymous(db, dataset, dataset_id, user)
+    if not await can_export_dataset(db, dataset, dataset_id, user, user_roles):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Anonymous export requires public dataset"
+                if user is None
+                else "Missing permission: export"
+            ),
+        )
+
+    # Read while the session that loaded it is still in a transaction: `user`
+    # is the ORM instance on this session, and the release below expires it.
+    user_id = user.id if user is not None else None
+    bbox_parsed = _validated_bbox(
+        dataset, format=format, target_crs=target_crs, bbox=bbox
+    )
+    with_xy = selection.wants_xy(xy, format, dataset.geometry_type, dataset.column_info)
+
+    # Looked up before the bounded counts and the parquet planner, which would
+    # otherwise run on every range slice of an existing artifact. An artifact
+    # exists only because an earlier request with this key passed every gate.
+    chosen = selection.artifact_selection(
+        dataset,
+        dataset_id=dataset_id,
+        format=format,
+        target_crs=target_crs,
+        bbox=bbox,
+        where=where,
+        exporter_version=request.app.version,
+        xy=with_xy,
+        xy_requested=xy,
+    )
+    gzipped = artifact_response.client_offers_gzip(request, chosen.media_type)
+    held_before_build: set[str] = set()
+    artifact = await artifact_cache.lookup(
+        dataset_id,
+        chosen.key,
+        filename=chosen.filename,
+        media_type=chosen.media_type,
+        seen_digests=held_before_build,
+    )
+    audit = functools.partial(
+        _emit_export_audit,
+        db,
+        request,
+        user_id=user_id,
+        dataset_id=dataset_id,
+        format=format,
+        target_crs=target_crs,
+        bbox=bbox,
+        where=where,
+    )
+
+    if artifact is not None:
+        response, transfers_bytes = await _answer_from_artifact(
+            request,
+            artifact,
+            dataset_id=dataset_id,
+            selection_key=chosen.key,
+            gzipped=gzipped,
+        )
+        if transfers_bytes:
+            await audit()
+            await db.commit()
+        return response
+
+    # Remaining status-deciding checks, above the HEAD return so HEAD does not
+    # answer 200 for a request the GET refuses.
+    try:
+        parquet_plan = await selection.check_selection(
+            db,
+            dataset,
+            format=format,
+            bbox=bbox_parsed,
+            where=where,
+            schema=data_schema,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+    except selection.SelectionTooLargeError as e:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=str(e),
+        )
+
+    # Hand the pooled connection back before conversion. Rollback expires the
+    # ORM instances, so every value needed later is copied out first; dropping
+    # the name turns a stray read into a NameError rather than MissingGreenlet.
+    source = selection.ExportSource.of(dataset)
+    built_from_version = dataset.tile_cache_version
+    bytes_follow_key = selection.bytes_follow_key(
+        dataset, where=where, parquet_plan=parquet_plan
+    )
+    del dataset
+    # Detached first, so the build's re-check judges the caller as loaded
+    # before it, not as reloaded after.
+    state = sa_inspect(user, raiseerr=False) if user is not None else None
+    if state is not None and state.session is db.sync_session:
+        db.expunge(user)
+    await db.rollback()
+
+    unbuilt = await _answer_unbuilt(
+        request,
+        dataset_id=dataset_id,
+        chosen=chosen,
+        bytes_follow_key=bytes_follow_key,
+        gzipped=gzipped,
+        dataset_title=source.title,
+        format=format,
+    )
+    if unbuilt is not None:
+        return unbuilt
+
+    file_path, filename, media_type, snapshot_at = await _convert(
+        db,
+        source,
+        format,
+        dataset_id=dataset_id,
+        schema=data_schema,
+        target_crs=target_crs,
+        bbox=bbox_parsed,
+        where=where,
+        parquet_plan=parquet_plan,
+        ordered=bytes_follow_key,
+        xy=with_xy,
+        deadline=request_deadline,
+    )
+    # Nothing owns the export file until the response attaches background
+    # cleanup, and a disconnect's CancelledError is a BaseException.
+    temp_dir = os.path.dirname(file_path)
+    try:
+        await _vet_after_build(
+            db, user, dataset_id, source, built_from_version=built_from_version
+        )
+        stored, etag = await _publish_conversion(
+            db,
+            dataset_id=dataset_id,
+            selection_key=chosen.key,
+            file_path=file_path,
+            filename=filename,
+            media_type=media_type,
+            snapshot_at=snapshot_at,
+        )
+    except BaseException:
+        _cleanup_export(temp_dir)
+        raise
+    not_modified = _built_not_modified(
+        request, etag, gzipped=gzipped, temp_dir=temp_dir
+    )
+    if not_modified is not None:
+        return not_modified
+
+    # Built before the audit row, so a 416 from `read_response` releases the
+    # conversion and records nothing. Cleanup rides the response: eager deletion
+    # can remove more than the export when the temp dir isn't per-export.
     try:
         if stored is not None:
-            # This request BUILT the artifact (or lost the publish race), so
-            # a bare Range is sliced only when the selection held these bytes
-            # before the build began, the URL holds nothing else and the key
-            # pins the bytes: a TTL rollover of unchanged data. Otherwise
-            # whole, the safe half of RFC 9110 14.2, except a byte-0 Range (a
-            # cold GDAL open's first request) while this URL answered no other
-            # bytes recently.
-            may_serve_range = False
-            leading_slice_ok = False
-            if not stored.contested and _bare_satisfiable_range(request, stored.size):
-                may_serve_range = (
-                    bytes_follow_key
-                    and stored.digest in held_before_build
-                    and await artifact_cache.url_held_only_these_bytes(
-                        dataset_id, selection, stored.digest
-                    )
-                )
-                if not may_serve_range and _leading_bare_range(request, stored.size):
-                    leading_slice_ok = (
-                        not await artifact_cache.url_answered_other_bytes_recently(
-                            dataset_id, selection, stored.digest
-                        )
-                    )
+            may_serve_range, leading_slice_ok = await selection.built_range_policy(
+                stored,
+                dataset_id=dataset_id,
+                selection=chosen.key,
+                bytes_follow_key=bytes_follow_key,
+                held_before_build=held_before_build,
+                range_header=request.headers.get("range"),
+                if_range=request.headers.get("if-range"),
+            )
             response = artifact_response.read_response(
                 get_storage(),
                 stored,
@@ -818,21 +768,19 @@ async def export_dataset_endpoint(
                 if_range=request.headers.get("if-range"),
                 may_serve_range=may_serve_range,
                 leading_slice_ok=leading_slice_ok,
+                gzipped=gzipped,
                 background=BackgroundTask(_cleanup_export, temp_dir),
             )
         else:
-            # 9. Serve the conversion itself, with background cleanup. Touch
-            # mtime right before the response: sweep_orphaned_exports reads it
-            # as recent activity, so the age clock restarts here rather than
-            # at the end of generation.
+            # sweep_orphaned_exports reads mtime as recent activity, so the age
+            # clock restarts here rather than at the end of generation.
             try:
                 os.utime(file_path, None)
             except OSError:
                 pass  # best-effort freshness signal; must not block the download
             # Not a FileResponse: starlette's own Range handling would splice
-            # representations on this degraded path, and its mtime ETag
-            # disagrees with the artifact path's. As on the stored branch, a
-            # Range needs an If-Range naming this file's ETag to get a slice.
+            # representations on this path, and its mtime ETag disagrees with the
+            # artifact path's.
             response = artifact_response.temp_file_response(
                 file_path,
                 filename=filename,
@@ -840,26 +788,17 @@ async def export_dataset_endpoint(
                 etag=etag,
                 range_header=request.headers.get("range"),
                 if_range=request.headers.get("if-range"),
+                gzipped=gzipped,
                 background=BackgroundTask(_cleanup_export, temp_dir),
             )
     except BaseException:
         _cleanup_export(temp_dir)
         raise
 
-    # 8c. Audit log. user_id may be None for anonymous exports. Below the
-    # precondition exits: a rebuild answering 412/304 must not record
+    # Below the precondition exits: a rebuild answering 412/304 records no
     # `dataset.export`, matching the hit path.
     try:
-        await _emit_export_audit(
-            db,
-            request,
-            user_id=user_id,
-            dataset_id=dataset_id,
-            format=format,
-            target_crs=target_crs,
-            bbox=bbox,
-            where=where,
-        )
+        await audit()
         await db.commit()
     except BaseException:
         _cleanup_export(temp_dir)

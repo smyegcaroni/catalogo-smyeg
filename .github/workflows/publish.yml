@@ -157,7 +157,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -202,7 +202,6 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: ${{ matrix.image }}:scan-amd64
-          cache-from: type=gha,scope=${{ matrix.image }}
 
       - name: Trivy vulnerability scan (amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
@@ -223,7 +222,6 @@ jobs:
           platforms: linux/arm64
           load: true
           tags: ${{ matrix.image }}:scan-arm64
-          cache-from: type=gha,scope=${{ matrix.image }}
 
       - name: Trivy vulnerability scan (arm64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
@@ -257,13 +255,11 @@ jobs:
             GEOLENS_BUILD_SHA=${{ github.sha }}
           provenance: false
           sbom: false
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
       # Generate SBOM from pushed image (only when we actually pushed)
       - name: Generate SBOM
         if: ${{ github.event_name == 'push' || github.event.inputs.push_images == 'true' }}
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c  # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
         with:
           image: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}:${{ steps.meta.outputs.version }}
           output-file: sbom-${{ matrix.image }}.spdx.json
@@ -279,3 +275,36 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           sbom-path: sbom-${{ matrix.image }}.spdx.json
           push-to-registry: true
+
+  # Build provenance for install.sh, which release.yml attaches to the GitHub
+  # Release as install.sh.intoto.jsonl. It is made here, on the tag, because
+  # the signing certificate records the triggering ref: release.yml runs on
+  # workflow_run, whose ref is main, so an attestation made there would not
+  # verify against --source-ref refs/tags/<tag>. The subject is the script in
+  # the tagged checkout, never a downloaded release asset. It attests only
+  # for a publishing run (a tag push, or push_images=true) from a tag ref
+  # whose checks are green; it runs alongside the image jobs, not after them.
+  #
+  # continue-on-error keeps a failed attestation from turning the image
+  # publish red; release.yml publishes without the bundle and says so.
+  attest-installer:
+    name: Attest the install script
+    needs: require-green-commit
+    continue-on-error: true
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Attest the install script
+        if: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || github.event.inputs.push_images == 'true') && !github.event.repository.private }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-path: scripts/install.sh

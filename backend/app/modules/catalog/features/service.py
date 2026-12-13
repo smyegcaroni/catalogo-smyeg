@@ -20,12 +20,20 @@ from sqlalchemy import types as sa_types
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db.pg_ranges import check_int8_range, check_pg_value_range
+from app.core.db.feature_ids import GID_UNUSABLE_SQL
+from app.core.db.sqlstate import TABLE_ABSENT, WRONG_OBJECT_TYPE, sqlstate
+from app.core.db.pg_ranges import (
+    INT8_MAX,
+    INT8_MIN,
+    check_int8_range,
+    check_pg_value_range,
+)
 from app.core.geo import seam_extent_wkt_for_table
 from app.modules.catalog.features.idempotency import (  # noqa: F401 - façade for other domains
     current_table_oid,
 )
 from app.platform.extensions import get_catalog_port
+from app.platform.sql_text import quote_ident_for_text
 from app.platform.timestamptz_text import utc_timestamptz_text
 
 if TYPE_CHECKING:
@@ -175,6 +183,18 @@ class FeatureNotFoundError(ValueError):
     """The addressed feature row does not exist."""
 
 
+class RepeatedFeatureIdError(Exception):
+    """A write by ``gid`` named an id that more than one row carries.
+
+    A view's ``gid`` carries no constraint, so one id can name several rows.
+    The write statement itself matches no row in that case.
+    """
+
+    def __init__(self, gids: list[int]) -> None:
+        super().__init__("Nothing was changed: a feature id names more than one row.")
+        self.gids = gids
+
+
 def is_writable_feature_column(name: str) -> bool:
     """Whether the feature write path can address a column by this name.
 
@@ -292,9 +312,9 @@ async def live_property_columns(
     `to_jsonb` serializes EVERY column first, and the
     geometry→jsonb cast raises on curved input in `geom` — projecting here
     keeps the cast from ever seeing it. Queries live schema, not
-    `Dataset.column_info`, which can drift on re-upload. Colons
-    are backslash-escaped too (`text()` parses `:name` as a bind param even
-    quoted; Socrata ships columns named `:id`). Valid only inside `text()`.
+    `Dataset.column_info`, which can drift on re-upload. Names are
+    quoted with `quote_ident_for_text`, so the list is valid only inside
+    `text()`.
     ``only`` keeps just the named columns; an empty list keeps none. A
     timestamptz column is projected under its own name as the UTC text vector
     tiles carry, so a value reads the same on every route whatever the
@@ -302,26 +322,35 @@ async def live_property_columns(
     """
     allowed = None if only is None else set(only)
     columns = []
-    for name, is_timestamptz in await _table_columns(db, table_name):
+    for name, is_timestamptz, _ in await _table_columns(db, table_name):
         if name in ("gid", "geom", "geom_4326") or (
             allowed is not None and name not in allowed
         ):
             continue
-        quoted = '"' + name.replace('"', '""').replace(":", "\\:") + '"'
+        quoted = quote_ident_for_text(name)
         columns.append(
             f"{utc_timestamptz_text(quoted)} AS {quoted}" if is_timestamptz else quoted
         )
     return ", ".join(columns)
 
 
-async def _table_columns(db: AsyncSession, table_name: str) -> list[tuple[str, bool]]:
-    """The tenant-schema table's live columns in column order, each with whether it is a timestamptz."""
+async def _table_columns(
+    db: AsyncSession, table_name: str
+) -> list[tuple[str, bool, bool]]:
+    """The tenant-schema table's live columns in column order.
+
+    Each comes with whether it is a timestamptz, and whether its type's text
+    form can be far larger than its stored value (numeric and JSON, and arrays
+    of them: `1e-16000` is stored in 10 bytes).
+    """
     from app.core.db.tenant_schema import tenant_data_schema
     from app.core.db.tenant_session import current_tenant_var
 
     result = await db.execute(
         text(
-            "SELECT a.attname, a.atttypid = 'timestamptz'::regtype "
+            "SELECT a.attname, a.atttypid = 'timestamptz'::regtype, "
+            "a.atttypid = ANY(ARRAY['numeric', 'numeric[]', 'json', 'json[]', "
+            "'jsonb', 'jsonb[]']::regtype[]) "
             "FROM pg_attribute a "
             "JOIN pg_class c ON c.oid = a.attrelid "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
@@ -330,7 +359,35 @@ async def _table_columns(db: AsyncSession, table_name: str) -> list[tuple[str, b
             "AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
         ).bindparams(schema=tenant_data_schema(current_tenant_var.get()), tn=table_name)
     )
-    return [(name, bool(is_timestamptz)) for name, is_timestamptz in result.all()]
+    return [
+        (name, bool(is_timestamptz), bool(text_sized))
+        for name, is_timestamptz, text_sized in result.all()
+    ]
+
+
+async def _source_geom_is_geometry(db: AsyncSession, table_name: str) -> bool:
+    """True when the table's `geom` column is a PostGIS geometry (not geography)."""
+    from app.core.db.tenant_schema import tenant_data_schema
+    from app.core.db.tenant_session import current_tenant_var
+
+    return bool(
+        await db.scalar(
+            text(
+                "SELECT a.atttypid = 'geometry'::regtype FROM pg_attribute a "
+                "JOIN pg_class c ON c.oid = a.attrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = :schema AND c.relname = :tn "
+                "AND a.attname = 'geom' AND a.attnum > 0 AND NOT a.attisdropped"
+            ).bindparams(
+                schema=tenant_data_schema(current_tenant_var.get()), tn=table_name
+            )
+        )
+    )
+
+
+async def live_column_names(db: AsyncSession, table_name: str) -> set[str]:
+    """The data table's live column names, any relation kind; empty when it's missing."""
+    return {name for name, _, _ in await _table_columns(db, table_name)}
 
 
 async def unknown_property_detail(
@@ -345,7 +402,7 @@ async def unknown_property_detail(
     detail = str(error)
     if not registered:
         return detail
-    live = {name for name, _ in await _table_columns(db, table_name)}
+    live = {name for name, *_ in await _table_columns(db, table_name)}
     present = [c for c in error.columns if c in live and is_writable_feature_column(c)]
     if not present:
         return detail
@@ -368,11 +425,89 @@ async def feature_table_exists(db: AsyncSession, table_name: str) -> bool:
     schema = tenant_data_schema(current_tenant_var.get())
     result = await db.execute(
         text(
-            "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
-            "WHERE table_schema = :schema AND table_name = :tn)"
+            "SELECT EXISTS (SELECT 1 FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = :schema AND c.relname = :tn "
+            "AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+            # information_schema.tables' own visibility rule: a relation the
+            # role holds no privilege on counts as missing.
+            "AND (pg_has_role(c.relowner, 'USAGE') "
+            "OR has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE, "
+            "TRUNCATE, REFERENCES, TRIGGER') "
+            "OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')))"
         ).bindparams(schema=schema, tn=table_name)
     )
     return bool(result.scalar_one())
+
+
+async def feature_table_in_snapshot(db: AsyncSession, table_name: str) -> bool:
+    """Whether ``db``'s snapshot sees the relation the name resolves to now.
+
+    False for a table created after the snapshot, as a replacement's is: a
+    read finds it by name and sees none of its rows. Call after the
+    transaction's first read of the table, whose lock keeps the name on that
+    relation until the transaction ends.
+    """
+    from app.core.db.tenant_schema import tenant_data_schema
+    from app.core.db.tenant_session import current_tenant_var
+
+    # `schema` is the name the tenant statement hook reads; see
+    # lock_if_feature_ids_unique.
+    result = await db.execute(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = to_regclass("
+            "format('%I.%I', CAST(:schema AS text), CAST(:table AS text))))"
+        ),
+        {"schema": tenant_data_schema(current_tenant_var.get()), "table": table_name},
+    )
+    return bool(result.scalar_one())
+
+
+async def lock_if_feature_ids_unique(db: AsyncSession, table_name: str) -> bool | None:
+    """Lock the data table for the transaction; whether it has one row per ``gid``.
+
+    ACCESS SHARE, held to the transaction's end, blocks the DDL that could
+    change the answer (dropping the index, a rename, a rewrite) once taken.
+
+    Registration's rule for a table's ``gid`` (``GID_UNUSABLE_SQL``), on a
+    plain or partitioned table; any other kind, such as a view or a
+    materialized view, is False. None when the table doesn't exist, or when
+    the name now resolves to a table created after the read's snapshot, whose
+    catalog row and rows that snapshot can't see.
+    """
+    quoted = get_catalog_port().quote_table(table_name)
+    try:
+        # A refused lock rolls back to the savepoint, leaving the read usable.
+        async with db.begin_nested():
+            # codeql[py/sql-injection] table identifier from quote_table, which validates it
+            await db.execute(text(f"LOCK TABLE {quoted} IN ACCESS SHARE MODE"))
+    except DBAPIError as exc:
+        code = sqlstate(exc)
+        if code in TABLE_ABSENT:
+            return None
+        # LOCK TABLE refuses a materialized view or a foreign table.
+        if code == WRONG_OBJECT_TYPE:
+            return False
+        raise
+    from app.core.db.tenant_schema import tenant_data_schema
+    from app.core.db.tenant_session import current_tenant_var
+
+    # The schema travels as `schema`, a name the tenant statement hook reads,
+    # so the lookup runs as the tenant's reader: the login has no schema USAGE.
+    result = await db.execute(
+        text(
+            # codeql[py/sql-injection] GID_UNUSABLE_SQL is a constant; names are bound
+            f"SELECT COALESCE(c.relkind IN ('r', 'p') AND a.attnum IS NOT NULL "
+            f"AND NOT {GID_UNUSABLE_SQL}, false) "
+            "FROM pg_class c LEFT JOIN pg_attribute a "
+            "ON a.attrelid = c.oid AND a.attname = 'gid' AND NOT a.attisdropped "
+            "WHERE c.oid = to_regclass("
+            "format('%I.%I', CAST(:schema AS text), CAST(:table AS text)))"
+        ),
+        {"schema": tenant_data_schema(current_tenant_var.get()), "table": table_name},
+    )
+    unique = result.scalar_one_or_none()
+    return None if unique is None else bool(unique)
 
 
 async def get_feature_queryable_columns(
@@ -452,18 +587,28 @@ async def _property_filter_predicates(
 _FILTERED_COUNT_CAP = 20_000
 
 
+class PageFilter(NamedTuple):
+    """A page's predicate on the base table aliased ``t``, with its binds."""
+
+    sql: str
+    binds: dict
+    typed_binds: list
+
+
 class FeaturePage(NamedTuple):
     """One page of features plus what the caller needs to paginate it.
 
     ``has_more`` exists because ``total`` may be the planner's
     estimate — a `next` link decided from ``offset + limit < total`` could
     drop mid-result-set. Answered by over-fetching one row, never the count.
+    ``where`` is the page's filter, without its keyset cursor, or None.
     """
 
     rows: list[dict]
     total: int
     total_is_estimate: bool
     has_more: bool
+    where: PageFilter | None = None
 
 
 NUMBER_MATCHED_HEADER = "X-GeoLens-Number-Matched"
@@ -561,16 +706,25 @@ async def get_features(
     after_gid: int | None = None,
     cql2_where: str | None = None,
     cql2_binds: Sequence | None = None,
+    ids_only: bool = False,
+    sort: Sequence[tuple[str, bool]] = (),
 ) -> FeaturePage:
     """Fetch paginated features from a data table as GeoJSON-ready dicts.
 
     ``total_is_estimate`` is True past ``_FILTERED_COUNT_CAP``,
     and ``has_more`` (not ``total``) must drive pagination links.
+    With ``ids_only`` each row holds only ``gid`` and ``size``, an estimate of
+    its serialized bytes, for a caller that streams the page in
+    ``feature_batches`` read with ``read_features_json``.
     ``cql2_where``/``cql2_binds`` must come from
     ``app.standards.ogc.filtering``, the only sanctioned
-    producer of typed CQL2 binds. Raises ValueError (400) on a bad property
+    producer of typed CQL2 binds. ``sort`` orders the page by (column,
+    descending) keys, NULLs last, then by ``gid``; it needs ``ids_only`` and
+    pages by ``offset``. Raises ValueError (400) on a bad property
     filter or an out-of-int8 pagination integer.
     """
+    if sort and (not ids_only or after_gid is not None):
+        raise TypeError("sort needs ids_only and offset paging")
     # Pagination integers reach the driver untyped, and FastAPI's
     # `int` has no upper bound. A value outside int8 can't be encoded at all
     # — asyncpg raises a bare DBAPIError (SQLSTATE 22000) from its encode
@@ -632,17 +786,36 @@ async def get_features(
     where_sql = ""
     if where_clauses:
         where_sql = "WHERE " + " AND ".join(where_clauses)
-    row_source = await _projected_row_source(
-        db, table_name, with_geometry=with_geometry, where_sql=where_sql
-    )
+    if ids_only:
+        select_cols = "gid, size"
+        size = await _estimated_row_size(db, table_name, with_geometry=with_geometry)
+        sort_cols = "".join(
+            f', {quote_ident_for_text(column)} AS "Sort{i}"'
+            for i, (column, _) in enumerate(sort)
+        )
+        row_source = (
+            f"(SELECT gid, {size} AS size{sort_cols} FROM "
+            f"{get_catalog_port().quote_table(table_name)} t {where_sql})"
+        )
+    else:
+        row_source = await _projected_row_source(
+            db, table_name, with_geometry=with_geometry, where_sql=where_sql
+        )
 
-    data_sql = f"SELECT {select_cols} FROM {row_source} t ORDER BY gid LIMIT :limit"
+    # gid breaks ties, so offset pages over equal sort keys neither repeat
+    # nor skip a feature.
+    order_by = "".join(
+        f'"Sort{i}" {"DESC" if descending else "ASC"} NULLS LAST, '
+        for i, (_, descending) in enumerate(sort)
+    )
+    page_sql = f"FROM {row_source} t ORDER BY {order_by}gid LIMIT :limit"
     if not use_keyset:
-        data_sql += " OFFSET :offset"
+        page_sql += " OFFSET :offset"
         bind_values["offset"] = offset
     # One row past the page, so `has_more` is a fact about the
     # rows rather than a comparison against a count that may be estimated.
     bind_values["limit"] = limit + 1
+    data_sql = f"SELECT {select_cols} {page_sql}"
 
     # CQL2 and typed property binds are shared by the data and count queries.
     extra_binds = [*(cql2_binds or ()), *typed_binds]
@@ -655,8 +828,7 @@ async def get_features(
     )
     rows = [dict(row._mapping) for row in result.all()]
     has_more = len(rows) > limit
-    if has_more:
-        rows = rows[:limit]
+    rows = rows[:limit]
 
     # The keyset cursor is excluded from the count (no LIMIT/OFFSET either),
     # so total reflects the full result set, not "rows remaining after cursor".
@@ -665,14 +837,14 @@ async def get_features(
     if count_where_clauses:
         count_where_sql = "WHERE " + " AND ".join(count_where_clauses)
 
+    count_bind = {
+        k: v
+        for k, v in bind_values.items()
+        if k not in ("limit", "offset", "after_gid")
+    }
     if not count_where_clauses and cached_feature_count is not None:
         total, total_is_estimate = cached_feature_count, False
     else:
-        count_bind = {
-            k: v
-            for k, v in bind_values.items()
-            if k not in ("limit", "offset", "after_gid")
-        }
         total, total_is_estimate = await _bounded_total(
             db, table_name, count_where_sql, count_bind, _with_extra_binds
         )
@@ -684,7 +856,136 @@ async def get_features(
         offset=0 if use_keyset else offset,
         has_more=has_more,
     )
-    return FeaturePage(rows, total, total_is_estimate, has_more)
+    where = PageFilter(" AND ".join(count_where_clauses), count_bind, extra_binds)
+    return FeaturePage(
+        rows, total, total_is_estimate, has_more, where if count_where_clauses else None
+    )
+
+
+def _stored_size(column: str, *, full: str) -> str:
+    """SQL for a value's size; only a compressed value is read, to size it as *full*."""
+    return (
+        f"COALESCE(CASE WHEN pg_column_compression({column}) IS NULL "
+        f"THEN pg_column_size({column}) ELSE {full} END, 0)"
+    )
+
+
+async def _estimated_row_size(
+    db: AsyncSession, table_name: str, *, with_geometry: bool
+) -> str:
+    """SQL estimating a row's GeoJSON Feature text in bytes, from stored sizes.
+
+    Text takes up to about twice a value's stored size, and each property
+    also writes its quoted name. Numeric and JSON values, whose text can dwarf
+    their storage, are measured as text.
+    """
+    terms = ["64"]
+    for name, _, text_sized in await _table_columns(db, table_name):
+        if name in ("gid", "geom", "geom_4326"):
+            continue
+        quoted = quote_ident_for_text(name)
+        as_text = f"octet_length({quoted}::text)"
+        size = (
+            f"COALESCE({as_text}, 0)"
+            if text_sized
+            else _stored_size(quoted, full=as_text)
+        )
+        terms.append(f"{len(name.encode()) + 4} + 2 * {size}")
+    if with_geometry:
+        terms.append("2 * " + _stored_size("geom_4326", full="ST_MemSize(geom_4326)"))
+    return " + ".join(terms)
+
+
+# Estimated serialized bytes one streamed batch reads into memory at once.
+STREAM_BATCH_BYTES = 8_000_000
+
+
+def feature_batches(rows: Sequence[dict], budget: int) -> list[list[int]]:
+    """Split ``ids_only`` rows, in order, into gid batches within *budget* bytes.
+
+    A row larger than the budget is a batch of its own.
+    """
+    batches: list[list[int]] = []
+    batch: list[int] = []
+    used = 0
+    for row in rows:
+        size = int(row["size"])
+        if batch and used + size > budget:
+            batches.append(batch)
+            batch, used = [], 0
+        batch.append(row["gid"])
+        used += size
+    if batch:
+        batches.append(batch)
+    return batches
+
+
+async def read_features_json(
+    db: AsyncSession,
+    table_name: str,
+    gids: Sequence[int],
+    *,
+    has_geometry: bool = True,
+    include_geometry: bool = True,
+    in_given_order: bool = False,
+    where: PageFilter | None = None,
+) -> list[str]:
+    """The features *gids* name, in gid order, each as GeoJSON Feature text.
+
+    With ``in_given_order`` they come in the order of their gids' first place
+    in *gids*. A view can repeat a gid, so every row of a gid is kept unless
+    it fails *where*, the filter that chose *gids*; rows sharing a gid come
+    together.
+
+    *gids* come from the database, so they bind in the column's own type: a
+    legacy table's numeric ``gid`` can lie beyond int8.
+
+    Postgres serializes the geometry and properties, which are never parsed
+    here. Read under the snapshot that chose *gids*, every row is still there.
+    """
+    if not gids:
+        return []
+    with_geometry = has_geometry and include_geometry
+    geometry = "ST_AsGeoJSON(geom_4326, 6)" if with_geometry else "NULL::text"
+    drop_geom = " - 'geom_4326'" if with_geometry else ""
+
+    async def read(where_sql: str, binds: dict, typed_binds: list) -> list:
+        row_source = await _projected_row_source(
+            db, table_name, with_geometry=with_geometry, where_sql=where_sql
+        )
+        stmt = text(
+            # codeql[py/sql-injection] table via quote_table; filter columns match _COLUMN_NAME_RE or come from the CQL2 compiler; values are bound
+            f"SELECT gid, {geometry} AS geometry, "
+            f"(to_jsonb(t.*) - 'gid'{drop_geom})::text AS properties "
+            f"FROM {row_source} t ORDER BY gid"
+        ).bindparams(gids=list(gids), **binds)
+        result = await db.execute(
+            stmt.bindparams(*typed_binds) if typed_binds else stmt
+        )
+        return result.all()
+
+    rows = await read("WHERE gid = ANY(:gids)", {}, [])
+    # More rows than non-NULL ids means a gid repeats, and a row sharing a
+    # matching row's gid may fail the filter, so only then is the filter read
+    # again. A NULL id reads no row, so counting it could hide an extra row.
+    if where is not None and len(rows) > sum(gid is not None for gid in gids):
+        rows = await read(
+            f"WHERE ({where.sql}) AND gid = ANY(:gids)", where.binds, where.typed_binds
+        )
+    features = [
+        (
+            gid,
+            f'{{"type":"Feature","id":{int(gid)},'
+            f'"geometry":{geometry_json or "null"},"properties":{properties_json}}}',
+        )
+        for gid, geometry_json, properties_json in rows
+    ]
+    if not in_given_order:
+        return [feature for _, feature in features]
+    by_gid: dict = {gid: [] for gid in gids}
+    for gid, feature in features:
+        by_gid[gid].append(feature)
+    return [feature for group in by_gid.values() for feature in group]
 
 
 async def get_features_geojson_z(
@@ -705,14 +1006,28 @@ async def get_features_geojson_z(
     cached_feature_count is ignored — always uses authoritative count.
     ``property_columns``, when given, limits ``properties`` to those columns.
     """
-    select_cols = (
-        "gid, ST_AsGeoJSON(geom_4326, 6)::json AS geometry, "
-        "to_jsonb(t.*) - 'gid' - 'geom_4326' AS properties"
+    # geom_4326 is forced 2D, so a row whose source geometry has Z is read from
+    # the source column instead. The GeoJSON is built inside the subquery under
+    # the geom_4326 name, which keeps the raw geometry (curves raise in
+    # to_jsonb) out of the properties.
+    geometry_json = "ST_AsGeoJSON(geom_4326, 6)"
+    if await _source_geom_is_geometry(db, table_name):
+        geometry_json = (
+            "CASE WHEN ST_HasZ(geom) THEN ST_AsGeoJSON(ST_Transform(ST_CurveToLine("
+            "CASE WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 4326) ELSE geom END"
+            "), 4326), 6) ELSE ST_AsGeoJSON(geom_4326, 6) END"
+        )
+    prop_cols = await live_property_columns(db, table_name, only=property_columns)
+    prop_sel = f", {prop_cols}" if prop_cols else ""
+    row_source = (
+        f"(SELECT gid, {geometry_json}::json AS geom_4326{prop_sel} "
+        f"FROM {get_catalog_port().quote_table(table_name)} t)"
     )
-    row_source = await _projected_row_source(
-        db, table_name, with_geometry=True, only=property_columns
+    data_sql = (
+        "SELECT gid, geom_4326 AS geometry, "
+        "to_jsonb(t.*) - 'gid' - 'geom_4326' AS properties "
+        f"FROM {row_source} t ORDER BY gid LIMIT :limit"
     )
-    data_sql = f"SELECT {select_cols} FROM {row_source} t ORDER BY gid LIMIT :limit"
     result = await db.execute(text(data_sql).bindparams(limit=cap + 1))
     rows = [dict(row._mapping) for row in result.all()]
 
@@ -750,7 +1065,13 @@ async def get_feature_by_id(
 async def _features_by_ids(
     db: AsyncSession, table_name: str, gids: list[int], *, has_geometry: bool = True
 ) -> list[dict]:
-    """The features with these gids, in the order the gids are given."""
+    """The features with these gids, in the order the gids are given.
+
+    A gid outside int8 cannot name a row, so it is dropped before the bind.
+    """
+    gids = [gid for gid in gids if INT8_MIN <= gid <= INT8_MAX]
+    if not gids:
+        return []
     if has_geometry:
         select_cols = (
             "gid, ST_AsGeoJSON(geom_4326, 6)::json AS geometry, "
@@ -760,7 +1081,7 @@ async def _features_by_ids(
         select_cols = "gid, NULL::json AS geometry, to_jsonb(t.*) - 'gid' AS properties"
 
     row_source = await _projected_row_source(db, table_name, with_geometry=has_geometry)
-    sql = f"SELECT {select_cols} FROM {row_source} t WHERE gid = ANY(:gids)"
+    sql = f"SELECT {select_cols} FROM {row_source} t WHERE gid = ANY(CAST(:gids AS bigint[]))"
     result = await db.execute(text(sql).bindparams(gids=gids))
     by_gid = {row.gid: dict(row._mapping) for row in result}
     return [by_gid[gid] for gid in gids if gid in by_gid]
@@ -836,6 +1157,48 @@ async def _geom_column_is_measured(session: AsyncSession, table_name: str) -> bo
     return typmod_type is not None and typmod_type.strip().upper().endswith("M")
 
 
+async def _geom_4326_is_generated(session: AsyncSession, table_name: str) -> bool:
+    """True when the table's geom_4326 is a stored generated column.
+
+    Registration creates it that way, so it re-derives itself from geom
+    and rejects a direct write; feature edits must write geom only and
+    let the column follow. A plain column still takes the write pair.
+
+    Every caller is about to write geom_4326 when this answers False, so
+    a table with no geom_4326 column at all is refused here with the
+    cause, instead of failing later on the database's undefined-column
+    error.
+    """
+    from app.core.db.tenant_schema import tenant_data_schema
+    from app.core.db.tenant_session import current_tenant_var
+
+    schema = tenant_data_schema(current_tenant_var.get())
+    rows = (
+        await session.execute(
+            text(
+                "SELECT column_name, is_generated "
+                "FROM information_schema.columns "
+                "WHERE table_schema = :schema AND table_name = :t "
+                "AND column_name IN ('geom', 'geom_4326')"
+            ).bindparams(schema=schema, t=table_name)
+        )
+    ).all()
+    found = {row.column_name: row.is_generated for row in rows}
+    if not found:
+        # The table itself is missing, or it carries neither geometry
+        # column: the caller's own missing-table handling owns that
+        # failure, so answer False here rather than naming a column on
+        # a table that is not there.
+        return False
+    value = found.get("geom_4326")
+    if value is None:
+        raise ValueError(
+            f"Table '{table_name}' has no geom_4326 column, so a feature "
+            "write cannot store its render geometry."
+        )
+    return value == "ALWAYS"
+
+
 DryRunBlocker = Literal[
     "missing_table", "not_a_table", "insert_side_effects", "user_code"
 ]
@@ -862,6 +1225,28 @@ _COLUMN_TYPES = (
 
 _UNTRUSTED_VOLATILE = f"p.provolatile = 'v' AND NOT ({_trusted('p.oid', 'pg_proc')})"
 
+# The two generation expressions registration writes for geom_4326
+# (processing/ingest/metadata_projection._geom_4326_expr), lowercased as
+# PostgreSQL stores them: the 4326-source form and the projected-source
+# form. The layering rule keeps app.processing out of catalog, so the two
+# literals live here too; the registration suite pins them equal to the
+# registration expressions. A geom_4326 generated with one of these runs
+# only PostGIS functions on geom, so a dry-run insert cannot reach past
+# the transaction through it; any other generated column still refuses
+# the dry run. The text alone does not prove that: PostgreSQL prints a
+# function without its schema when it is visible on the search path, so
+# a user function shadowing a PostGIS name prints the same text. The
+# exemption also requires every function the expression depends on to be
+# built in or an extension's, checked through pg_depend on the pg_attrdef
+# row.
+_REGISTERED_GEOM_4326_EXPRESSIONS = (
+    "st_force2d(st_curvetoline(st_setsrid(geom, 4326)))",
+    "st_force2d(st_transform(st_curvetoline(geom), 4326))",
+)
+_REGISTERED_GEOM_4326_EXPR_SQL = ", ".join(
+    f"'{expr}'" for expr in _REGISTERED_GEOM_4326_EXPRESSIONS
+)
+
 # Shapes whose insert or readback could run user code. Extension objects are
 # trusted because PostGIS declares its GiST support functions VOLATILE, and
 # element types are checked for JSON casts because the readback's to_jsonb
@@ -877,7 +1262,14 @@ _USER_CODE = (
     "OR EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid "
     f"WHERE i.indrelid = c.oid AND NOT ({_trusted('ic.relam', 'pg_am')})) "
     "OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid "
-    "AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated <> '') "
+    "AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated <> '' "
+    "AND NOT (a.attname = 'geom_4326' AND EXISTS (SELECT 1 FROM pg_attrdef ad "
+    "WHERE ad.adrelid = a.attrelid AND ad.adnum = a.attnum AND "
+    f"lower(pg_get_expr(ad.adbin, ad.adrelid)) IN ({_REGISTERED_GEOM_4326_EXPR_SQL}) "
+    "AND NOT EXISTS (SELECT 1 FROM pg_depend d "
+    "WHERE d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid "
+    "AND d.refclassid = 'pg_proc'::regclass "
+    f"AND NOT ({_trusted('d.refobjid', 'pg_proc')}))))) "
     f"OR EXISTS (SELECT 1 FROM ({_COLUMN_TYPES}) col WHERE NOT ("
     f"{_trusted('col.oid', 'pg_type')})) "
     f"OR EXISTS (SELECT 1 FROM ({_COLUMN_TYPES}) col JOIN pg_cast ca "
@@ -1060,7 +1452,8 @@ async def insert_feature(
 ) -> dict:
     """Insert a GeoJSON feature into a PostGIS data table.
 
-    Writes both geom and geom_4326 columns. Only inserts property columns
+    Writes geom and, unless geom_4326 is a stored generated column that
+    derives itself from geom, geom_4326. Only inserts property columns
     that exist in column_info. Returns the full inserted feature via
     get_feature_by_id.
     """
@@ -1074,6 +1467,7 @@ async def insert_feature(
         column_info,
         dataset_geometry_type,
         dataset_srid,
+        generated_4326=await _geom_4326_is_generated(db, table_name),
     )
     row = await get_feature_by_id(db, table_name, gid)
     if row is None:
@@ -1106,6 +1500,7 @@ async def insert_features(
     """
     if await _geom_column_is_measured(db, table_name):
         raise ValueError(_MEASURED_LAYER_EDIT_ERROR)
+    generated_4326 = await _geom_4326_is_generated(db, table_name)
     gids: list[int] = []
     for index, (geometry, properties) in enumerate(features):
         try:
@@ -1118,6 +1513,7 @@ async def insert_features(
                     column_info,
                     dataset_geometry_type,
                     dataset_srid,
+                    generated_4326=generated_4326,
                 )
             )
         except (ValueError, DBAPIError) as exc:
@@ -1133,6 +1529,8 @@ async def _insert_row(
     column_info: list[dict],
     dataset_geometry_type: str,
     dataset_srid: int | None,
+    *,
+    generated_4326: bool = False,
 ) -> int:
     _validate_geometry_type(geometry.get("type", ""), dataset_geometry_type)
     normalized_geom = _validate_geometry_structure(geometry)
@@ -1142,8 +1540,13 @@ async def _insert_row(
     geojson_str = to_geojson(normalized_geom)
 
     geom_expr, geom_4326_expr = _geom_write_exprs(dataset_geometry_type, dataset_srid)
-    cols = ["geom", "geom_4326"]
-    vals = [geom_expr, geom_4326_expr]
+    cols = ["geom"]
+    vals = [geom_expr]
+    if not generated_4326:
+        # A stored generated geom_4326 derives itself from geom and
+        # rejects a direct write; naming it here would fail the insert.
+        cols.append("geom_4326")
+        vals.append(geom_4326_expr)
     params: dict = {"geojson": geojson_str}
 
     if properties:
@@ -1176,7 +1579,10 @@ async def replace_feature(
     """Full replacement of a feature (PUT semantics).
 
     Replaces geometry and sets ALL known attribute columns. Columns not
-    present in properties are set to NULL.
+    present in properties are set to NULL. Raises ``FeatureNotFoundError``
+    when no row has the gid and ``RepeatedFeatureIdError`` when more than one
+    does, without writing either; the caller rolls back on either, since the
+    request's transaction may hold other work.
     """
     if await _geom_column_is_measured(db, table_name):
         raise ValueError(_MEASURED_LAYER_EDIT_ERROR)
@@ -1190,10 +1596,11 @@ async def replace_feature(
     geojson_str = to_geojson(normalized_geom)
     geom_expr, geom_4326_expr = _geom_write_exprs(dataset_geometry_type, dataset_srid)
 
-    sets = [
-        f"geom = {geom_expr}",
-        f"geom_4326 = {geom_4326_expr}",
-    ]
+    sets = [f"geom = {geom_expr}"]
+    if not await _geom_4326_is_generated(db, table_name):
+        # A stored generated geom_4326 derives itself from geom and
+        # rejects a direct write; naming it here would fail the update.
+        sets.append(f"geom_4326 = {geom_4326_expr}")
     params: dict = {"geojson": geojson_str, "gid": gid}
 
     allowed = {c["name"] for c in column_info}
@@ -1209,7 +1616,7 @@ async def replace_feature(
     result = await db.execute(text(sql).bindparams(**params))
     prior = result.first()
     if prior is None:
-        raise FeatureNotFoundError("Feature not found")
+        raise await _unwritten_gid_error(db, table_name, gid)
 
     row = await get_feature_by_id(db, table_name, gid)
     if row is None:
@@ -1229,9 +1636,13 @@ async def update_feature(
 ) -> dict:
     """Partial update of a feature (PATCH semantics).
 
-    Only modifies fields that are provided. If geometry is given, both geom
-    and geom_4326 are updated. If properties is given, only the keys present
-    in the dict (and in column_info) are updated.
+    Only modifies fields that are provided. If geometry is given, geom is
+    updated and geom_4326 with it, unless geom_4326 is a stored generated
+    column that derives itself from geom. If properties is given, only the keys present
+    in the dict (and in column_info) are updated. Raises
+    ``FeatureNotFoundError`` when no row has the gid and
+    ``RepeatedFeatureIdError`` when more than one does, without writing
+    either; the caller rolls back on either.
     """
     sets: list[str] = []
     params: dict = {"gid": gid}
@@ -1246,7 +1657,10 @@ async def update_feature(
             dataset_geometry_type, dataset_srid
         )
         sets.append(f"geom = {geom_expr}")
-        sets.append(f"geom_4326 = {geom_4326_expr}")
+        if not await _geom_4326_is_generated(db, table_name):
+            # A stored generated geom_4326 derives itself from geom and
+            # rejects a direct write; naming it here would fail the update.
+            sets.append(f"geom_4326 = {geom_4326_expr}")
         params["geojson"] = geojson_str
 
     if properties is not None:
@@ -1269,7 +1683,7 @@ async def update_feature(
     result = await db.execute(text(sql).bindparams(**params))
     prior = result.first()
     if prior is None:
-        raise FeatureNotFoundError("Feature not found")
+        raise await _unwritten_gid_error(db, table_name, gid)
 
     row = await get_feature_by_id(db, table_name, gid)
     if row is None:
@@ -1289,18 +1703,44 @@ async def delete_feature(
     the feature first (see _PRIOR_BOUNDS_COLS). None when the deleted row had
     no geometry.
 
-    Raises ValueError if the feature does not exist.
+    Raises ``FeatureNotFoundError`` when no row has the gid and
+    ``RepeatedFeatureIdError`` when more than one does, deleting nothing
+    either way; the caller rolls back on either.
     """
+    quoted = get_catalog_port().quote_table(table_name)
     result = await db.execute(
         text(
-            f"DELETE FROM {get_catalog_port().quote_table(table_name)} "
-            f"WHERE gid = :gid RETURNING {_PRIOR_BOUNDS_COLS}"
+            f"DELETE FROM {quoted} WHERE gid = :gid "
+            f"AND {_ONE_ROW_PER_GID.format(table=quoted)} "
+            f"RETURNING {_PRIOR_BOUNDS_COLS}"
         ).bindparams(gid=gid)
     )
     row = result.first()
     if row is None:
-        raise FeatureNotFoundError("Feature not found")
+        raise await _unwritten_gid_error(db, table_name, gid)
     return _prior_bounds_from_row(row)
+
+
+async def _gid_counts(
+    db: AsyncSession, table_name: str, gids: Sequence[int]
+) -> dict[int, int]:
+    """How many rows carry each of *gids*; a gid no row carries is left out."""
+    result = await db.execute(
+        text(
+            f"SELECT gid, count(*) FROM {get_catalog_port().quote_table(table_name)} "
+            "WHERE gid = ANY(CAST(:gids AS bigint[])) GROUP BY gid"
+        ).bindparams(gids=list(gids))
+    )
+    return {gid: count for gid, count in result.all()}
+
+
+async def _unwritten_gid_error(
+    db: AsyncSession, table_name: str, gid: int
+) -> Exception:
+    """Why a single-row write by *gid* matched no row."""
+    if (await _gid_counts(db, table_name, [gid])).get(gid, 0) > 1:
+        return RepeatedFeatureIdError([gid])
+    return FeatureNotFoundError("Feature not found")
 
 
 class MissingFeaturesError(Exception):
@@ -1318,21 +1758,37 @@ async def delete_features(
 
     A gid sent twice is deleted once. Raises ``MissingFeaturesError`` naming
     every gid that does not exist; the rows that did are already deleted in
-    the transaction, so the caller must roll it back.
+    the transaction, so the caller must roll it back. When every gid exists
+    but one names more than one row, nothing is deleted and
+    ``RepeatedFeatureIdError`` names those gids.
     """
     wanted = list(dict.fromkeys(gids))
     # A gid outside bigint can match no row, and binding it would fail. The
     # bigint array lets an int4 gid column report a larger gid as missing.
     bindable = [gid for gid in wanted if -(2**63) <= gid < 2**63]
+    quoted = get_catalog_port().quote_table(table_name)
     result = await db.execute(
         text(
-            f"DELETE FROM {get_catalog_port().quote_table(table_name)} "
+            f"DELETE FROM {quoted} "
             f"WHERE gid = ANY(CAST(:gids AS bigint[])) "
+            f"AND NOT EXISTS (SELECT 1 FROM {quoted} "
+            "WHERE gid = ANY(CAST(:gids AS bigint[])) "
+            "GROUP BY gid HAVING count(*) > 1) "
             f"RETURNING gid, {_PRIOR_BOUNDS_COLS}"
         ).bindparams(gids=bindable)
     )
     removed = {row.gid: _prior_bounds_from_row(row) for row in result}
     missing = [gid for gid in wanted if gid not in removed]
+    # A repeated gid makes the DELETE remove nothing, so only an empty result
+    # can hide one, and the count then runs on unchanged rows. A missing gid
+    # takes precedence over a repeated one.
+    if missing and not removed:
+        counts = await _gid_counts(db, table_name, bindable)
+        repeated = [gid for gid in wanted if counts.get(gid, 0) > 1]
+        if repeated:
+            missing = [gid for gid in wanted if gid not in counts]
+            if not missing:
+                raise RepeatedFeatureIdError(repeated)
     if missing:
         raise MissingFeaturesError(missing)
     return wanted, [removed[gid] for gid in wanted]
@@ -1477,6 +1933,12 @@ def _prior_bounds_from_row(row) -> Bounds | None:
     )
 
 
+# A view's gid has no constraint, so a write by gid also requires, in its own
+# snapshot, that exactly one row carries it: otherwise it matches no row, and
+# no trigger on the relation fires for a write that is then refused.
+_ONE_ROW_PER_GID = "(SELECT count(*) FROM {table} WHERE gid = :gid) = 1"
+
+
 def _update_capturing_prior_bounds(quoted_table: str, sets: list[str]) -> str:
     """UPDATE that returns the envelope of the row version it overwrote.
 
@@ -1485,11 +1947,12 @@ def _update_capturing_prior_bounds(quoted_table: str, sets: list[str]) -> str:
     than whatever a separate earlier statement happened to see. The outer
     UPDATE joins the locked row by its primary key, and RETURNING reads the
     prior values out of the CTE, which the UPDATE itself has already
-    overwritten.
+    overwritten. A gid that more than one row carries matches nothing.
     """
     return (
         f"WITH prior AS (SELECT gid, {_PRIOR_BOUNDS_COLS} "
-        f"FROM {quoted_table} WHERE gid = :gid FOR UPDATE) "
+        f"FROM {quoted_table} WHERE gid = :gid "
+        f"AND {_ONE_ROW_PER_GID.format(table=quoted_table)} FOR UPDATE) "
         f"UPDATE {quoted_table} AS t SET {', '.join(sets)} "
         f"FROM prior WHERE t.gid = prior.gid "
         f"RETURNING prior.prior_minx, prior.prior_miny, "

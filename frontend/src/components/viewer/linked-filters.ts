@@ -32,7 +32,7 @@ function columnType(layer: SharedLayerResponse, column: string): string | undefi
  * it reads a saved filter. Numbers compare null-safely, as the editor's numeric
  * conditions do. On an integer column a range's edges move inward to the whole
  * numbers it holds, because the server takes only whole-number literals there.
- * With `geoJson`, each value or range edge also matches the spelling a
+ * A null pick on a text or varchar column also keeps its empty strings. With `geoJson`, each value or range edge also matches the spelling a
  * bounded cluster's GeoJSON gives it (`geoJsonSpellings`).
  */
 export function selectionFilter(selection: WidgetSelection, type?: string, geoJson = false): FilterSpecification {
@@ -70,7 +70,12 @@ export function selectionFilter(selection: WidgetSelection, type?: string, geoJs
     if (typeof value === 'number') parts.push(buildNullSafeNumericComparison(column, '==', value));
   }
   if (selection.values.includes(null)) {
-    parts.push(['any', ['!', ['has', column]], ['==', ['get', column], null]]);
+    // The aggregate endpoint counts a text column's empty strings with its NULLs.
+    parts.push(
+      type === 'text' || type === 'character varying'
+        ? ['any', ['==', ['get', column], null], ['==', ['get', column], '']]
+        : ['any', ['!', ['has', column]], ['==', ['get', column], null]],
+    );
   }
   return (parts.length === 1 ? parts[0] : ['any', ...parts]) as FilterSpecification;
 }
@@ -182,17 +187,26 @@ export function selectionCql2(layer: SharedLayerResponse, selection: WidgetSelec
 
 /**
  * The CQL2 filter a widget on `layer` sends: the layer's saved filter, unless
- * the server can't take it (`savedIgnored`), and the picks on the other widgets
- * on the layer. A widget's own pick is left out, so it keeps showing every value.
+ * the server can't take it (`savedIgnored`), the widget's own filter (`own`),
+ * and the picks on the other widgets on the layer. A widget's own pick is left
+ * out, so it keeps showing every value. An own filter the server can't take is
+ * never dropped: `ownUnsupported` tells the caller to ask for nothing.
  */
 export function widgetFilter(
   layer: SharedLayerResponse,
   otherPicks: readonly Cql2Expression[],
-): { filter: Cql2Expression | null; savedIgnored: boolean } {
+  own?: FilterSpecification | null,
+): { filter: Cql2Expression | null; savedIgnored: boolean; ownUnsupported: boolean } {
   const saved = layerFilterToServerCql2(layer.filter, layer.column_info);
-  const parts: Cql2Expression[] = [...(saved && saved !== 'unsupported' ? [saved] : []), ...otherPicks];
+  const mine = own ? layerFilterToServerCql2(own, layer.column_info) : null;
+  const parts: Cql2Expression[] = [
+    ...(saved && saved !== 'unsupported' ? [saved] : []),
+    ...(mine && mine !== 'unsupported' ? [mine] : []),
+    ...otherPicks,
+  ];
   return {
     filter: parts.length === 0 ? null : parts.length === 1 ? parts[0] : { op: 'and', args: parts },
     savedIgnored: saved === 'unsupported',
+    ownUnsupported: mine === 'unsupported',
   };
 }

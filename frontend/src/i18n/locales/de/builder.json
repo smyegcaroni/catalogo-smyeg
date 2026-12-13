@@ -268,7 +268,8 @@
       "solid": "Durchgezogen",
       "dashed": "Gestrichelt",
       "dotted": "Gepunktet",
-      "dashDot": "Strich-Punkt"
+      "dashDot": "Strich-Punkt",
+      "custom": "Benutzerdefiniert"
     },
     "advancedJson": "Erweitertes JSON",
     "paintJson": "Paint",
@@ -407,7 +408,8 @@
     "title": "Filter",
     "layerTitle": "Layer-Filter",
     "clearAll": "Alle löschen",
-    "toggle": "Aktive Filter ein- oder ausblenden",
+    "summary_one": "Filter, {{count}} aktiv",
+    "summary_other": "Filter, {{count}} aktiv",
     "thisLayer": "dieser Layer",
     "scopeHelp": "Gilt nur für {{layer}}. Duplizierte Layer desselben Datasets behalten eigene Filter und die öffentliche Ausgabe folgt dem gespeicherten Layer-Filter.",
     "noColumns": "Dieser Layer hat keine filterbaren Spalten.",
@@ -432,7 +434,7 @@
       "exists": "vorhanden"
     },
     "removeCondition": "Bedingung entfernen",
-    "clear": "Filter löschen",
+    "clearLayer": "Filter für {{layer}} löschen",
     "combinator": "Verknüpfungsbedingung"
   },
   "labels": {
@@ -497,7 +499,8 @@
     "noNumericColumns": "Keine numerischen Spalten",
     "noTextColumnsHelp": "Kategorische Stile benötigen eine Text- oder Ganzzahlspalte. Wechseln Sie zum abgestuften Modus oder fügen Sie ein Textattribut hinzu.",
     "noNumericColumnsHelp": "Abgestufte Stile benötigen eine numerische Spalte. Wechseln Sie zum kategorischen Modus oder fügen Sie ein numerisches Attribut hinzu.",
-    "numericColumnsAvailable": "{{count}} numerische Spalten im abgestuften Modus verfügbar.",
+    "numericColumnsAvailable_one": "{{count}} numerische Spalte im abgestuften Modus verfügbar.",
+    "numericColumnsAvailable_other": "{{count}} numerische Spalten im abgestuften Modus verfügbar.",
     "switchToGraduated": "Zu abgestuftem Modus wechseln",
     "missingColumnHelp": "Spalte \"{{column}}\" ist nicht mehr verfügbar. Wählen Sie eine andere Spalte oder entfernen Sie den datengesteuerten Stil.",
     "statsUnavailableHelp": "Für diese Spalte sind noch keine Statistiken verfügbar. Wählen Sie eine andere numerische Spalte oder versuchen Sie es nach der Dataset-Verarbeitung erneut.",
@@ -914,9 +917,9 @@
   },
   "toasts": {
     "mapSaved": "Karte gespeichert",
-    "mapSavedFullResync": "Karte gespeichert, aber eine vollständige Neusynchronisierung war erforderlich. Bitte Layer-Stil überprüfen.",
     "mapSavedAfterRemoteChange": "Gespeichert. Einige Layer wurden bereits in einer anderen Sitzung geändert, diese Änderungen wurden übersprungen.",
     "saveConflictReload": "Diese Karte wurde in einer anderen Sitzung geändert. Laden Sie die Karte neu, um die aktuelle Version zu erhalten, und speichern Sie erneut.",
+    "layerChangeConflictReload": "Diese Karte wurde in einer anderen Sitzung geändert. Laden Sie die Karte neu, um die aktuelle Version zu erhalten, und versuchen Sie es erneut.",
     "saveFailed": "Karte konnte nicht gespeichert werden",
     "saveFailedWithDetail": "Karte konnte nicht gespeichert werden: {{detail}}",
     "layerRemoved": "Layer entfernt",
@@ -964,6 +967,8 @@
     "bulkUngrouped": "{{count}} Gruppen aufgelöst",
     "dashboardWidgetInvalid": "Speichern nicht möglich: Ein Dashboard-Widget liest „{{column}}“, eine Spalte, die seinem Layer fehlt oder nicht numerisch ist. Korrigieren Sie es im Bereich Dashboard.",
     "dashboardViewWithoutGeometry": "Speichern nicht möglich: Ein Dashboard-Widget folgt dem Kartenausschnitt auf einem Layer ohne Geometrie. Lassen Sie es im Bereich Dashboard den ganzen Layer umfassen.",
+    "dashboardWidgetFilterUnsupported": "Speichern nicht möglich: Ein Dashboard-Widget hat einen Filter, der sich auf seine Zahlen nicht anwenden lässt. Korrigieren Sie es im Bereich Dashboard.",
+    "dashboardWidgetFilterTooLarge": "Speichern nicht möglich: Der Filter eines Dashboard-Widgets enthält mehr Werte oder Text, als ein Widget senden kann. Kürzen Sie ihn im Bereich Dashboard.",
     "dashboardChangedElsewhere": "Das Dashboard dieser Karte wurde an anderer Stelle geändert. Ihre ungespeicherten Änderungen bleiben erhalten, und beim Speichern ersetzen sie diese Änderung."
   },
   "builderMap": {
@@ -1199,6 +1204,8 @@
     "poweredBy": "Bereitgestellt von GeoLens",
     "moreCredits_one": "+{{count}} weiterer Nachweis",
     "moreCredits_other": "+{{count}} weitere Nachweise",
+    "moreClasses_one": "+{{count}} weitere Klasse",
+    "moreClasses_other": "+{{count}} weitere Klassen",
     "imageCredit": "(Bildnachweis)",
     "imageCreditFrom": "(Bildnachweis: {{host}})"
   },
@@ -1223,7 +1230,8 @@
     "notes": "Notizen",
     "notesPlaceholder": "Notizen zu dieser Karte hinzufügen...",
     "dashboard": "Dashboard",
-    "dashboardDescription": "Widgets, die Leser neben der Karte sehen"
+    "dashboardDescription": "Widgets, die Leser neben der Karte sehen",
+    "bookmarks": "Lesezeichen"
   },
   "leaveWarning": {
     "title": "Nicht gespeicherte Änderungen",
@@ -1249,6 +1257,7 @@
       "pan": "Verschieben-Werkzeug",
       "measure": "Mess-Werkzeug",
       "legend": "Legende ein-/ausblenden",
+      "mapTools": "Zwischen Kartenwerkzeugen wechseln (Werkzeugspalte fokussiert)",
       "showSheet": "Diesen Dialog anzeigen",
       "reorderToggle": "Sortiermodus umschalten (fokussierter Ziehgriff)",
       "reorderMove": "Ebene nach oben / unten verschieben (Sortiermodus)",
@@ -1371,7 +1380,9 @@
     "closePanel": "Panel schließen",
     "notesButtonWithNotes": "Notizen (Karte hat Notizen)",
     "dashboardButtonWithWidgets_one": "Dashboard ({{count}} Widget)",
-    "dashboardButtonWithWidgets_other": "Dashboard ({{count}} Widgets)"
+    "dashboardButtonWithWidgets_other": "Dashboard ({{count}} Widgets)",
+    "bookmarksButtonWithCount_one": "Lesezeichen ({{count}} gespeicherte Ansicht)",
+    "bookmarksButtonWithCount_other": "Lesezeichen ({{count}} gespeicherte Ansichten)"
   },
   "stackRow": {
     "dragHandle": "Ziehen zum Neuanordnen von {{name}}",
@@ -1490,6 +1501,8 @@
     "close": "Layer-Editor schließen",
     "tabsLabel": "Layer-Editor-Tabs",
     "openAttributeTable": "Attributtabelle öffnen",
+    "attributeTableShort": "Tabelle",
+    "tableLayer": "Diese Tabelle hat keine Geometrie, daher zeichnet die Karte nichts für sie. Ihre Zeilen sind in der Attributtabelle und in Dashboard-Widgets verfügbar.",
     "section": {
       "renderAs": "Darstellung",
       "appearance": "Darstellung",
@@ -1583,8 +1596,11 @@
     "mapMessage": "Kartenfehler – Seite neu laden, um Kachelzugriff wiederherzustellen."
   },
   "toolbar": {
+    "table": "Tabelle",
+    "tableUnavailable": "Keine Ebene dieser Karte hat eine Attributtabelle",
     "pan": "Schwenken",
-    "styleJson": "Style-JSON"
+    "styleJson": "Style-JSON",
+    "label": "Kartenwerkzeuge"
   },
   "cluster": {
     "popupTitle_one": "Cluster: {{countLabel}} Objekt",
@@ -1593,5 +1609,19 @@
     "sourceBoundedGeojson": "Begrenzter GeoJSON-Cluster",
     "sourceFallback": "Cluster-Fallback"
   },
-  "mobileNotice": "Der Karten-Editor funktioniert am besten auf einem größeren Bildschirm. Einige Steuerelemente sind hier eingeschränkt."
+  "mobileNotice": "Der Karten-Editor funktioniert am besten auf einem größeren Bildschirm. Einige Steuerelemente sind hier eingeschränkt.",
+  "bookmarks": {
+    "description": "Gespeicherte Ansichten, zu denen Leser springen können",
+    "add": "Aktuelle Ansicht hinzufügen",
+    "addNoMap": "Die Karte ist noch nicht bereit.",
+    "limitReached": "Eine Karte kann bis zu {{count}} Lesezeichen haben.",
+    "empty": "Lesezeichen speichern eine Kartenansicht, damit Leser dorthin zurückspringen können.",
+    "listLabel": "Lesezeichen",
+    "defaultName": "Lesezeichen {{number}}",
+    "nameLabel": "Name von Lesezeichen {{number}}",
+    "goTo": "Gehe zu {{name}}",
+    "moveUp": "{{name}} nach oben",
+    "moveDown": "{{name}} nach unten",
+    "delete": "{{name}} löschen"
+  }
 }

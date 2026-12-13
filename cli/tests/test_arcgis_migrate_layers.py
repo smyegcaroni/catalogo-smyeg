@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -44,6 +45,7 @@ def _layer(layer_id: int, name: str, kind: str = "Feature Layer", **extra: Any) 
         "layer_type": "table" if kind == "Table" else "layer",
         "importable": kind in ("Feature Layer", "Table"),
         "object_id_field": "OBJECTID",
+        "properties_read": True,
         **extra,
     }
 
@@ -98,11 +100,11 @@ class FakeImport:
         self.previews += 1
         job = _uuid("0b", f"{name}{self.previews:02d}")
         error = self.job_errors.get(name)
-        self.fake.routes[f"POST /ingest/commit/{job}"] = (
-            lambda seen, n=name: self.commit(seen, n)
+        self.fake.routes[f"POST /ingest/commit/{job}"] = lambda seen, n=name: (
+            self.commit(seen, n)
         )
-        self.fake.routes[f"GET /jobs/{job}"] = (
-            lambda _seen, n=name, j=job, e=error: self.job(j, n, e)
+        self.fake.routes[f"GET /jobs/{job}"] = lambda _seen, n=name, j=job, e=error: (
+            self.job(j, n, e)
         )
         return {
             "job_id": job,
@@ -183,10 +185,10 @@ class FakeImport:
         if job in self.committed:
             return (400, _problem(400, "Job already processed"))
         self.committed.add(job)
-        # The dataset the job makes takes the commit's visibility.
-        self.fields.setdefault(dataset_id(name), {})["visibility"] = seen.json()[
-            "visibility"
-        ]
+        # The dataset the job makes takes the commit's title and visibility.
+        self.fields.setdefault(dataset_id(name), {}).update(
+            {k: seen.json()[k] for k in ("title", "visibility") if k in seen.json()}
+        )
         return (202, {"job_id": job, "status": "pending", "message": "queued"})
 
     def job(self, job_id: str, name: str, error: str | None) -> dict:
@@ -499,6 +501,84 @@ def test_a_reused_dataset_its_owner_edited_is_still_reused(runner, plan_file, ge
     assert entry["status"] == "exists" and entry["reused"] == [earlier]
 
 
+def test_a_reused_dataset_shared_maps_show_fails_with_how_to_resolve_it(
+    runner, plan_file, geolens
+):
+    service = FakeImport(geolens, [_layer(0, "Parcels")])
+    earlier = dataset_id("earlier")
+    service.duplicates["Parcels"] = earlier
+    service.fields[earlier] = {"visibility": "internal"}
+    serve = service._serve_dataset
+
+    def serve_refused(dataset: str) -> None:
+        serve(dataset)
+        geolens.routes[f"PATCH /datasets/{dataset}"] = (
+            422,
+            _problem(
+                422,
+                "Cannot restrict visibility: dataset is used in shared maps: "
+                "Seed web map, Field map",
+            ),
+        )
+
+    service._serve_dataset = serve_refused
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 1
+    error = _state(plan_file)["items"][A2]["error"]
+    assert error == (
+        f"Parcels (public view): GeoLens won't make dataset {earlier} public while "
+        "shared maps show it: Seed web map, Field map. Unshare those maps, or set "
+        "the item's target.visibility in the plan to internal"
+    )
+
+
+def test_a_reused_dataset_shared_maps_code_survives_a_reworded_message(
+    runner, plan_file, geolens
+):
+    service = FakeImport(geolens, [_layer(0, "Parcels")])
+    earlier = dataset_id("earlier")
+    service.duplicates["Parcels"] = earlier
+    service.fields[earlier] = {"visibility": "internal"}
+    serve = service._serve_dataset
+
+    def serve_refused(dataset: str) -> None:
+        serve(dataset)
+        geolens.routes[f"PATCH /datasets/{dataset}"] = (
+            422,
+            {
+                "title": "Validation Error",
+                "status": 422,
+                "detail": "This dataset cannot be narrowed right now.",
+                "code": "dataset_in_shared_maps",
+                "action": "restrict_visibility",
+                "shared_maps": [
+                    {
+                        "id": "00000000-0000-0000-0000-0000000000b1",
+                        "name": "Seed web map",
+                    },
+                    {
+                        "id": "00000000-0000-0000-0000-0000000000b2",
+                        "name": "Field map",
+                    },
+                ],
+            },
+        )
+
+    service._serve_dataset = serve_refused
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 1
+    error = _state(plan_file)["items"][A2]["error"]
+    assert error == (
+        f"Parcels (public view): GeoLens won't make dataset {earlier} public while "
+        "shared maps show it: Seed web map, Field map. Unshare those maps, or set "
+        "the item's target.visibility in the plan to internal"
+    )
+
+
 def test_a_target_write_geolens_refuses_as_stale_fails_the_item(
     runner, plan_file, geolens
 ):
@@ -630,6 +710,58 @@ def test_a_password_token_is_renewed_once_after_a_rejection(
     assert password not in raw and password not in result.output
 
 
+def test_an_empty_client_id_is_refused(runner, plan_file, geolens):
+    result, _ = _migrate(runner, plan_file, "--only", A2, "--client-id", "")
+
+    assert result.exit_code == 2, result.output
+    assert "--client-id" in result.output
+    assert geolens.seen == []
+
+
+def test_an_oauth_token_is_refreshed_once_after_a_rejection(
+    runner, plan_file, geolens, monkeypatch, mock_keyring
+):
+    stored = secrets.token_urlsafe(16)
+    issued = [secrets.token_urlsafe(16), secrets.token_urlsafe(16)]
+    now = time.time()
+    mock_keyring[("geolens", f"arcgis-oauth:app01@{PORTAL}")] = json.dumps(
+        {"refresh_token": stored, "issued_at": now, "expires_at": now + 1209599}
+    )
+    grants: list[dict] = []
+
+    def token(seen):
+        grants.append(seen.params)
+        return {"access_token": issued[len(grants) - 1], "expires_in": 1800}
+
+    def no_browser(url):
+        raise AssertionError("the stored sign-in must be used")
+
+    portal = FakePortal(portal_routes({"oauth2/token": token}))
+    monkeypatch.setattr(migrate, "build_opener", lambda: portal)
+    monkeypatch.setattr("webbrowser.open", no_browser)
+    service = FakeImport(geolens, [_layer(0, "Parcels")], needs_auth=True)
+    preview = service.preview
+    replies = [(403, _problem(403, TOKEN_REFUSED)), preview]
+    geolens.routes[PREVIEW] = lambda seen: (
+        replies.pop(0) if isinstance(replies[0], tuple) else replies[0](seen)
+    )
+
+    result, _ = _migrate(runner, plan_file, "--only", A1, "--client-id", "app01")
+
+    assert result.exit_code == 0, result.output
+    assert [g["grant_type"] for g in grants] == ["refresh_token", "refresh_token"]
+    assert all(g["refresh_token"] == stored for g in grants)
+    sent = [
+        s.json()["auth"]["token"]
+        for s in geolens.seen
+        if s.method == "POST" and urlsplit(s.url).path.endswith("/services/preview/")
+    ]
+    assert sent[:2] == issued
+    raw = (plan_file.parent / "arcgis-migration-state.json").read_text()
+    for secret in (stored, *issued):
+        assert secret not in raw and secret not in result.output
+
+
 @pytest.mark.parametrize(("accepted", "code"), [(True, 0), (False, 3)])
 def test_a_dry_run_signs_in_once_as_the_run_does(
     runner, plan_file, geolens, monkeypatch, accepted, code
@@ -669,6 +801,7 @@ def test_a_password_token_is_renewed_before_it_expires():
 
     class Client:
         token = "first"
+        token_lifetime = 3600.0
 
         def renew_token(self) -> bool:
             renewals.append(1)
@@ -681,6 +814,29 @@ def test_a_password_token_is_renewed_before_it_expires():
     assert auth.service_auth().token == "first"
     clock.now = 59 * 60
     assert auth.service_auth().token == "second"
+    assert renewals == [1]
+
+
+def test_a_short_lived_token_is_renewed_at_half_its_lifetime():
+    renewals: list[int] = []
+
+    class Client:
+        token = "first"
+        token_lifetime = 60.0
+
+        def renew_token(self) -> bool:
+            renewals.append(1)
+            self.token = f"renewed-{len(renewals)}"
+            return True
+
+    clock = _Clock()
+    auth = session.PortalAuth(Client(), renewable=True, clock=clock)
+    clock.now = 20
+    assert auth.service_auth().token == "first"
+    clock.now = 31
+    assert auth.service_auth().token == "renewed-1"
+    clock.now = 40
+    assert auth.service_auth().token == "renewed-1"
     assert renewals == [1]
 
 
@@ -1086,11 +1242,13 @@ def test_a_commit_whose_answer_was_lost_is_not_repeated(runner, plan_file, geole
     entry = _state(plan_file)["items"][A2]
     assert entry["layer_datasets"] == {"0": dataset_id("Parcels")}
     assert entry["layer_jobs"] == {}
-    assert {
-        "title": "Parcels (public view)",
-        "visibility": "public",
-        "expected_updated_at": "2026-10-01T00:00:00+00:00",
-    } in [s.json() for s in geolens.seen if s.method == "PATCH"]
+    # The lost commit's title and visibility aren't recorded, so they are
+    # left, already the plan's.
+    patches = [s.json() for s in geolens.seen if s.method == "PATCH"]
+    assert not [p for p in patches if "title" in p or "visibility" in p]
+    fields = service.fields[dataset_id("Parcels")]
+    assert fields["title"] == "Parcels (public view)"
+    assert fields["visibility"] == "public"
 
 
 @pytest.mark.parametrize("edited", [True, False])
@@ -1467,6 +1625,398 @@ def test_a_plan_edit_reaches_the_recorded_datasets_without_a_probe(
     assert list(entry["last_update"]) == [dataset_id("Parcels"), dataset_id("Owners")]
 
 
+def _fail_after_the_import(runner, tmp_path, geolens, title: str | None = None):
+    """An import whose layer commits and whose item metadata then fails."""
+    plan_file = _write_plan(tmp_path, rows={A2: ITEM_TEXT})
+    if title is not None:
+        _set_plan_title(plan_file, title)
+    service = FakeImport(geolens, [_layer(0, "Parcels")])
+    keyword = f"POST /records/{dataset_id('Parcels')}/keywords/"
+    preview = service.preview
+
+    def preview_then_break_keywords(seen):
+        reply = preview(seen)
+        geolens.routes[keyword] = (500, _problem(500, "database unavailable"))
+        return reply
+
+    geolens.routes[PREVIEW] = preview_then_break_keywords
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+    assert result.exit_code == 1
+    assert _state(plan_file)["items"][A2]["status"] == "failed"
+    return plan_file, service
+
+
+def _edit_in_geolens(service, dataset: str | None = None, **fields) -> None:
+    service.fields[dataset or dataset_id("Parcels")].update(
+        fields, updated_at="2026-10-02T00:00:00Z", updated_by=OPERATOR
+    )
+
+
+def _set_plan_title(plan_file: Path, title: str) -> None:
+    _set_plan_target(plan_file, title=title)
+
+
+def _set_plan_target(plan_file: Path, **target) -> None:
+    plan = json.loads(plan_file.read_text())
+    for item in plan["items"]:
+        if item["id"] == A2:
+            item["target"].update(target)
+    plan_file.write_text(json.dumps(plan))
+
+
+def _resume(runner, plan_file, service, geolens, *, fixed=True, args=()):
+    if fixed:
+        service._serve_dataset(dataset_id("Parcels"))
+    geolens.routes[PROBE] = (503, _problem(503, "the service is unavailable"))
+    return _migrate(runner, plan_file, "--only", A2, *args)
+
+
+def _kept_note(dataset: str) -> str:
+    return f"kept the title dataset {dataset} has in GeoLens, not the plan's"
+
+
+def test_a_resume_keeps_a_title_the_operator_edited_after_a_failed_pass(
+    runner, tmp_path, geolens
+):
+    """A title and a visibility edited in GeoLens after the pass imported the layer are kept when the failed item resumes, and the record still holds the visibility the import gave."""
+    plan_file, service = _fail_after_the_import(runner, tmp_path, geolens)
+    _edit_in_geolens(service, title="Parcels, edited", visibility="internal")
+
+    result, _ = _resume(runner, plan_file, service, geolens)
+
+    assert result.exit_code == 0, result.output
+    fields = service.fields[dataset_id("Parcels")]
+    assert fields["title"] == "Parcels, edited"
+    assert fields["visibility"] == "internal"
+    entry = _state(plan_file)["items"][A2]
+    assert entry["status"] == "done"
+    assert _kept_note(dataset_id("Parcels")) in entry["notes"]
+    assert session.kept_visibility_note(dataset_id("Parcels")) in entry["notes"]
+    assert entry["visibility"] == {dataset_id("Parcels"): "public"}
+
+
+def test_a_kept_title_is_noted_once_when_a_sibling_layer_then_fails(
+    runner, plan_file, geolens
+):
+    """The note is saved with the item a later layer fails, once however often the pass is retried."""
+    service = FakeImport(geolens, [_layer(0, "Parcels"), _layer(1, "Owners")])
+    service.job_errors["Owners"] = "boom"
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+    _edit_in_geolens(service, title="Parcels, edited")
+    note = _kept_note(dataset_id("Parcels"))
+
+    for _ in range(2):
+        assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+        entry = _state(plan_file)["items"][A2]
+        assert entry["status"] == "failed"
+        assert entry["notes"].count(note) == 1
+    del service.job_errors["Owners"]
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    assert _state(plan_file)["items"][A2]["notes"].count(note) == 1
+
+
+def test_each_resume_gives_an_unedited_dataset_the_plan_title_of_the_day(
+    runner, tmp_path, geolens
+):
+    """The record follows each title a resume writes, so a later plan edit still lands."""
+    plan_file, service = _fail_after_the_import(runner, tmp_path, geolens)
+    _set_plan_title(plan_file, "Renamed")
+    result, _ = _resume(runner, plan_file, service, geolens, fixed=False)
+    assert result.exit_code == 1
+    assert service.fields[dataset_id("Parcels")]["title"] == "Renamed"
+    _set_plan_title(plan_file, "Renamed again")
+
+    result, _ = _resume(runner, plan_file, service, geolens)
+
+    assert result.exit_code == 0, result.output
+    assert service.fields[dataset_id("Parcels")]["title"] == "Renamed again"
+
+
+@pytest.mark.parametrize("record", ["missing", "dropped"])
+def test_a_resume_without_a_title_record_keeps_a_title_that_differs_from_the_plan(
+    runner, tmp_path, geolens, record
+):
+    """With no record of the title this command gave the dataset, from an older CLI's state or one the masker dropped, an edit can't be told from the import's title, so any title that differs from the plan's is kept."""
+    plan_file, service = _fail_after_the_import(runner, tmp_path, geolens)
+    path = plan_file.parent / "arcgis-migration-state.json"
+    state = json.loads(path.read_text())
+    if record == "missing":
+        del state["items"][A2]["title_baseline"]
+    else:
+        state["items"][A2]["title_baseline"] = {dataset_id("Parcels"): {}}
+    path.write_text(json.dumps(state))
+    _edit_in_geolens(service, title="Parcels, edited")
+
+    result, _ = _resume(runner, plan_file, service, geolens)
+
+    assert result.exit_code == 0, result.output
+    assert service.fields[dataset_id("Parcels")]["title"] == "Parcels, edited"
+    assert _kept_note(dataset_id("Parcels")) in _state(plan_file)["items"][A2]["notes"]
+
+
+@pytest.mark.parametrize("change", ["edit", "rename"])
+def test_a_rerun_after_a_sibling_layer_failed_keeps_an_edit_and_takes_a_rename(
+    runner, plan_file, geolens, change
+):
+    """A pass that stops on one layer records the title of each layer it imported, so the rerun's fresh pass keeps an edit to it and still gives an unedited one the plan's new title."""
+    service = FakeImport(geolens, [_layer(0, "Parcels"), _layer(1, "Owners")])
+    service.job_errors["Owners"] = "boom"
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+    assert _state(plan_file)["items"][A2]["import_pass"] is None
+    if change == "edit":
+        _edit_in_geolens(service, title="Parcels, edited")
+    else:
+        _set_plan_title(plan_file, "Renamed")
+    del service.job_errors["Owners"]
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    title = service.fields[dataset_id("Parcels")]["title"]
+    assert title == ("Parcels, edited" if change == "edit" else "Renamed - Parcels")
+
+
+def test_a_recovered_job_committed_by_an_earlier_run_keeps_an_edited_title(
+    runner, plan_file, geolens
+):
+    """A job whose commit an earlier run landed gives no record of the title it got, so the rerun keeps a title that differs from the plan's."""
+    service = FakeImport(geolens, [_layer(0, "Parcels")])
+    preview = service.preview
+    finished: dict[str, Any] = {}
+
+    def crash(_seen):
+        raise KeyboardInterrupt
+
+    def preview_then_crash_on_poll(seen):
+        reply = preview(seen)
+        route = f"GET /jobs/{reply['job_id']}"
+        finished[route] = geolens.routes[route]
+        geolens.routes[route] = crash
+        return reply
+
+    geolens.routes[PREVIEW] = preview_then_crash_on_poll
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 130
+    _edit_in_geolens(service, title="Parcels, edited", visibility="internal")
+    geolens.routes.update(finished)
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    fields = service.fields[dataset_id("Parcels")]
+    assert fields["title"] == "Parcels, edited" and fields["visibility"] == "internal"
+    notes = _state(plan_file)["items"][A2]["notes"]
+    assert _kept_note(dataset_id("Parcels")) in notes
+    assert session.kept_visibility_note(dataset_id("Parcels")) in notes
+
+
+def test_each_resume_gives_an_unedited_dataset_the_plan_visibility_of_the_day(
+    runner, tmp_path, geolens
+):
+    """With no edit in GeoLens the record follows each visibility a resume writes, so a later plan change still lands and nothing is noted as kept."""
+    plan_file, service = _fail_after_the_import(runner, tmp_path, geolens)
+    parcels = dataset_id("Parcels")
+    _set_plan_target(plan_file, visibility="internal")
+    result, _ = _resume(runner, plan_file, service, geolens, fixed=False)
+    assert result.exit_code == 1
+    assert service.fields[parcels]["visibility"] == "internal"
+    assert _state(plan_file)["items"][A2]["visibility"] == {parcels: "internal"}
+    _set_plan_target(plan_file, visibility="private")
+
+    result, _ = _resume(runner, plan_file, service, geolens)
+
+    assert result.exit_code == 0, result.output
+    assert service.fields[parcels]["visibility"] == "private"
+    entry = _state(plan_file)["items"][A2]
+    assert entry["visibility"] == {parcels: "private"}
+    assert session.kept_visibility_note(parcels) not in entry["notes"]
+
+
+def test_a_resume_without_a_visibility_record_keeps_one_that_differs_from_the_plan(
+    runner, tmp_path, geolens
+):
+    """A state file an older CLI wrote before the handover holds no visibility record. A dataset someone has written since its import may hold an edit, so a visibility that differs from the plan's is kept and noted, and no record is made up for it."""
+    plan_file, service = _fail_after_the_import(runner, tmp_path, geolens)
+    path = plan_file.parent / "arcgis-migration-state.json"
+    state = json.loads(path.read_text())
+    del state["items"][A2]["visibility"]
+    path.write_text(json.dumps(state))
+    _edit_in_geolens(service, visibility="internal")
+
+    result, _ = _resume(runner, plan_file, service, geolens)
+
+    assert result.exit_code == 0, result.output
+    parcels = dataset_id("Parcels")
+    assert service.fields[parcels]["visibility"] == "internal"
+    entry = _state(plan_file)["items"][A2]
+    assert session.kept_visibility_note(parcels) in entry["notes"]
+    assert entry["visibility"] == {}
+
+
+@pytest.mark.parametrize("change", ["edit", "plan"])
+def test_a_rerun_after_a_sibling_layer_failed_keeps_a_visibility_edit_and_takes_the_plans(
+    runner, plan_file, geolens, change
+):
+    """A pass that stops on one layer records the visibility each imported layer was committed with, so the rerun's fresh pass keeps an edit to it and still gives an unedited one the plan's new visibility."""
+    service = FakeImport(geolens, [_layer(0, "Parcels"), _layer(1, "Owners")])
+    service.job_errors["Owners"] = "boom"
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+    if change == "edit":
+        _edit_in_geolens(service, visibility="internal")
+    else:
+        _set_plan_target(plan_file, visibility="private")
+    del service.job_errors["Owners"]
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    held = service.fields[dataset_id("Parcels")]["visibility"]
+    assert held == ("internal" if change == "edit" else "private")
+
+
+def _adopt(geolens, **held) -> tuple[FakeImport, str]:
+    """A service whose one layer GeoLens already holds as a dataset."""
+    service = FakeImport(geolens, [_layer(0, "Parcels")])
+    earlier = dataset_id("earlier")
+    service.duplicates["Parcels"] = earlier
+    service.fields[earlier] = {"title": "Old title", "visibility": "internal", **held}
+    return service, earlier
+
+
+def test_a_visibility_the_plan_came_to_match_before_the_handover_stays_the_operators(
+    runner, tmp_path, geolens
+):
+    """Import public, edit to internal, plan internal, plan private: a plan that matches a kept visibility doesn't make it this command's, so the edit survives the next plan change."""
+    plan_file, service = _fail_after_the_import(runner, tmp_path, geolens)
+    parcels = dataset_id("Parcels")
+    _edit_in_geolens(service, visibility="internal")
+    _set_plan_target(plan_file, visibility="internal")
+    result, _ = _resume(runner, plan_file, service, geolens, fixed=False)
+    assert result.exit_code == 1
+    assert _state(plan_file)["items"][A2]["visibility"] == {parcels: "public"}
+    _set_plan_target(plan_file, visibility="private")
+
+    result, _ = _resume(runner, plan_file, service, geolens)
+
+    assert result.exit_code == 0, result.output
+    assert service.fields[parcels]["visibility"] == "internal"
+    entry = _state(plan_file)["items"][A2]
+    assert entry["visibility"] == {parcels: "public"}
+    assert entry["notes"].count(session.kept_visibility_note(parcels)) == 1
+
+
+def test_a_reused_dataset_whose_first_read_failed_is_still_adopted_on_the_retry(
+    runner, plan_file, geolens
+):
+    """A dataset GeoLens already held counts as adopted only once it has been read, so a retry after that read failed still gives it the plan's title and visibility."""
+    service, earlier = _adopt(geolens)
+    serve = service._serve_dataset
+
+    def serve_unreadable(dataset: str) -> None:
+        serve(dataset)
+        unavailable = (500, _problem(500, "database unavailable"))
+        geolens.routes[f"GET /datasets/{dataset}"] = unavailable
+
+    service._serve_dataset = serve_unreadable
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+    assert _state(plan_file)["items"][A2]["reused"] == []
+    service._serve_dataset = serve
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    fields = service.fields[earlier]
+    assert fields["title"] == "Parcels (public view)"
+    assert fields["visibility"] == "public"
+    assert _state(plan_file)["items"][A2]["reused"] == [earlier]
+
+
+def _adopt_then_fail(runner, tmp_path, geolens):
+    """A run that adopts the dataset GeoLens already held for the item's layer
+    and then fails at the item metadata. The last value returned lets the
+    metadata through again."""
+    plan_file = _write_plan(tmp_path, rows={A2: ITEM_TEXT})
+    service, earlier = _adopt(geolens)
+    keyword = f"POST /records/{earlier}/keywords/"
+    serve = service._serve_dataset
+
+    def serve_then_break_keywords(dataset: str) -> None:
+        serve(dataset)
+        geolens.routes[keyword] = (500, _problem(500, "database unavailable"))
+
+    def mend() -> None:
+        service._serve_dataset = serve
+        serve(earlier)
+
+    service._serve_dataset = serve_then_break_keywords
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+    return plan_file, service, earlier, mend
+
+
+def test_a_reused_dataset_keeps_a_title_and_visibility_edited_after_its_adoption(
+    runner, tmp_path, geolens
+):
+    """The plan's title and visibility are written when a dataset GeoLens already held is first adopted. When the item then fails and both are edited in GeoLens, the retry keeps the edits and notes them once."""
+    plan_file, service, earlier, mend = _adopt_then_fail(runner, tmp_path, geolens)
+    adopted = service.fields[earlier]
+    assert adopted["title"] == "Parcels (public view)"
+    assert adopted["visibility"] == "public"
+    _edit_in_geolens(service, earlier, title="Parcels, edited", visibility="private")
+    mend()
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    fields = service.fields[earlier]
+    assert fields["title"] == "Parcels, edited" and fields["visibility"] == "private"
+    entry = _state(plan_file)["items"][A2]
+    assert entry["notes"].count(_kept_note(earlier)) == 1
+    assert entry["notes"].count(session.kept_visibility_note(earlier)) == 1
+    assert entry["title_baseline"] == {earlier: {"title": "Parcels (public view)"}}
+    assert entry["visibility"] == {earlier: "public"}
+
+
+def test_a_reused_dataset_nobody_edited_takes_a_plan_change_on_the_retry(
+    runner, tmp_path, geolens
+):
+    """With no edit since its adoption, a reused dataset still takes the plan's new title and visibility when the failed item is retried."""
+    plan_file, service, earlier, mend = _adopt_then_fail(runner, tmp_path, geolens)
+    _set_plan_target(plan_file, title="Renamed", visibility="private")
+    mend()
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    fields = service.fields[earlier]
+    assert fields["title"] == "Renamed" and fields["visibility"] == "private"
+
+
+def test_a_reused_dataset_whose_first_write_was_refused_is_still_adopted_on_the_retry(
+    runner, plan_file, geolens
+):
+    """What a reused dataset held when it was adopted is recorded before the write, so a retry after GeoLens refused that write still gives it the plan's title and visibility, unless someone edited it in between."""
+    service, earlier = _adopt(geolens)
+    serve = service._serve_dataset
+
+    def serve_refused(dataset: str) -> None:
+        serve(dataset)
+        detail = "Cannot restrict visibility: dataset is used in shared maps: Seed"
+        geolens.routes[f"PATCH /datasets/{dataset}"] = (422, _problem(422, detail))
+
+    service._serve_dataset = serve_refused
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+    assert service.fields[earlier]["title"] == "Old title"
+    service._serve_dataset = serve
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    fields = service.fields[earlier]
+    assert fields["title"] == "Parcels (public view)"
+    assert fields["visibility"] == "public"
+
+
 def test_a_rerun_after_a_partly_failed_import_probes_again(runner, plan_file, geolens):
     """A rerun after a layer import failed part way probes the source again and imports the layer that failed."""
     service = FakeImport(geolens, [_layer(0, "Parcels"), _layer(1, "Owners")])
@@ -1636,6 +2186,7 @@ def test_a_state_file_without_the_recorded_import_resumes_the_full_import(
     assert state["items"][A2].get("import_pass") == {
         "notes": [],
         "layers": {"0": {"label": "Parcels", "layer_id": "0"}},
+        "named_beside": {},
     }
     del state["items"][A2]["import_pass"]
     state["items"][A2]["status"] = "pending"
@@ -2003,3 +2554,283 @@ def test_a_position_tag_never_matches_a_numeric_layer_id():
 
     titles = _titles("Base", [("Parcels", None), ("Parcels", "1")])
     assert titles == ["Base - Parcels (#1)", "Base - Parcels (1)"]
+
+
+MULTIPATCH = {
+    "code": "unsupported_geometry",
+    "message": (
+        "This layer holds multipatch geometry, which cannot be imported. "
+        "Publish it as a feature layer with another geometry type."
+    ),
+    "geometry_type": "esriGeometryMultiPatch",
+}
+MULTIPATCH_NOTE = (
+    "Buildings: This layer holds multipatch geometry, which cannot be imported. "
+    "Publish it as a feature layer with another geometry type; layer not imported"
+)
+
+
+def _refuse_preview(geolens, service: FakeImport, name: str, detail: Any) -> None:
+    def preview(seen):
+        if seen.json()["layer_name"] == name:
+            return (422, _problem(422, detail))
+        return service.preview(seen)
+
+    geolens.routes[PREVIEW] = preview
+
+
+def _skip_all_but(plan_file: Path, keep: str) -> None:
+    plan = json.loads(plan_file.read_text())
+    for item in plan["items"]:
+        if item["id"] != keep:
+            item["action"] = "skip"
+    plan_file.write_text(json.dumps(plan))
+
+
+def _previews(geolens) -> int:
+    return sum(1 for s in geolens.seen if s.url.endswith("/services/preview/"))
+
+
+def test_a_layer_geolens_can_never_import_skips_the_item_with_the_reason(
+    runner, plan_file, geolens
+):
+    service = FakeImport(geolens, [_layer(0, "Buildings")])
+    _refuse_preview(geolens, service, "Buildings", MULTIPATCH)
+
+    result, payload = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    entry = _state(plan_file)["items"][A2]
+    assert entry["status"] == "skipped" and entry["error"] is None
+    assert entry["notes"] == [MULTIPATCH_NOTE]
+    assert entry["import_pass"] is None and entry["dataset_ids"] == []
+    report = json.loads((plan_file.parent / "arcgis-migration-report.json").read_text())
+    assert {"item": A2, "kind": "skipped_layer", "text": MULTIPATCH_NOTE} in report[
+        "follow_ups"
+    ]
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Layer could not be read",
+        {"code": "endpoint_check_failed", "message": "unreachable", "field": "url"},
+    ],
+)
+def test_a_refusal_without_a_permanent_code_still_fails_the_item(
+    runner, plan_file, geolens, detail
+):
+    service = FakeImport(geolens, [_layer(0, "Buildings")])
+    _refuse_preview(geolens, service, "Buildings", detail)
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 1
+    entry = _state(plan_file)["items"][A2]
+    assert entry["status"] == "failed" and "preview failed" in entry["error"]
+
+
+def test_an_item_an_earlier_run_failed_on_that_refusal_is_skipped_after_one_preview(
+    runner, plan_file, geolens
+):
+    service = FakeImport(geolens, [_layer(0, "Buildings")])
+    _refuse_preview(geolens, service, "Buildings", "Layer could not be read")
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+    assert _state(plan_file)["items"][A2]["status"] == "failed"
+    _refuse_preview(geolens, service, "Buildings", MULTIPATCH)
+    before = _previews(geolens)
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    assert _previews(geolens) == before + 1
+    entry = _state(plan_file)["items"][A2]
+    assert entry["status"] == "skipped" and entry["error"] is None
+
+
+def test_cutover_still_lists_an_item_skipped_for_a_layer_that_cannot_import(
+    runner, plan_file, geolens
+):
+    service = FakeImport(geolens, [_layer(0, "Buildings")])
+    _refuse_preview(geolens, service, "Buildings", MULTIPATCH)
+    _skip_all_but(plan_file, A2)
+    assert _migrate(runner, plan_file)[0].exit_code == 0
+
+    result, payload = _migrate(runner, plan_file, "--cutover")
+
+    assert result.exit_code == 1
+    assert payload["cutover"]["refused"] == ["unfinished-items"]
+    [check] = payload["cutover"]["checks"]
+    reasons = [found["reason"] for found in check["items"] if found["item"] == A2]
+    assert reasons == ["skipped", MULTIPATCH_NOTE]
+
+
+def test_other_layers_still_import_beside_a_layer_that_cannot(
+    runner, plan_file, geolens
+):
+    service = FakeImport(geolens, [_layer(0, "Parcels"), _layer(1, "Buildings")])
+    _refuse_preview(geolens, service, "Buildings", MULTIPATCH)
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    entry = _state(plan_file)["items"][A2]
+    assert entry["status"] == "done"
+    assert entry["dataset_ids"] == [dataset_id("Parcels")]
+    assert entry["left_behind"] == [MULTIPATCH_NOTE]
+    assert MULTIPATCH_NOTE in entry["notes"]
+
+
+def test_a_refusal_is_kept_when_a_later_layer_fails_the_item(
+    runner, plan_file, geolens
+):
+    from types import SimpleNamespace
+
+    from geolens_cli import arcgis_migrate_webmaps as webmaps
+    from geolens_cli.arcgis_migrate_state import ItemState
+
+    FakeImport(geolens, [_layer(0, "Buildings"), _layer(1, "Parcels")])
+
+    def preview(seen):
+        name = seen.json()["layer_name"]
+        if name == "Buildings":
+            return (422, _problem(422, MULTIPATCH))
+        return (503, _problem(503, "unavailable"))
+
+    geolens.routes[PREVIEW] = preview
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 1
+    entry = _state(plan_file)["items"][A2]
+    assert entry["status"] == "failed"
+    assert entry["left_behind"] == [MULTIPATCH_NOTE]
+    assert set(entry["refused_layers"]) == {"0"}
+    url = "https://services.example.com/arcgis/rest/services/Land/FeatureServer"
+    webmap = {
+        "operationalLayers": [
+            {
+                "id": f"l{n}",
+                "itemId": A2,
+                "layerType": "ArcGISFeatureLayer",
+                "url": f"{url}/{n}",
+            }
+            for n in (0, 1)
+        ]
+    }
+    ctx = SimpleNamespace(
+        aliases={},
+        items={A2: ItemState.from_dict(entry)},
+        importable={A2},
+        inventory={A2: {"url": entry["service_url"]}},
+    )
+    assert webmaps._unimported(ctx, webmap, {}) == ["l1"]
+
+
+def _root_reference(entry: dict, url: str | None = None) -> tuple[Any, dict]:
+    """A web map context and a web map whose one layer names A2's service root."""
+    from types import SimpleNamespace
+
+    from geolens_cli.arcgis_migrate_state import ItemState
+
+    root = "https://services.example.com/arcgis/rest/services/Land/FeatureServer"
+    webmap = {
+        "operationalLayers": [
+            {"id": "root", "itemId": A2, "layerType": "ArcGISFeatureLayer", "url": root}
+        ]
+    }
+    ctx = SimpleNamespace(
+        aliases={},
+        items={A2: ItemState.from_dict(entry)},
+        importable={A2},
+        inventory={A2: {"url": url or entry["service_url"]}},
+    )
+    return ctx, webmap
+
+
+def test_a_root_reference_waits_while_a_layer_of_its_service_is_still_owed(
+    runner, plan_file, geolens
+):
+    from geolens_cli import arcgis_migrate_webmaps as webmaps
+
+    service = FakeImport(geolens, [_layer(0, "Buildings"), _layer(1, "Parcels")])
+    flaky = {"on": True}
+
+    def preview(seen):
+        name = seen.json()["layer_name"]
+        if name == "Buildings":
+            return (422, _problem(422, MULTIPATCH))
+        if flaky["on"]:
+            return (503, _problem(503, "unavailable"))
+        return service.preview(seen)
+
+    geolens.routes[PREVIEW] = preview
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+    ctx, webmap = _root_reference(_state(plan_file)["items"][A2])
+    assert webmaps._unimported(ctx, webmap, {}) == ["root"]
+
+    flaky["on"] = False
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    ctx, webmap = _root_reference(_state(plan_file)["items"][A2])
+    assert webmaps.match_datasets(ctx, webmap) == {"root": dataset_id("Parcels")}
+
+
+def test_a_root_reference_is_not_waited_on_when_every_layer_was_refused(
+    runner, plan_file, geolens
+):
+    from geolens_cli import arcgis_migrate_webmaps as webmaps
+
+    FakeImport(geolens, [_layer(0, "Buildings"), _layer(1, "Annex")])
+    geolens.routes[PREVIEW] = (422, _problem(422, MULTIPATCH))
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 0
+    entry = _state(plan_file)["items"][A2]
+    assert entry["status"] == "skipped"
+
+    ctx, webmap = _root_reference(entry)
+    assert webmaps._unimported(ctx, webmap, {}) == []
+
+
+def test_a_refusal_on_an_earlier_service_does_not_hide_the_new_services_layer(
+    runner, plan_file, geolens
+):
+    from geolens_cli import arcgis_migrate_webmaps as webmaps
+
+    service = FakeImport(geolens, [_layer(0, "Buildings")])
+    _refuse_preview(geolens, service, "Buildings", MULTIPATCH)
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 0
+    assert set(_state(plan_file)["items"][A2]["refused_layers"]) == {"0"}
+    moved = "https://services.example.com/arcgis/rest/services/Moved/FeatureServer"
+    inventory = plan_file.parent / "arcgis-inventory.json"
+    report = json.loads(inventory.read_text())
+    for row in report["items"]:
+        if row["id"] == A2:
+            row["url"] = moved
+    inventory.write_text(json.dumps(report))
+    geolens.routes[PROBE] = (503, _problem(503, "service unavailable"))
+
+    assert _migrate(runner, plan_file, "--only", A2)[0].exit_code == 1
+
+    entry = _state(plan_file)["items"][A2]
+    assert entry["status"] == "failed"
+    assert entry["refused_layers"] == {} and entry["left_behind"] == []
+    ctx, webmap = _root_reference(entry, moved)
+    webmap["operationalLayers"][0]["url"] = f"{moved}/0"
+    assert webmaps._unimported(ctx, webmap, {}) == ["root"]
+
+
+@pytest.mark.parametrize("read", [True, None], ids=["read", "unread"])
+def test_a_refused_layer_reports_no_property_as_carried_over(
+    runner, plan_file, geolens, read
+):
+    buildings = _layer(1, "Buildings", has_m=True, properties_read=read)
+    service = FakeImport(geolens, [_layer(0, "Parcels"), buildings])
+    _refuse_preview(geolens, service, "Buildings", MULTIPATCH)
+
+    result, _ = _migrate(runner, plan_file, "--only", A2)
+
+    assert result.exit_code == 0, result.output
+    entry = _state(plan_file)["items"][A2]
+    assert [n for n in entry["notes"] if "Buildings" in n] == [MULTIPATCH_NOTE]
+    assert "1" not in entry["layer_notes"] and "1" not in entry["layers_unread"]

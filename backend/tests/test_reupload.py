@@ -60,6 +60,7 @@ async def test_reupload_commit_failure_cleans_owned_staged_file(tmp_path):
     with (
         patch.object(router_reupload, "get_dataset", AsyncMock(return_value=dataset)),
         patch.object(router_reupload, "check_dataset_write_access", AsyncMock()),
+        patch.object(router_reupload, "refuse_registered_table_replace", AsyncMock()),
         patch.object(
             router_reupload,
             "get_allowed_extensions_list",
@@ -1256,6 +1257,45 @@ class TestServiceReuploadPreview:
             "or the layer format is unsupported."
         )
 
+    async def test_service_reupload_preview_timeout_returns_its_code(
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        test_db_session,
+    ):
+        """A timed-out service reupload preview answers the preview-timeout code."""
+        from app.modules.catalog.sources.preview import ServicePreviewTimeoutError
+
+        admin_id = await get_user_id(test_db_session, "admin")
+        dataset = await _create_dataset(test_db_session, created_by=admin_id)
+
+        with (
+            patch(
+                "app.modules.catalog.datasets.api.router_reupload.build_gdal_source"
+            ) as mock_build_source,
+            patch(
+                "app.modules.catalog.datasets.api.router_reupload.run_service_preview",
+                new_callable=AsyncMock,
+            ) as mock_run_preview,
+        ):
+            mock_build_source.return_value = ("WFS:https://example.com/wfs", "roads")
+            mock_run_preview.side_effect = ServicePreviewTimeoutError("timed out")
+
+            resp = await client.post(
+                f"/datasets/{dataset.id}/reupload/service/preview",
+                json={
+                    "url": "https://example.com/wfs",
+                    "service_type": "WFS 2.0.0",
+                    "layer_name": "roads",
+                    "layer_title": "Roads Layer",
+                    "layer_id": None,
+                },
+                headers=admin_auth_header,
+            )
+
+        assert resp.status_code == 502, resp.text
+        assert resp.json()["detail"]["code"] == "service_preview_timeout"
+
     async def test_service_reupload_preview_ssrf_blocked_returns_400_without_remote_calls(
         self,
         client: AsyncClient,
@@ -1900,19 +1940,21 @@ class TestFailedServiceReuploadDatesTheContact:
         data stays (the swap never ran), so only the timestamp moves. The
         stamp requires the fetch target to BE the stored service origin —
         pinned by the sibling replacement-URL test."""
-        from app.platform.dataset_origin import set_dataset_origin
+        from app.platform.dataset_origin import KEEP, SourceBinding, restamp
         from app.processing.ingest.tasks_reupload import reupload_service
 
         admin_id = await get_user_id(test_db_session, "admin")
         dataset = await _create_dataset(test_db_session, created_by=admin_id)
-        dataset.source_format = "wfs"
-        set_dataset_origin(
+        restamp(
             dataset,
-            "service",
-            uri="https://svc.test/wfs/roads",
-            service_type="wfs",
-            url="https://svc.test/wfs",
-            layer_id="roads",
+            SourceBinding.service(
+                "wfs",
+                url="https://svc.test/wfs",
+                layer_id="roads",
+                enriched_uri="https://svc.test/wfs/roads",
+            ),
+            contacted_at=None,
+            refreshed_at=KEEP,
         )
         await test_db_session.commit()
         assert dataset.last_checked_at is None
@@ -1967,19 +2009,21 @@ class TestFailedServiceReuploadDatesTheContact:
         origin's contact onto the NEW binding — a file reupload would leave
         an upload with a contact time it cannot have, and uploads 409 the
         probe so nothing corrects it."""
-        from app.platform.dataset_origin import set_dataset_origin
+        from app.platform.dataset_origin import KEEP, SourceBinding, restamp
         from app.processing.ingest.tasks_reupload import reupload_service
 
         admin_id = await get_user_id(test_db_session, "admin")
         dataset = await _create_dataset(test_db_session, created_by=admin_id)
-        dataset.source_format = "wfs"
-        set_dataset_origin(
+        restamp(
             dataset,
-            "service",
-            uri="https://svc.test/wfs/roads",
-            service_type="wfs",
-            url="https://svc.test/wfs",
-            layer_id="roads",
+            SourceBinding.service(
+                "wfs",
+                url="https://svc.test/wfs",
+                layer_id="roads",
+                enriched_uri="https://svc.test/wfs/roads",
+            ),
+            contacted_at=None,
+            refreshed_at=KEEP,
         )
         await test_db_session.commit()
         attempt = uuid.uuid4()
@@ -2003,8 +2047,12 @@ class TestFailedServiceReuploadDatesTheContact:
         async def rebind_then_explode(*args, on_spawn=None, **kwargs):
             if on_spawn is not None:
                 on_spawn()
-            set_dataset_origin(dataset, "upload", filename="roads.gpkg")
-            dataset.source_format = "gpkg"
+            restamp(
+                dataset,
+                SourceBinding.upload("gpkg", filename="roads.gpkg"),
+                contacted_at=None,
+                refreshed_at=KEEP,
+            )
             await test_db_session.commit()
             raise RuntimeError("upstream fetch exploded")
 
@@ -2091,19 +2139,21 @@ class TestFailedServiceReuploadDatesTheContact:
     ):
         """Same service base, different layer is still a
         different origin — the stored layer was never contacted."""
-        from app.platform.dataset_origin import set_dataset_origin
+        from app.platform.dataset_origin import KEEP, SourceBinding, restamp
         from app.processing.ingest.tasks_reupload import reupload_service
 
         admin_id = await get_user_id(test_db_session, "admin")
         dataset = await _create_dataset(test_db_session, created_by=admin_id)
-        dataset.source_format = "wfs"
-        set_dataset_origin(
+        restamp(
             dataset,
-            "service",
-            uri="https://svc.test/wfs/roads",
-            service_type="wfs",
-            url="https://svc.test/wfs",
-            layer_id="roads",
+            SourceBinding.service(
+                "wfs",
+                url="https://svc.test/wfs",
+                layer_id="roads",
+                enriched_uri="https://svc.test/wfs/roads",
+            ),
+            contacted_at=None,
+            refreshed_at=KEEP,
         )
         await test_db_session.commit()
         attempt = uuid.uuid4()
@@ -2151,19 +2201,21 @@ class TestFailedServiceReuploadDatesTheContact:
         """An OSError from the subprocess launch means
         ogr2ogr never spawned — nothing left the machine, so a matching
         binding must still not be stamped."""
-        from app.platform.dataset_origin import set_dataset_origin
+        from app.platform.dataset_origin import KEEP, SourceBinding, restamp
         from app.processing.ingest.tasks_reupload import reupload_service
 
         admin_id = await get_user_id(test_db_session, "admin")
         dataset = await _create_dataset(test_db_session, created_by=admin_id)
-        dataset.source_format = "wfs"
-        set_dataset_origin(
+        restamp(
             dataset,
-            "service",
-            uri="https://svc.test/wfs/roads",
-            service_type="wfs",
-            url="https://svc.test/wfs",
-            layer_id="roads",
+            SourceBinding.service(
+                "wfs",
+                url="https://svc.test/wfs",
+                layer_id="roads",
+                enriched_uri="https://svc.test/wfs/roads",
+            ),
+            contacted_at=None,
+            refreshed_at=KEEP,
         )
         await test_db_session.commit()
         attempt = uuid.uuid4()

@@ -551,6 +551,7 @@ async def _until_a_session_waits_on_a_lock() -> None:
             )
         if waiting:
             return
+        # test-wait: poll interval until the replacement waits on a lock
         await asyncio.sleep(0.1)
     raise AssertionError("the replacement never waited on a lock")
 
@@ -717,8 +718,18 @@ async def test_a_type_added_after_the_live_scan_holds_a_replacement_for_review(
         text(f"ALTER TABLE {live} ALTER COLUMN geom TYPE geometry")
     )
     if registered:
+        # An analysis output: registered, and the one kind a file may replace.
         await harness.session.execute(
-            update(Dataset).where(Dataset.id == dataset.id).values(source_format=None)
+            update(Dataset)
+            .where(Dataset.id == dataset.id)
+            .values(
+                source_format=None,
+                origin_ref={
+                    "kind": "postgis",
+                    "table_name": f"data.{dataset.table_name}",
+                    "managed": True,
+                },
+            )
         )
     await harness.session.commit()
     real = tasks_reupload._live_geometry_types
@@ -1205,6 +1216,7 @@ async def _until_blocked_by(pid: int, task: asyncio.Task) -> None:
                 {"pid": pid},
             ):
                 return
+        # test-wait: poll interval until the acceptance blocks on the purge
         await asyncio.sleep(0.05)
     raise AssertionError("the acceptance neither waited on the purge nor finished")
 

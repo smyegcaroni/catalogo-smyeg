@@ -162,7 +162,58 @@ logger = logging.getLogger(__name__)
 # keyword so an ArcGIS layer that stores Z is queried with ``returnZ=true``.
 # 21 -> 22: BrandingExtension gained the required ``get_reader_theme`` method;
 # an overlay's branding extension without it serves pages no reader theme.
-EXTENSION_API_VERSION: int = 22
+# 22 -> 23: CatalogPort gained the required ``queue_ingest_job`` and
+# ``refresh_database_task`` methods for database import and refresh.
+# 23 -> 24: ProcessingPort gained the required ``resolve_manifest_collection``,
+# ``add_dataset_to_manifest_collection``, ``apply_manifest_attributes`` and
+# ``apply_manifest_maps`` methods for publish manifest v2.
+# 24 -> 25: CatalogPort gained the required ``manifest_v2_reupload_task``, the
+# manifest version 2 replacement under a name earlier workers lack.
+# 25 -> 26: ``ProcessingPort.apply_manifest_maps`` gained the required
+# keyword-only ``dataset_ids_by_key`` and ``pending_dataset_keys``; it is now
+# ``apply_manifest_maps(session, maps, user, *, dry_run, dataset_ids_by_key,
+# pending_dataset_keys)``.
+# 26 -> 27: ``ProcessingPort.apply_manifest_maps`` writes maps outside a dry
+# run. Its ``pending_dataset_keys`` became the required ``pending_datasets``
+# mapping, and it gained the required keyword-only ``unsettled_dataset_ids``,
+# ``public_fallback``, ``client`` and ``ip_address``.
+# 27 -> 28: ProcessingPort gained the required ``plan_manifest_groups``,
+# ``apply_manifest_groups`` and ``manifest_dataset_group_names`` methods for
+# manifest groups.
+# 28 -> 29: the values of ``ProcessingPort.apply_manifest_maps``'s
+# ``pending_datasets`` mapping became ``PendingManifestDataset``: the
+# visibility and record status as before, then the entry's title, the groups
+# it shares its dataset with and whether a role grant keeps the dataset
+# restricted. A port that unpacks the old two-item tuples fails on them.
+# ``RecordAudienceQuery`` gained the optional ``group_ids``, the dataset's
+# group grants stated in place of the stored ones, which a publish dry run
+# sets for a dataset the request shares. Same signatures: an overlay whose
+# ``record_audience`` reads group grants itself, and doesn't delegate that
+# to the community default, must answer for the stated groups, or the dry
+# run judges the planned share on the stored grants.
+# ``ProcessingPort.plan_manifest_groups`` gained the optional keyword-only
+# ``planned_from`` and ``granted_at_plan``, with which it answers for a job
+# still to publish. A port without them gets a TypeError when an entry with
+# groups is sent again while its replacement is queued. It also gained the
+# optional keyword-only ``record_status``, and ``ManifestGroupsPlan`` gained
+# ``refused``, default None, which a job's plan sets when its write would
+# strand one of the owner's shared maps at that ``level`` and status.
+# ProcessingPort gained the required ``manifest_publication_refusal``, which
+# judges a manifest job's publication by the same guard on the group grants
+# its share leaves.
+# 29 -> 30: a GET or HEAD request's session is a read-only snapshot. An
+# extension that writes on it during one, such as an ``IdentityExtension``
+# provisioning a user, must open a session of its own. ProcessingPort gained
+# the required ``refresh_caller`` and ``search_datasets`` the optional keyword
+# ``embedding``; a port without them fails the AI search and details tools.
+# 30 -> 31: ProcessingPort gained the required ``recheck_after_locks``, which
+# judges the caller again once a write holds the rows it waits on; a port
+# without it fails AI map generation and the VRT source routes. Its keyword
+# ``unreadable_is_missing`` answers a withdrawn dataset read with 404; only
+# adding a VRT source passes it. A write to a
+# map, its layers, share or embed tokens, a group grant or a record's
+# visibility, on any session and for no caller, runs inside ``system_write``.
+EXTENSION_API_VERSION: int = 31
 
 
 def check_extension_api_version(name: str, declared_version: int | None) -> None:

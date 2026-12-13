@@ -19,6 +19,7 @@ from app.platform.value_labels import (
     MAX_VALUE_LABELS,
     is_storable_text,
 )
+from app.core.db.feature_ids import FEATURE_IDS_REPEAT, FEATURE_IDS_UNVERIFIED
 from app.core.text import normalize_nfc as _nfc
 from app.core.text import reject_html_markup as _reject_markup
 from app.modules.auth.schemas import GroupRef
@@ -547,6 +548,18 @@ class DatasetResponse(BaseModel):
             "schema diff; 'unknown' until a refresh has run."
         ),
     )
+    feature_id_issue: str | None = Field(
+        default=None,
+        description=(
+            f"{FEATURE_IDS_REPEAT} when rows of this dataset's view, "
+            "materialized view or foreign table share a gid or have none, so "
+            "reads by feature id can return the wrong row, and feature writes "
+            "are refused with 409 until a refresh clears it; "
+            f"{FEATURE_IDS_UNVERIFIED} when the check could not finish. Null "
+            "when no issue is recorded: a table, a view checked and found "
+            "unique, or a view not checked since this field was added."
+        ),
+    )
     # Computed at read time from last_refreshed_at, the record's
     # update_frequency, and origin. Not stored — see domain/source_freshness.py.
     source_freshness: str = Field(
@@ -780,6 +793,14 @@ class BulkDeleteResultItem(BaseModel):
     # Carries the same code the single-delete 409 does, so a
     # client sees one code regardless of endpoint. None for prose-only errors.
     code: str | None = None
+    shared_maps: list[dict[str, str]] | None = Field(
+        default=None,
+        description=(
+            "The owner's shared maps that refused this item, as "
+            '`{"id", "name"}` pairs, on a `dataset_in_shared_maps` error. '
+            "Null otherwise."
+        ),
+    )
 
 
 class BulkDeleteResponse(BaseModel):
@@ -1036,6 +1057,14 @@ class ReuploadPreviewResponse(BaseModel):
             "`review_fingerprint` once a person has seen them; null when "
             "nothing needs review."
         ),
+    )
+    crs_unresolved: bool = Field(
+        default=False,
+        description="True when the file declares a CRS that could not be resolved to an EPSG code, such as a link that was not followed or a name that is not known. crs is then null, and the commit needs srid_override.",
+    )
+    crs_required: bool = Field(
+        default=False,
+        description="True when the commit is refused as missing_crs_reupload unless it sends srid_override: the file has geometry, no CRS GeoLens could read, and a format that does not default to EPSG:4326.",
     )
 
 

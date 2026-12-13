@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.ai_tool_doubles import read_on_the_given_session
+
 
 class FakeProcessingPort:
     """Minimal stub implementing the ProcessingPort surface with canned returns.
@@ -73,7 +75,9 @@ class FakeProcessingPort:
     # Read-side
     # -------------------------------------------------------------------------
 
-    async def search_datasets(self, session, user, user_roles, filters):
+    async def search_datasets(
+        self, session, user, user_roles, filters, *, embedding=...
+    ):
         return ([self._dataset], 1)
 
     def apply_visibility_filter(
@@ -93,6 +97,20 @@ class FakeProcessingPort:
 
     async def get_user_roles(self, session, user):
         return {"viewer"}
+
+    async def refresh_caller(self, session, user):
+        return {"viewer"}
+
+    async def recheck_after_locks(
+        self,
+        session,
+        user,
+        *,
+        dataset_reads=(),
+        references_caller=False,
+        unreadable_is_missing=False,
+    ):
+        return None
 
     async def vrt_members_beyond_audience(self, session, member_ids, vrt):
         return []
@@ -324,6 +342,70 @@ class FakeProcessingPort:
             return self._dataset
         return None
 
+    async def resolve_manifest_collection(self, session, ref, user, *, may_create):
+        return None, "A033"
+
+    async def add_dataset_to_manifest_collection(
+        self, session, collection_id, dataset_id, user
+    ):
+        return "A033"
+
+    async def plan_manifest_groups(
+        self,
+        session,
+        dataset_id,
+        group_ids,
+        user,
+        *,
+        level,
+        planned_from=None,
+        granted_at_plan=None,
+        record_status=None,
+    ):
+        return None
+
+    async def apply_manifest_groups(
+        self,
+        session,
+        dataset_id,
+        group_ids,
+        user,
+        *,
+        audience_before,
+        planned_from,
+        granted_at_plan,
+    ):
+        return None, False
+
+    async def manifest_publication_refusal(
+        self, session, dataset_id, *, visibility, record_status, group_ids
+    ):
+        return None
+
+    async def manifest_dataset_group_names(self, session, dataset_id, user):
+        return None
+
+    async def apply_manifest_attributes(
+        self, session, dataset_id, attributes, *, actor_id
+    ):
+        return [a["source_name"] for a in attributes]
+
+    async def apply_manifest_maps(
+        self,
+        session,
+        maps,
+        user,
+        *,
+        dry_run,
+        dataset_ids_by_key,
+        pending_datasets,
+        unsettled_dataset_ids,
+        public_fallback,
+        client,
+        ip_address,
+    ):
+        return []
+
 
 # =============================================================================
 # Tests
@@ -438,7 +520,7 @@ async def test_a_port_missing_reconcile_distributions_does_not_satisfy_the_contr
 
 
 @pytest.mark.asyncio
-async def test_processing_port_seam_search_tool() -> None:
+async def test_processing_port_seam_search_tool(monkeypatch) -> None:
     """Verify _execute_search_tool runs through FakeProcessingPort without a database.
 
     Demonstrates the seam: the AI service function receives `port` via
@@ -450,6 +532,7 @@ async def test_processing_port_seam_search_tool() -> None:
     """
     from app.processing.ai.service import _execute_search_tool
 
+    read_on_the_given_session(monkeypatch, {"viewer"})
     port = FakeProcessingPort()
     fake_session = AsyncMock()
     fake_user = MagicMock(id=uuid.uuid4(), username="test_user")

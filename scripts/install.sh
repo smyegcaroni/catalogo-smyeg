@@ -167,6 +167,82 @@ drop_bundled_cache_url() {
   warn "The source build does not run the bundled cache; cleared REDIS_URL. Imports from token-protected services need a cache, so set REDIS_URL to your own Valkey/Redis."
 }
 
+# Prints KEY plus an `x` as Compose resolves it, via the checkout's .env reader in
+# a child shell. rc 3: no line sets KEY; rc 4: the checkout predates that
+# reader; any other failure: a line Compose would refuse.
+compose_env_value() {
+  [ -f scripts/lib/common.sh ] || return 4
+  sh -c '. scripts/lib/common.sh || exit 4
+command -v effective_env_value_into >/dev/null 2>&1 || exit 4
+effective_env_value_into cev_value "$1" .env
+case $? in
+  0) printf "%sx" "$cev_value" ;;
+  1) exit 3 ;;
+  *) exit 2 ;;
+esac' sh "$1"
+}
+
+# POSTGRES_PASSWORD is written only into a .env this run created from the
+# template; an existing .env may belong to a live database, so it is never
+# rewritten. A value exported in this shell wins over .env, as in Compose.
+ensure_postgres_password() {
+  if [ -n "${POSTGRES_PASSWORD+x}" ]; then
+    [ -n "$POSTGRES_PASSWORD" ] \
+      || fail "POSTGRES_PASSWORD is set but empty in this shell, and Compose would use that over .env. Unset it or give it a value."
+    return 0
+  fi
+  if [ "$ENV_CREATED" = "true" ]; then
+    existing_pg_pw="$(get_env_value_decoded POSTGRES_PASSWORD)"
+    if [ -z "$existing_pg_pw" ] || [ "$existing_pg_pw" = "geolens" ]; then
+      warn_if_database_volume_exists
+      update_env_value POSTGRES_PASSWORD "$(generate_password)"
+      say "Generated POSTGRES_PASSWORD."
+    fi
+    return 0
+  fi
+  if existing_pg_pw="$(compose_env_value POSTGRES_PASSWORD)"; then
+    existing_pg_pw="${existing_pg_pw%x}"
+  else
+    case $? in
+      3) existing_pg_pw="" ;;
+      4)
+        if [ -z "$(get_env_value_decoded POSTGRES_PASSWORD)" ]; then
+          warn "POSTGRES_PASSWORD looks empty in .env. Set it to the existing database's password, or to a new value such as \`openssl rand -hex 24\` for a first install."
+        fi
+        return 0
+        ;;
+      *) fail "Could not read the POSTGRES_PASSWORD line in .env. Fix that line and run the installer again." ;;
+    esac
+  fi
+  if [ -z "$existing_pg_pw" ]; then
+    fail "POSTGRES_PASSWORD is empty in .env. Set it to the existing database's password, or to a new value such as \`openssl rand -hex 24\` for a first install, and run the installer again."
+  elif [ "$existing_pg_pw" = "geolens" ]; then
+    warn "POSTGRES_PASSWORD is still the public default 'geolens'. A later release refuses to start with it; UPGRADING.md shows how to change it on a running install."
+  fi
+}
+
+# TILE_SIGNING_SECRET and SESSION_SECRET_KEY are written only into a .env this
+# run created: changing either on a live install breaks signed tile URLs and
+# sign-ins in progress.
+ensure_dedicated_signing_keys() {
+  [ "$ENV_CREATED" = "true" ] || return 0
+  for dsk_name in TILE_SIGNING_SECRET SESSION_SECRET_KEY; do
+    if [ -z "$(get_env_value "$dsk_name")" ]; then
+      update_env_value "$dsk_name" "$(generate_jwt_secret)"
+      say "Generated $dsk_name."
+    fi
+  done
+}
+
+# A new .env beside an old database volume (a deleted .env, a rerun) gets a
+# password that database doesn't know. Warn only: Docker may not answer, and
+# the volume may belong to another install on this host.
+warn_if_database_volume_exists() {
+  pg_volumes="$(docker volume ls -q --filter label=com.docker.compose.volume=pgdata 2>/dev/null || true)"
+  [ -z "$pg_volumes" ] \
+    || warn "Docker already has a database volume ($(printf '%s' "$pg_volumes" | tr '\n' ' ')). If it belongs to this install, set POSTGRES_PASSWORD in .env to its password before starting."
+}
+
 check_port() {
   port="$1"
   if command -v lsof >/dev/null 2>&1 && lsof -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
@@ -196,7 +272,13 @@ get_env_value() {
 update_env_value() {
   key="$1"
   value="$2"
-  tmp=".env.tmp.$$"
+
+  # mktemp creates the file exclusively, so a pre-planted link is never
+  # followed. It starts private and writable; the mode of the existing .env
+  # (read from ls -lL, as stat flags differ between GNU and BSD) is applied last
+  # so a read-only .env stays updatable.
+  tmp="$(umask 077; mktemp .env.tmp.XXXXXX)" || return 1
+  chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
 
   __VAL="$value" awk -v key="$key" '
     BEGIN { val = ENVIRON["__VAL"]; updated = 0 }
@@ -211,8 +293,18 @@ update_env_value() {
         print key "=" val
       }
     }
-  ' .env > "$tmp"
-  mv "$tmp" .env
+  ' .env > "$tmp" || { rm -f "$tmp"; return 1; }
+  _mode="$(ls -lL .env | awk '{
+    m = substr($1, 2, 9); o = 0
+    for (i = 1; i <= 9; i++) if (index("rwxst", substr(m, i, 1))) o += 2 ^ (9 - i)
+    printf "%03o", o
+  }')" || _mode=600
+  case "$_mode" in
+    [0-7][0-7][0-7]) ;;
+    *) _mode=600 ;;
+  esac
+  chmod "$_mode" "$tmp" || { rm -f "$tmp"; return 1; }
+  mv "$tmp" .env || { rm -f "$tmp"; return 1; }
 }
 
 # Ask for a value: env-var override > tty prompt > default.
@@ -249,6 +341,94 @@ prompt_value() {
   fi
 
   printf '%s\n' "$default"
+}
+
+# SHA-256 hex digest of $1; "true" when the host has no hashing tool.
+password_digest() {
+  _digest=""
+  if command -v openssl >/dev/null 2>&1; then
+    _digest="$(printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    _digest="$(printf '%s' "$1" | sha256sum | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    _digest="$(printf '%s' "$1" | shasum -a 256 | awk '{print $1}')"
+  fi
+  printf '%s\n' "${_digest:-true}"
+}
+
+# The marker for a generated admin password. A release whose settings read the
+# marker as a boolean would fail to start on a digest, so it gets `true`.
+admin_password_marker() {
+  if grep -q 'geolens_admin_password_generated: str' backend/app/core/config.py 2>/dev/null; then
+    password_digest "$1"
+  else
+    printf 'true\n'
+  fi
+}
+
+# Admin credentials: set only if either is empty. Honors GEOLENS_ADMIN_USERNAME /
+# GEOLENS_ADMIN_PASSWORD env vars for non-interactive installs. Sets admin_user and
+# generated_admin_pw for the closing banner.
+ensure_admin_credentials() {
+  existing_admin_user="$(get_env_value GEOLENS_ADMIN_USERNAME)"
+  existing_admin_pass="$(get_env_value GEOLENS_ADMIN_PASSWORD)"
+  generated_admin_pw=false
+  if [ -z "$existing_admin_user" ] || [ -z "$existing_admin_pass" ]; then
+    admin_user="$(prompt_value 'Admin username' 'admin' false GEOLENS_ADMIN_USERNAME)"
+    # Password: honor an explicitly-provided GEOLENS_ADMIN_PASSWORD;
+    # interactively let the operator type one (blank = generate). Otherwise
+    # GENERATE a strong password — never silently default to 'admin', which a
+    # headless `curl | sh` install would otherwise do for an internet-facing app.
+    admin_password="${GEOLENS_ADMIN_PASSWORD:-}"
+    if [ -z "$admin_password" ] && [ "$HAS_TTY" = "true" ]; then
+      admin_password="$(prompt_value 'Admin password (blank = generate a strong one)' '' true)"
+    fi
+    if [ -z "$admin_password" ]; then
+      admin_password="$(generate_password)"
+      generated_admin_pw=true
+    fi
+    # The marker goes first: a run stopped between the two writes, then rerun,
+    # keeps the credentials and never reaches this branch again.
+    if [ "$generated_admin_pw" = "true" ] && [ "${GEOLENS_DEV_INSTALL:-}" != 1 ]; then
+      # The admin created from it must choose a new password at first sign-in.
+      # `make dev-init` skips this: smoke and e2e sign-ins use the .env password.
+      # Record which password was generated: seeding ignores a marker whose
+      # digest no longer matches the password in .env.
+      update_env_value GEOLENS_ADMIN_PASSWORD_GENERATED "$(admin_password_marker "$admin_password")"
+    elif [ -n "$(get_env_value GEOLENS_ADMIN_PASSWORD_GENERATED)" ]; then
+      # A value left from an earlier generated password no longer describes this one.
+      update_env_value GEOLENS_ADMIN_PASSWORD_GENERATED false
+    fi
+    update_env_value GEOLENS_ADMIN_USERNAME "$admin_user"
+    update_env_value GEOLENS_ADMIN_PASSWORD "$admin_password"
+    if [ "$generated_admin_pw" = "true" ]; then
+      # Do not echo the secret to stdout/logs; it is stored in .env.
+      say "Generated a strong admin password — retrieve it with: grep '^GEOLENS_ADMIN_PASSWORD=' .env"
+      if [ "${GEOLENS_DEV_INSTALL:-}" != 1 ]; then
+        say "If startup creates a new admin account, its first sign-in will ask for a new password."
+      fi
+    fi
+  else
+    say ".env already has admin credentials; leaving unchanged."
+  fi
+}
+
+# Repeat the generated-password hint in the final banner: the one-time note
+# printed mid-install scrolls away, and a piped `curl | sh` first-timer
+# otherwise dead-ends at the login screen.
+say_generated_admin_login() {
+  if [ "${generated_admin_pw:-false}" = "true" ]; then
+    say ""
+    say "Log in as '${admin_user:-admin}' — the generated admin password is stored in .env:"
+    if [ -n "${PROJECT_HINT:-}" ]; then
+      say "  grep '^GEOLENS_ADMIN_PASSWORD=' $PROJECT_HINT/.env"
+    else
+      say "  grep '^GEOLENS_ADMIN_PASSWORD=' .env"
+    fi
+    if [ "${GEOLENS_DEV_INSTALL:-}" != 1 ]; then
+      say "If startup created a new admin account, its first sign-in asks you to choose a new password."
+    fi
+  fi
 }
 
 # Wait up to 300s for the stack to become healthy. The migrate one-shot must
@@ -449,7 +629,9 @@ main() {
 
   ENV_CREATED=false
   if [ ! -f .env ]; then
-    cp .env.example .env
+    (umask 077 && cp .env.example .env) || fail "Could not create .env."
+    # A default ACL on the directory overrides the umask; narrow it explicitly.
+    chmod 600 .env || fail "Could not set .env to mode 600."
     ENV_CREATED=true
   fi
 
@@ -476,47 +658,11 @@ main() {
     fi
   fi
 
-  # POSTGRES_PASSWORD: .env.example ships the publicly-known default
-  # `geolens`. On a FRESH install replace it with a strong value so the database
-  # is initialized with a real password. On a re-run we must NOT rotate it — the
-  # pgdata volume is already initialized with the existing value and changing it
-  # would lock the app out.
-  existing_pg_pw="$(get_env_value POSTGRES_PASSWORD)"
-  if [ "$ENV_CREATED" = "true" ] && { [ -z "$existing_pg_pw" ] || [ "$existing_pg_pw" = "geolens" ]; }; then
-    update_env_value POSTGRES_PASSWORD "$(generate_password)"
-    say "Generated POSTGRES_PASSWORD."
-  elif [ "$existing_pg_pw" = "geolens" ]; then
-    warn "POSTGRES_PASSWORD is still the public default 'geolens'. If the database has not been initialized yet, set a strong value in .env before first start."
-  fi
+  ensure_dedicated_signing_keys
 
-  # Admin credentials: set only if either is empty. Honors GEOLENS_ADMIN_USERNAME /
-  # GEOLENS_ADMIN_PASSWORD env vars for non-interactive installs.
-  existing_admin_user="$(get_env_value GEOLENS_ADMIN_USERNAME)"
-  existing_admin_pass="$(get_env_value GEOLENS_ADMIN_PASSWORD)"
-  generated_admin_pw=false
-  if [ -z "$existing_admin_user" ] || [ -z "$existing_admin_pass" ]; then
-    admin_user="$(prompt_value 'Admin username' 'admin' false GEOLENS_ADMIN_USERNAME)"
-    # Password: honor an explicitly-provided GEOLENS_ADMIN_PASSWORD;
-    # interactively let the operator type one (blank = generate). Otherwise
-    # GENERATE a strong password — never silently default to 'admin', which a
-    # headless `curl | sh` install would otherwise do for an internet-facing app.
-    admin_password="${GEOLENS_ADMIN_PASSWORD:-}"
-    if [ -z "$admin_password" ] && [ "$HAS_TTY" = "true" ]; then
-      admin_password="$(prompt_value 'Admin password (blank = generate a strong one)' '' true)"
-    fi
-    if [ -z "$admin_password" ]; then
-      admin_password="$(generate_password)"
-      generated_admin_pw=true
-    fi
-    update_env_value GEOLENS_ADMIN_USERNAME "$admin_user"
-    update_env_value GEOLENS_ADMIN_PASSWORD "$admin_password"
-    if [ "$generated_admin_pw" = "true" ]; then
-      # Do not echo the secret to stdout/logs; it is stored in .env.
-      say "Generated a strong admin password — retrieve it with: grep '^GEOLENS_ADMIN_PASSWORD=' .env"
-    fi
-  else
-    say ".env already has admin credentials; leaving unchanged."
-  fi
+  ensure_postgres_password
+
+  ensure_admin_credentials
 
   # Docker Compose interpolates required MinIO variables even when the cloud-dev
   # profile is inactive, so populate generated values unless the operator already
@@ -690,18 +836,7 @@ main() {
     say "  docker compose ps"
   fi
 
-  # Repeat the generated-password hint in the final banner — the
-  # one-time note printed mid-install scrolls away, and a piped `curl | sh`
-  # first-timer otherwise dead-ends at the login screen.
-  if [ "${generated_admin_pw:-false}" = "true" ]; then
-    say ""
-    say "Log in as '${admin_user:-admin}' — the generated admin password is stored in .env:"
-    if [ -n "$PROJECT_HINT" ]; then
-      say "  grep '^GEOLENS_ADMIN_PASSWORD=' $PROJECT_HINT/.env"
-    else
-      say "  grep '^GEOLENS_ADMIN_PASSWORD=' .env"
-    fi
-  fi
+  say_generated_admin_login
 
   # Backups are DEFAULT-ON. A plain `docker compose up`
   # runs the backup container (no --profile flag needed). Surface the active

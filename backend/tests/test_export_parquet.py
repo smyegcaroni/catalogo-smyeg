@@ -283,6 +283,40 @@ class TestGeoParquetExport:
             await test_db_session.commit()
 
     @pytest.mark.anyio
+    async def test_parquet_plan_on_materialized_view_matches_table(
+        self, test_db_session
+    ):
+        """The export plan reads a view's json columns and gid like its table's."""
+        from app.processing.export.parquet import plan_parquet_export
+
+        base = f"exp_pqmv_{uuid.uuid4().hex[:12]}"
+        mv = f"{base}_mv"
+        await test_db_session.execute(
+            text(
+                f"CREATE TABLE data.{base} "
+                "(gid serial PRIMARY KEY, doc jsonb, tags json[], "
+                "geom geometry(Point, 4326), geom_4326 geometry(Point, 4326))"
+            )
+        )
+        await test_db_session.execute(
+            text(f"CREATE MATERIALIZED VIEW data.{mv} AS SELECT * FROM data.{base}")
+        )
+        await test_db_session.commit()
+        try:
+            on_table = await plan_parquet_export(test_db_session, base, schema="data")
+            on_view = await plan_parquet_export(test_db_session, mv, schema="data")
+            assert on_table.json_columns == {"doc", "tags"}
+            assert on_table.has_gid
+            assert on_view.json_columns == on_table.json_columns
+            assert on_view.has_gid
+        finally:
+            await test_db_session.execute(
+                text(f"DROP MATERIALIZED VIEW IF EXISTS data.{mv}")
+            )
+            await test_db_session.execute(text(f"DROP TABLE IF EXISTS data.{base}"))
+            await test_db_session.commit()
+
+    @pytest.mark.anyio
     async def test_export_parquet_filter_without_column_info(
         self, client: AsyncClient, admin_auth_header: dict, test_db_session
     ):
@@ -415,3 +449,77 @@ class TestGeoParquetExport:
         )
         assert resp.status_code == 400
         assert "non-spatial" in resp.json()["detail"].lower()
+
+
+class TestParquetExportOfMaterializedView:
+    @pytest.fixture
+    async def matview(self, test_db_session):
+        base = f"exp_pqlk_{uuid.uuid4().hex[:12]}"
+        mv = f"{base}_mv"
+        await test_db_session.execute(
+            text(
+                f"CREATE TABLE data.{base} (gid serial PRIMARY KEY, pop integer, "
+                "geom geometry(Point, 4326), geom_4326 geometry(Point, 4326))"
+            )
+        )
+        await test_db_session.execute(
+            text(
+                f"INSERT INTO data.{base} (pop, geom, geom_4326) VALUES "
+                "(3, ST_SetSRID(ST_MakePoint(0, 0), 4326), "
+                " ST_SetSRID(ST_MakePoint(0, 0), 4326)), "
+                "(5, ST_SetSRID(ST_MakePoint(1, 1), 4326), "
+                " ST_SetSRID(ST_MakePoint(1, 1), 4326))"
+            )
+        )
+        await test_db_session.execute(
+            text(f"CREATE MATERIALIZED VIEW data.{mv} AS SELECT * FROM data.{base}")
+        )
+        await test_db_session.commit()
+        try:
+            yield mv
+        finally:
+            await test_db_session.rollback()
+            await test_db_session.execute(
+                text(f"DROP MATERIALIZED VIEW IF EXISTS data.{mv}")
+            )
+            await test_db_session.execute(text(f"DROP TABLE IF EXISTS data.{base}"))
+            await test_db_session.commit()
+
+    @pytest.mark.anyio
+    async def test_export_streams_rows_and_holds_a_lock_a_refresh_waits_on(
+        self, test_db_session, matview, monkeypatch, tmp_path
+    ):
+        """A materialized view exports its rows, and a REFRESH from another
+        connection waits while the export's transaction is open."""
+        import sqlalchemy as sa
+        from sqlalchemy.exc import DBAPIError
+        from sqlalchemy.ext.asyncio import create_async_engine
+        from sqlalchemy.pool import NullPool
+
+        from app.core.config import settings
+        from app.core.db.sqlstate import is_lock_conflict
+        from app.processing.export import parquet as parquet_module
+        from app.processing.export.parquet import export_parquet, plan_parquet_export
+
+        monkeypatch.setattr(
+            parquet_module.settings, "upload_staging_dir", str(tmp_path)
+        )
+        plan = await plan_parquet_export(test_db_session, matview, schema="data")
+        await test_db_session.commit()
+
+        path, _name, _media = await export_parquet(
+            test_db_session, matview, "MV", schema="data", plan=plan
+        )
+        assert sorted(pq.read_table(path).column("pop").to_pylist()) == [3, 5]
+
+        engine = create_async_engine(settings.test_database_url, poolclass=NullPool)
+        try:
+            async with engine.connect() as conn:
+                await conn.execute(sa.text("SET lock_timeout = '300ms'"))
+                with pytest.raises(DBAPIError) as raised:
+                    await conn.execute(
+                        sa.text(f"REFRESH MATERIALIZED VIEW data.{matview}")
+                    )
+                assert is_lock_conflict(raised.value)
+        finally:
+            await engine.dispose()

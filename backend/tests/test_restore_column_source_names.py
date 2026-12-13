@@ -69,6 +69,7 @@ async def test_restore_uses_the_kept_versions_source_names(
         source_format="geojson",
         file_hash=None,
         original_srid=4326,
+        geometry_columns=None,
     )
     dataset = SimpleNamespace(
         id=uuid.uuid4(),
@@ -80,6 +81,9 @@ async def test_restore_uses_the_kept_versions_source_names(
         feature_count=1,
         origin_ref={"kind": "upload"},
         column_info=[{"name": "name", "type": "text", "source_name": "NAME"}],
+        tile_columns=None,
+        retention_column=None,
+        retention_days=None,
     )
     strategy = _RestorePreviousVersion(user_id=str(uuid.uuid4()))
     strategy.expected = 1
@@ -103,7 +107,15 @@ async def test_restore_uses_the_kept_versions_source_names(
     session.add = Mock()
     with (
         patch("app.processing.ingest.tasks_restore.record_live_version", AsyncMock()),
+        patch(
+            "app.processing.ingest.tasks_restore.version_geometry_columns",
+            AsyncMock(return_value=None),
+        ),
         patch("app.processing.ingest.tasks_restore.stamp_kept_versions", AsyncMock()),
+        patch(
+            "app.processing.ingest.tasks_restore.restores_a_registration",
+            AsyncMock(return_value=False),
+        ),
         patch("app.processing.ingest.metadata.refresh_attribute_metadata", AsyncMock()),
         patch("app.platform.audit.audit_emit", AsyncMock()),
     ):

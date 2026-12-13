@@ -95,7 +95,6 @@ export function ensureRasterDemTerrainSource(
   options: {
     sourceId?: string;
     tileSize?: number | null;
-    minzoom?: number | null;
     maxzoom?: number | null;
     bounds?: number[] | null;
     /**
@@ -125,7 +124,7 @@ export function ensureRasterDemTerrainSource(
       || existingTiles[0] !== absoluteTileUrl
       || !sameNumberArray(existingSpec.bounds, bounds)
       || existingSpec.tileSize !== (options.tileSize ?? 256)
-      || existingSpec.minzoom !== (options.minzoom ?? 0)
+      || existingSpec.minzoom !== 0
       || existingSpec.maxzoom !== (options.maxzoom ?? 18)
       // A changed credit replaces the source. There is no data to drop (it
       // carries only a tile template), so the swap is cheap and keeps the
@@ -143,7 +142,9 @@ export function ensureRasterDemTerrainSource(
       type: 'raster-dem',
       tiles: [absoluteTileUrl],
       tileSize: options.tileSize ?? 256,
-      minzoom: options.minzoom ?? 0,
+      // No floor: terrain is pitched, and a pitched view loads tiles below the
+      // camera zoom for the distant mesh, which a floor would leave flat.
+      minzoom: 0,
       maxzoom: options.maxzoom ?? 18,
       ...(bounds ? { bounds } : {}),
       ...(options.attribution ? { attribution: options.attribution } : {}),
@@ -832,7 +833,14 @@ function ensureVectorSource(
   const geoJsonClusterSourceOptionsChanged = canUseBoundedCluster
     && currentSource?.type === 'geojson'
     && currentClusterSignature !== desiredClusterSignature;
-  if (currentSource && (currentSource.type !== source.type || geoJsonClusterSourceOptionsChanged)) {
+  // A vector source's maxzoom differs between clustered and plain tiles, and MapLibre can't change it in place.
+  const configuredMaxzoom = currentSource ? sourceSpec(currentSource).maxzoom : undefined;
+  const vectorMaxzoomChanged = source.type === 'vector'
+    && currentSource?.type === 'vector'
+    // The live value reads 22 until the source's first load, so compare what it was configured with.
+    && configuredMaxzoom !== undefined
+    && configuredMaxzoom !== source.maxzoom;
+  if (currentSource && (currentSource.type !== source.type || geoJsonClusterSourceOptionsChanged || vectorMaxzoomChanged)) {
     removeKnownVectorLayers(map, layerId, layer.id, prefix);
     // MapLibre refuses to remove a source another layer still draws from, such
     // as a feature highlight.
@@ -1100,7 +1108,7 @@ export function syncLayersToMap(
     try {
       const described = describedById.get(prefixed('layer', layer.id, prefix));
       const source = described && description.sources.get(described.sourceId);
-      // Terrain-mode DEMs have no entry, and a raster without a tile URL no source.
+      // Tables and terrain-mode DEMs have no entry, and a raster without a tile URL no source.
       if (!described || !source) continue;
 
       const adapterInput: AdapterLayerInput = {

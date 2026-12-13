@@ -1,14 +1,15 @@
-import { useCallback, useMemo, lazy, Suspense } from 'react';
+import { useCallback, useEffect, useMemo, lazy, Suspense } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
-import { FileText, History, Sparkles, ChevronRight, Loader2, BotOff, FlaskConical, LayoutDashboard } from 'lucide-react';
+import { FileText, History, Sparkles, ChevronRight, Loader2, BotOff, FlaskConical, LayoutDashboard, Bookmark } from 'lucide-react';
 import { Link } from 'react-router';
 import { LazyLoadErrorBoundary } from '@/components/error/LazyLoadErrorBoundary';
 import { cn } from '@/lib/utils';
 import { useAnalysisJobStore } from '@/stores/analysis-job-store';
 import { Button } from '@/components/ui/button';
 import type { Map as MaplibreMap } from 'maplibre-gl';
-import type { MapLayerResponse } from '@/types/api';
+import type { MapBookmark, MapLayerResponse } from '@/types/api';
+import { BookmarksPanel } from '@/components/builder/BookmarksPanel';
 import type { LayerActions } from '@/components/builder/ChatPanel';
 import type { EphemeralAnalysisHandoff } from '@/components/builder/hooks/use-ephemeral-layers';
 import type { ViewportContext } from '@/components/builder/chat-suggestions';
@@ -16,6 +17,7 @@ import { HistoryPanel } from '@/components/builder/HistoryPanel';
 import { useAIAvailability } from '@/hooks/use-ai-availability';
 import { useSettingsAdmin } from '@/hooks/use-settings-admin';
 import { Textarea } from '@/components/ui/textarea';
+import { BUILDER_RIGHT_RAIL_WIDTH, BUILDER_RIGHT_PANEL_WIDTH } from '@/components/builder/hooks/use-builder-map-width';
 import type { DashboardDraft } from '@/components/builder/dashboard-draft';
 
 const ChatPanel = lazy(() => import('@/components/builder/ChatPanel').then(m => ({ default: m.ChatPanel })));
@@ -91,17 +93,20 @@ function AIDisabledState() {
   );
 }
 
-export type RailPanel = 'notes' | 'dashboard' | 'history' | 'analysis' | 'ai' | null;
+/** Keeps the 40px report button inside the 44px rail. */
+const REPORT_BUTTON_RAIL_INSET = 4;
+
+export type RailPanel = 'notes' | 'dashboard' | 'bookmarks' | 'history' | 'analysis' | 'ai' | null;
 
 /**
  * A rail button's accessible name and whether it shows the 6px presence dot:
- * Notes with text, and Dashboard with widgets. The dot is decorative and the
+ * Notes with text, Dashboard with widgets, and Bookmarks with any. The dot is decorative and the
  * state lives in the name, since aria-label replaces the button's subtree.
  */
 export function railButtonPresence(
   id: Exclude<RailPanel, null>,
   label: string,
-  { notes, widgetCount }: { notes: string; widgetCount: number },
+  { notes, widgetCount, bookmarkCount = 0 }: { notes: string; widgetCount: number; bookmarkCount?: number },
   t: TFunction<'builder'>,
 ): { label: string; dot: boolean } {
   if (id === 'notes' && notes.trim().length > 0) {
@@ -109,6 +114,9 @@ export function railButtonPresence(
   }
   if (id === 'dashboard' && widgetCount > 0) {
     return { label: t('rail.dashboardButtonWithWidgets', { count: widgetCount }), dot: true };
+  }
+  if (id === 'bookmarks' && bookmarkCount > 0) {
+    return { label: t('rail.bookmarksButtonWithCount', { count: bookmarkCount }), dot: true };
   }
   return { label, dot: false };
 }
@@ -124,6 +132,9 @@ interface BuilderRailProps {
   // Dashboard
   dashboard?: DashboardDraft;
   onDashboardChange?: (draft: DashboardDraft) => void;
+  // Bookmarks
+  bookmarks?: readonly MapBookmark[];
+  onBookmarksChange?: (next: MapBookmark[]) => void;
   /** The Builder's map once loaded; the dashboard preview reads its view. */
   map?: MaplibreMap | null;
   // AI Chat
@@ -173,6 +184,8 @@ export function BuilderRail({
   onNotesChange,
   dashboard,
   onDashboardChange,
+  bookmarks,
+  onBookmarksChange,
   map,
   mapId,
   layers,
@@ -225,7 +238,22 @@ export function BuilderRail({
     }
   }, [activePanel, onPanelChange]);
 
+  // The app-wide report button is fixed to the viewport corner, where an open
+  // panel puts its last controls. The rail's lower end is empty, so the button
+  // sits there instead, wherever the panel moves the rail, when the window is
+  // tall enough.
+  useEffect(() => {
+    if (!showRail) return;
+    const root = document.documentElement;
+    const right = (activePanel ? BUILDER_RIGHT_PANEL_WIDTH : 0) + REPORT_BUTTON_RAIL_INSET;
+    root.style.setProperty('--report-button-right', `${right}px`);
+    return () => {
+      root.style.removeProperty('--report-button-right');
+    };
+  }, [showRail, activePanel]);
+
   const widgetCount = dashboard?.widgets.length ?? 0;
+  const bookmarkCount = bookmarks?.length ?? 0;
 
   const railButtons = useMemo(() => [
     {
@@ -239,6 +267,13 @@ export function BuilderRail({
       id: 'dashboard' as const,
       icon: LayoutDashboard,
       label: t('dock.dashboard'),
+      disabled: false,
+      unavailable: false,
+    },
+    {
+      id: 'bookmarks' as const,
+      icon: Bookmark,
+      label: t('dock.bookmarks'),
       disabled: false,
       unavailable: false,
     },
@@ -275,10 +310,11 @@ export function BuilderRail({
         // "complementary".
         <aside
           aria-label={t('rail.toolsLabel', { defaultValue: 'Builder tools' })}
-          className="w-11 bg-background border-s flex flex-col items-center pt-2.5 gap-1 shrink-0"
+          className="bg-background border-s flex flex-col items-center pt-2.5 gap-1 shrink-0"
+          style={{ width: BUILDER_RIGHT_RAIL_WIDTH }}
         >
           {railButtons.map((btn) => {
-            const presence = railButtonPresence(btn.id, btn.label, { notes, widgetCount }, t);
+            const presence = railButtonPresence(btn.id, btn.label, { notes, widgetCount, bookmarkCount }, t);
             return (
             <button
               key={btn.id}
@@ -331,8 +367,9 @@ export function BuilderRail({
           tabIndex={-1}
           className={cn(
             'bg-background border-s flex h-full min-h-0 flex-col shrink-0 overflow-hidden focus:outline-none',
-            showRail ? 'w-80' : 'w-full border-s-0',
+            !showRail && 'w-full border-s-0',
           )}
+          style={showRail ? { width: BUILDER_RIGHT_PANEL_WIDTH } : undefined}
           onKeyDown={(e) => {
             // Escape closes the expanded rail panel, in parity with the editor
             // flyout (non-modal; fires only when focus is inside the panel).
@@ -348,6 +385,7 @@ export function BuilderRail({
               <span id="builder-rail-panel-title" className="text-sm font-medium">
                 {activePanel === 'notes' && t('dock.notes', { defaultValue: 'Notes' })}
                 {activePanel === 'dashboard' && t('dock.dashboard')}
+                {activePanel === 'bookmarks' && t('dock.bookmarks')}
                 {activePanel === 'history' && t('dock.history', { defaultValue: 'History' })}
                 {activePanel === 'analysis' && t('analysisTools.title', { defaultValue: 'Analysis' })}
                 {activePanel === 'ai' && (aiAvailable
@@ -396,6 +434,10 @@ export function BuilderRail({
                   />
                 </Suspense>
               </LazyLoadErrorBoundary>
+            )}
+
+            {activePanel === 'bookmarks' && bookmarks && onBookmarksChange && (
+              <BookmarksPanel bookmarks={bookmarks} onChange={onBookmarksChange} map={map ?? null} />
             )}
 
             {activePanel === 'history' && (

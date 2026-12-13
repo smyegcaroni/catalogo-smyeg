@@ -22,10 +22,12 @@ from typing import NamedTuple
 import pyarrow as pa
 import pyarrow.parquet as pq
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.async_io import run_in_thread_draining
 from app.core.config import settings
+from app.core.db.sqlstate import WRONG_OBJECT_TYPE, sqlstate
 from app.core.runtime.staging import ensure_staging_ready
 from app.processing.export.ogr import (
     MAX_EXPORT_FEATURES as _MAX_EXPORT_FEATURES,
@@ -34,8 +36,14 @@ from app.processing.export.ogr import (
     bbox_where_sql,
     export_subprocess_timeout_seconds,
 )
-from app.processing.export.service import export_descriptor, validate_where_clause
-from app.processing.export.where_validator import canonical_where
+from app.processing.export.service import (
+    export_descriptor,
+    read_filter_strings_as_rendered,
+    reject_ill_typed_filter,
+    validate_where_clause,
+)
+from app.platform.relation_columns import relation_column_types
+from app.platform.sql_text import quote_ident_for_text, sql_for_text
 from app.processing.ingest.metadata import _qtable, get_column_info, probe_geom_4326
 
 # Rows, or approximate bytes of Python values, held before a batch is encoded
@@ -422,6 +430,9 @@ class ParquetExportPlan(NamedTuple):
     params: dict
     json_columns: frozenset[str] = frozenset()
     has_gid: bool = False
+    # Whether where_sql holds a caller's filter, whose string literals need
+    # read_filter_strings_as_rendered in each transaction that runs it.
+    filtered: bool = False
 
 
 async def plan_parquet_export(
@@ -451,16 +462,12 @@ async def plan_parquet_export(
     # row a struct slot for every key in the column, so Postgres writes these
     # as JSON text. udt_name is a domain's base type, and _json(b) for arrays.
     # The same read says whether gid, which live_columns omits, exists.
-    udt_names = dict(
-        (
-            await db.execute(
-                text(
-                    "SELECT column_name, udt_name FROM information_schema.columns "
-                    "WHERE table_schema = :schema AND table_name = :table_name"
-                ).bindparams(schema=schema, table_name=table_name)
-            )
-        ).all()
-    )
+    udt_names = {
+        name: udt
+        for name, (_, udt) in (
+            await relation_column_types(db, schema, table_name)
+        ).items()
+    }
     json_columns = frozenset(
         name
         for name, udt in udt_names.items()
@@ -471,8 +478,14 @@ async def plan_parquet_export(
         # Same trust boundary as the ogr2ogr -where path: AST allowlist + column
         # check (against the live columns), then interpolate the canonical
         # re-render, never the raw bytes.
-        validate_where_clause(where, live_columns)
-        safe_where = canonical_where(where)
+        safe_where = validate_where_clause(where, live_columns)
+        await reject_ill_typed_filter(
+            db,
+            table_name=table_name,
+            schema=schema,
+            where=where,
+            safe_where=safe_where,
+        )
     else:
         safe_where = None
 
@@ -489,21 +502,18 @@ async def plan_parquet_export(
         clauses.append(bbox_where_sql(bbox))
         params.update(minx=bbox[0], miny=bbox[1], maxx=bbox[2], maxy=bbox[3])
     if safe_where is not None:
-        # SQLAlchemy text() reads ":name" as a bind; a colon inside the
-        # validated where clause (e.g. 'A:B', an ISO timestamp) would
-        # misparse. Escape to text()'s literal-colon form (\:); the bbox
-        # clause's real :minx/:miny binds are added separately, unescaped.
-        escaped_where = safe_where.replace(":", "\\:")
-        clauses.append(f"({escaped_where})")
+        clauses.append(f"({sql_for_text(safe_where)})")
     where_sql = " AND ".join(clauses) if clauses else "TRUE"
 
-    # The router's feature_count cap is skipped when NULL, so count the actual
-    # selection here (LIMIT stops the scan at cap+1) before streaming it.
+    # Parquet skips the ogr2ogr cap check, so count the actual selection here
+    # (LIMIT stops the scan at cap+1) before streaming it.
     count_sql = (
         f"SELECT COUNT(*) FROM (SELECT 1 FROM "
         f"{_qtable(table_name, schema=schema)} t "
         f"WHERE {where_sql} LIMIT :__cap) sub"
     )
+    if where is not None:
+        await read_filter_strings_as_rendered(db)
     count = (
         await db.execute(
             text(count_sql).bindparams(**params, __cap=_MAX_EXPORT_FEATURES + 1)
@@ -516,7 +526,12 @@ async def plan_parquet_export(
         )
 
     return ParquetExportPlan(
-        attr_names, where_sql, params, json_columns, "gid" in udt_names
+        attr_names,
+        where_sql,
+        params,
+        json_columns,
+        "gid" in udt_names,
+        filtered=where is not None,
     )
 
 
@@ -641,7 +656,7 @@ async def export_parquet(
         stream past the edge-proxy window with nothing else to stop it. None
         outside a request.
     """
-    attr_names, where_sql, params, json_columns, _ = plan
+    attr_names, where_sql, params, json_columns = plan[:4]
 
     # Attribute columns are selected directly (not via to_jsonb) so the async
     # driver returns native Python values and Arrow infers real types; json
@@ -649,7 +664,7 @@ async def export_parquet(
     # positionally, so a user column sharing the WKB alias can't shadow it.
     select_parts = []
     for name in attr_names:
-        ident = '"' + name.replace('"', '""') + '"'
+        ident = quote_ident_for_text(name)
         select_parts.append(
             f"to_json({ident})::text" if name in json_columns else ident
         )
@@ -664,7 +679,7 @@ async def export_parquet(
     temp_dir = str(exports_root / uuid.uuid4().hex)
     os.mkdir(temp_dir)
     filename, _ = export_descriptor(dataset_name, "parquet")
-    output_path = os.path.join(temp_dir, filename)
+    output_path = os.path.join(temp_dir, "export.parquet")
     sink = _GeoParquetWriter(output_path, attr_names, _geometry_column_name(attr_names))
 
     async def _declare_and_write() -> None:
@@ -672,11 +687,19 @@ async def export_parquet(
         # route releases its connection after planning and a reupload that swaps
         # the table needs ACCESS EXCLUSIVE. The wait for the lock is bounded by
         # the same budget as the stream.
-        await db.execute(
-            text(
-                f"LOCK TABLE {_qtable(table_name, schema=schema)} IN ACCESS SHARE MODE"
-            )
-        )
+        if plan.filtered:
+            await read_filter_strings_as_rendered(db)
+        quoted = _qtable(table_name, schema=schema)
+        try:
+            async with db.begin_nested():
+                await db.execute(text(f"LOCK TABLE {quoted} IN ACCESS SHARE MODE"))
+        except DBAPIError as exc:
+            if sqlstate(exc) != WRONG_OBJECT_TYPE:
+                raise
+            # LOCK TABLE refuses a materialized view or a foreign table. A
+            # statement that plans against the relation takes the same lock
+            # until the transaction ends, and a false filter reads no rows.
+            await db.execute(text(f"SELECT 1 FROM {quoted} WHERE false"))
         state = await probe_geom_4326(db, table_name, schema=schema)
         wkb_sql = _SOURCE_WKB_SQL if state.source_is_geometry else _RENDER_WKB_SQL
         sql = f"SELECT {', '.join([*select_parts, wkb_sql])} {from_sql}"

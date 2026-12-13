@@ -172,6 +172,7 @@ async def uvicorn_url(client, admin_auth_header):
 
     # Wait for server-up (mirrors test_sdks_round_trip.py:341-353 verbatim).
     for _ in range(50):
+        # test-wait: polls up to 5 s for the in-process uvicorn server to start
         await asyncio.sleep(0.1)
         if server.started:
             break
@@ -562,11 +563,3 @@ class TestExportStacRoundTrip:
         # in main.py:474-476). The CLI's strict raster/vector branching
         # is unit-tested separately in cli/tests/test_export_stac.py.
         assert result.exit_code in (1, 2), result.output
-
-    @pytest.mark.skip(
-        reason="No raster fixture in backend/tests/fixtures/; "
-        "cli/tests/test_export_stac.py covers formatter logic with mocked SDK "
-        "(per CONTEXT.md D-37 / RESEARCH Open Question 5)."
-    )
-    def test_raster_export_round_trip(self, runner) -> None:
-        """Placeholder for a future raster-fixture round-trip."""

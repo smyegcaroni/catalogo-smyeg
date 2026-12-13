@@ -22,6 +22,8 @@ const EXACT_ERROR_KEYS: Record<string, ApiErrorDescriptor['key']> = {
   "This story was saved by a newer version of GeoLens and can't be changed here.":
     'errors.storyNewerVersion',
   'Incorrect username or password': 'errors.incorrectCredentials',
+  'Current password is incorrect': 'errors.currentPasswordIncorrect',
+  'Choose a new password that differs from the current one': 'errors.passwordUnchanged',
   'Your account is awaiting approval': 'errors.awaitingApproval',
   'Account not active': 'errors.accountNotActive',
   'Insufficient permissions': 'errors.insufficientPermissions',
@@ -41,6 +43,8 @@ const EXACT_ERROR_KEYS: Record<string, ApiErrorDescriptor['key']> = {
   "This dashboard was saved by a newer version of GeoLens and can't be changed here.":
     'errors.dashboardTooNew',
   'A dashboard holds at most 50 widgets': 'errors.dashboardTooManyWidgets',
+  "This map's dashboard holds widgets this version of GeoLens can't read, so a layer can't move to a dataset that people who can't read its current dataset can read. Remove the layer's widgets in the GeoLens that added them, or keep the layer on its dataset.":
+    'errors.dashboardLayerMoveRefused',
   'Another change to this map is in progress. Retry shortly.': 'errors.mapChangeInProgress',
   'Share the map with a group before making it restricted.': 'errors.mapRestrictedNeedsGroups',
   'You can share a dataset only with groups you belong to.': 'errors.groupNotJoined',
@@ -128,6 +132,8 @@ const EXACT_ERROR_KEYS: Record<string, ApiErrorDescriptor['key']> = {
     'errors.refreshOriginUnavailable',
   'A refresh is already running for this dataset. Wait for it to finish, then try again.':
     'errors.refreshDatasetBusy',
+  'A refresh, replacement or restore is running for this dataset. Wait for it to finish, then try again.':
+    'errors.datasetRunBusy',
   'The dataset changed after this replacement was held. Upload the file again.':
     'errors.refreshReviewSuperseded',
   "This dataset's source changed while the refresh was being queued, so it was not started. Check the new source and try again.":
@@ -187,6 +193,7 @@ const UPLOAD_REFUSAL_CODE_KEYS: Record<string, ApiErrorDescriptor['key']> = {
   file_size_limit_exceeded: 'errors.uploadFileSizeLimitExceeded',
   filename_control_characters: 'errors.uploadFilenameControlCharacters',
   filename_missing_extension: 'errors.uploadFilenameMissingExtension',
+  geometry_columns_missing: 'errors.reuploadGeometryColumnsMissing',
   geometry_loss: 'errors.reuploadGeometryLoss',
   ingest_cell_limit_exceeded: 'errors.uploadIngestCellLimitExceeded',
   ingest_row_limit_exceeded: 'errors.uploadIngestRowLimitExceeded',
@@ -205,8 +212,11 @@ const UPLOAD_REFUSAL_CODE_KEYS: Record<string, ApiErrorDescriptor['key']> = {
   presigned_size_mismatch: 'errors.uploadPresignedSizeMismatch',
   preview_failed: 'errors.uploadPreviewFailed',
   raster_preview_failed: 'errors.uploadRasterPreviewFailed',
+  raster_too_large: 'errors.uploadRasterTooLarge',
+  registered_table_reupload_unsupported: 'errors.reuploadRegisteredTableUnsupported',
   reupload_unsupported: 'errors.reuploadUnsupported',
   service_preview_failed: 'errors.uploadServicePreviewFailed',
+  service_preview_timeout: 'errors.uploadServicePreviewTimeout',
   sqlite_schema_too_large: 'errors.uploadSqliteSchemaTooLarge',
   sqlite_too_many_schema_objects: 'errors.uploadSqliteTooManySchemaObjects',
   sqlite_virtual_table: 'errors.uploadSqliteVirtualTable',
@@ -334,6 +344,15 @@ const STORY_ERROR_KEYS: Record<string, ApiErrorDescriptor['key']> = {
 function descriptorForMessage(message: string, status: number): ApiErrorDescriptor {
   const exactKey = EXACT_ERROR_KEYS[message.trim()];
   if (exactKey) return { key: exactKey };
+
+  // The validation handler joins Pydantic messages into one string, and the URL
+  // validators raise a plain ValueError with no code, so the English text is the signal.
+  if (message.includes('url must not include credential query parameters; use the token field')) {
+    return { key: 'errors.validationUrlCredentialToken' };
+  }
+  if (message.includes('url must not include credential query parameters; use a non-secret URL')) {
+    return { key: 'errors.validationUrlCredentialStac' };
+  }
 
   const groupName = message.match(/^A group named '(.*)' already exists$/s);
   if (groupName) return { key: 'errors.groupNameTaken', values: { name: groupName[1] } };
@@ -589,9 +608,18 @@ export function classifyApiError(detail: unknown, status = 0): ApiErrorDescripto
           }
         : { key: 'errors.workflowTransitionDeniedNoneAllowed', values };
     }
+    if (value.code === 'publication_status_changed') {
+      return { key: 'errors.publicationStatusChanged' };
+    }
     // A map save refusing dashboard widgets names them by id, which a reader can't act on.
     if (Array.isArray(value.widget_ids)) {
-      return { key: 'errors.dashboardWidgetsRefused' };
+      const refused = Array.isArray(value.widgets) ? (value.widgets as { reason?: unknown }[]) : [];
+      const filtered = refused.some((widget) => typeof widget?.reason === 'string' && widget.reason.startsWith('filter_'));
+      return { key: filtered ? 'errors.dashboardWidgetFilterRefused' : 'errors.dashboardWidgetsRefused' };
+    }
+    // An import still running has no dataset to name yet, only its job.
+    if (value.code === 'duplicate_source' && typeof value.existing_job_id === 'string') {
+      return { key: 'errors.duplicateSourceImporting' };
     }
     if (value.code === 'duplicate_source') {
       return {
@@ -603,6 +631,9 @@ export function classifyApiError(detail: unknown, status = 0): ApiErrorDescripto
               : i18n.t('common:notAvailable'),
         },
       };
+    }
+    if (value.code === 'database_connection_missing' && typeof value.connection === 'string') {
+      return { key: 'errors.databaseConnectionMissing', values: { connection: value.connection } };
     }
     // invalid_service_token's message is the token policy, whose allowed alphabet
     // varies by service type, so it can't be a static key; interpolating server
@@ -620,6 +651,12 @@ export function classifyApiError(detail: unknown, status = 0): ApiErrorDescripto
     // the paste-a-token path.
     if (value.code === 'login_throttled') {
       return { key: 'errors.loginThrottled' };
+    }
+    if (value.code === 'password_change_required') {
+      return { key: 'errors.passwordChangeRequired' };
+    }
+    if (value.code === 'password_change_throttled') {
+      return { key: 'errors.passwordChangeThrottled' };
     }
     if (value.code === 'device_trust_link_invalid') {
       return { key: 'errors.deviceTrustLinkInvalid' };
@@ -673,11 +710,44 @@ export function classifyApiError(detail: unknown, status = 0): ApiErrorDescripto
       return { key: 'errors.reuploadGeometryLoss' };
     }
 
+    // The dataset narrowing or delete refusal names the blocking maps as
+    // id/name pairs; the names join into the locale string its action picks.
+    if (value.code === 'dataset_in_shared_maps' && Array.isArray(value.shared_maps)) {
+      const names = value.shared_maps
+        .filter(
+          (map): map is { name: string } =>
+            !!map && typeof map === 'object' && typeof (map as { name?: unknown }).name === 'string',
+        )
+        .map((map) => map.name);
+      if (names.length > 0) {
+        return {
+          key:
+            value.action === 'unpublish'
+              ? 'errors.datasetUnpublishBlockedByMaps'
+              : value.action === 'delete'
+                ? 'errors.datasetDeleteBlockedByMaps'
+                : 'errors.datasetVisibilityBlockedByMaps',
+          values: { maps: names.join(', ') },
+        };
+      }
+    }
+
     if (value.code === 'unsupported_layer_type') {
       return { key: 'errors.serviceLayerNoFeatures' };
     }
     if (value.code === 'unsupported_geometry') {
       return { key: 'errors.serviceGeometryUnsupported' };
+    }
+    // Refusals from reading an OGC API collection page by page
+    // (backend/app/platform/service_items.py); the message carries the advice.
+    if (value.code === 'service_auth_refused') {
+      return { key: 'errors.serviceAuthRefused' };
+    }
+    if (value.code === 'service_error') {
+      return { key: 'errors.serviceAnsweredError' };
+    }
+    if (value.code === 'service_empty_page') {
+      return { key: 'errors.serviceEmptyPage' };
     }
 
     // service_token_required's body is an English diagnostic for API clients.

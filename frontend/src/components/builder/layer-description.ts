@@ -8,7 +8,7 @@ import type {
 } from 'maplibre-gl';
 import type { TileToken, UnsignedRasterTileTemplate } from '@/api/tiles';
 import { effectiveDemRenderMode } from '@/lib/dem-render-mode';
-import { isFolderGroupLayer } from '@/lib/layer-capabilities';
+import { isFolderGroupLayer, isTableLayer } from '@/lib/layer-capabilities';
 import { sanitizeNullableNumericFilter } from '@/lib/maplibre-filter-utils';
 import { extractPlaceholders } from '@/lib/popup-template';
 import { CLUSTER_OUTPUT_PROPERTIES, columnsReadBy } from './spec-columns';
@@ -19,7 +19,7 @@ import { getCompanionLayerIds } from './companion-ids';
 import { getClusterSourceOptions } from './layer-adapters/cluster-adapter';
 import { resolveHeightColumn } from './layer-adapters/fill-adapter';
 import { buildColormapTileUrl } from './layer-adapters/raster-adapter';
-import { FULL_ZOOM_RANGE } from './layer-adapters/builder-defaults';
+import { FULL_ZOOM_RANGE, rasterSourceMinzoom } from './layer-adapters/builder-defaults';
 import { getAdapter } from './layer-adapters/registry';
 import { convertFilter } from '@maplibre/maplibre-gl-style-spec';
 import { filterSpec, getBuilderStyleConfig, normalizeRasterBounds, resolveAdapterType } from './layer-adapters/shared';
@@ -162,11 +162,18 @@ export function getDataDrivenColumnsForLayer(
   if (typeof symbolCol === 'string' && symbolCol) cols.add(symbolCol);
   function walk(node: unknown): void {
     if (!Array.isArray(node) || node.length === 0) return;
+    if (node[0] === 'literal') return;
     if ((node[0] === 'get' || node[0] === 'has') && typeof node[1] === 'string') {
       cols.add(node[1]);
+      walk(node[2]);
       return;
     }
-    for (const child of node) walk(child);
+    // The labels of a match are values to compare, not expressions.
+    const last = node.length - 1;
+    node.forEach((child, i) => {
+      if (node[0] === 'match' && i >= 2 && i % 2 === 0 && i < last) return;
+      walk(child);
+    });
   }
   // A legacy property function names its column in `property`.
   function walkValue(value: unknown): void {
@@ -252,9 +259,19 @@ function zoomRange(layout: Record<string, unknown>): ZoomRange | null {
   };
 }
 
+// Server cluster bubbles count every point the tile holds, so a layer filter that
+// cannot travel in the tile URL would leave them counting points the layer hides.
+// Such a layer draws plain points instead. The URL is measured with no tile
+// columns, the shortest it can get.
+function clusterTilesCarryFilter(layer: ClusterTileLayer, tileBaseUrl: string): boolean {
+  const routed = clusterTileFilter(layer, tileBaseUrl, []);
+  return !('omitted' in routed) || routed.omitted === 'none';
+}
+
 function canDrawCluster(layer: SyncLayerInput, ctx: RenderContext) {
   const { kind } = getClusterSourceStrategy(layer);
-  return kind === 'server-tile' || (kind === 'bounded-geojson' && ctx.boundedGeoJson.has(layer.id));
+  if (kind === 'server-tile') return clusterTilesCarryFilter(layer, tileBaseUrlFor(ctx.tileBaseUrl, ctx.origin));
+  return kind === 'bounded-geojson' && ctx.boundedGeoJson.has(layer.id);
 }
 
 function drawsAs(layer: SyncLayerInput, ctx: RenderContext): LayerAdapter['type'] {
@@ -398,10 +415,14 @@ function rasterSource(
   const url = hillshade ? template.tile_url : buildColormapTileUrl(template.tile_url, layer.paint ?? {});
   const bounds = normalizeRasterBounds(template.bounds);
   const attribution = nonBlank(layer.attribution);
+  // A source draws nothing below its minzoom, and pitched terrain and globe
+  // views pick tiles below the camera zoom, so a layer with a saved zoom range
+  // gets no source floor; the layer's own range decides where it shows.
+  const savedZoom = zoomRange(layer.layout ?? {});
   const spec = {
     tiles: [url.startsWith('http') ? url : `${ctx.origin}${url}`],
     tileSize: template.tile_size ?? 256,
-    minzoom: template.minzoom ?? 0,
+    minzoom: savedZoom ? 0 : rasterSourceMinzoom(template.minzoom ?? 0),
     maxzoom: template.maxzoom ?? 18,
     ...(bounds ? { bounds } : {}),
     ...(attribution ? { attribution } : {}),
@@ -454,10 +475,21 @@ function vectorSource(
     return fitsTileRequestLine(tileUrl(probe, tileCols, only))
       && !(routed && 'omitted' in routed && routed.omitted === 'too-large');
   };
-  // Past the request line the tile falls back to the default projection, with only the columns the map reads.
-  const fallback = !fits(cols, leanAllowed);
-  const colsOnly = leanAllowed && !fallback;
-  const tileCols = fallback ? required : cols;
+  // Past the request line the tile falls back to the default projection with only the columns the
+  // map reads, and past that again to the default projection alone.
+  let tileCols = cols;
+  let colsOnly = leanAllowed;
+  if (!fits(cols, leanAllowed)) {
+    colsOnly = false;
+    if (fits(required, false)) {
+      tileCols = required;
+    } else {
+      tileCols = [];
+      console.warn(
+        `Tile URL for table ${layer.dataset_table_name} leaves out its column list, which would not fit a request line; its layers lose data-driven styling below zoom 10`,
+      );
+    }
+  }
   const bounds = normalizeRasterBounds(layer.bounds);
   return {
     type: 'vector',
@@ -472,11 +504,12 @@ function vectorSource(
 
 /**
  * Describe how the map draws each layer and the sources it draws them from.
- * Folder rows and terrain-mode DEMs get no entry. A source takes its dataset
+ * Folder rows, tables and terrain-mode DEMs get no entry. A source takes its dataset
  * facts from the first layer on it, and its `cols=` and `lineMetrics` from all.
  */
 export function describeLayers(layers: readonly SyncLayerInput[], ctx: RenderContext): Description {
-  const drawn = layers.filter((layer) => !isFolderGroupLayer(layer) && !isDemTerrainVisualSuppressed(layer));
+  const drawn = layers.filter((layer) =>
+    !isFolderGroupLayer(layer) && !isTableLayer(layer) && !isDemTerrainVisualSuppressed(layer));
   const sources = new Map<string, SourceSpecification>();
   const described: DescribedLayer[] = [];
   const specColumns = new Map<string, Set<string>>();

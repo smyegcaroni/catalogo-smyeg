@@ -19,6 +19,7 @@ from app.modules.catalog.maps.arcgis_webmap.filter_sql import (
     is_match_all,
 )
 from app.modules.catalog.maps.arcgis_webmap.keys import (
+    BOOKMARK_KEYS,
     DRAWING_INFO_KEYS,
     BASEMAP_KEYS,
     BASEMAP_LAYER_KEYS,
@@ -33,6 +34,7 @@ from app.modules.catalog.maps.arcgis_webmap.keys import (
 from app.modules.catalog.maps.arcgis_webmap.labels import label_config, popup_config
 from app.modules.catalog.maps.arcgis_webmap.layout import (
     describe,
+    extent_to_bbox,
     extent_to_view,
     is_web_mercator,
     num,
@@ -40,6 +42,7 @@ from app.modules.catalog.maps.arcgis_webmap.layout import (
 )
 from app.modules.catalog.maps.arcgis_webmap.loss import LossReport
 from app.modules.catalog.maps.arcgis_webmap.renderer import translate_renderer
+from app.platform.map_bookmarks import MAX_MAP_BOOKMARKS, MapBookmark
 from app.modules.catalog.maps.schemas import _MAX_LAYERS_PER_MAP, MapLayerInput
 
 DEFAULT_MAP_NAME = "Imported ArcGIS web map"
@@ -67,6 +70,7 @@ class Translation:
     center_lat: float | None = None
     zoom: float | None = None
     bearing: float | None = None
+    bookmarks: list[MapBookmark] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -134,7 +138,7 @@ def _unit(value: Any) -> float:
 def _flatten(
     layers: list, loss: LossReport, path: str, group: _Group | None, depth: int
 ) -> list[tuple[dict, str, _Group | None]]:
-    """Operational layers in draw order, group members inlined under their top group."""
+    """Operational layers bottom first, group members inlined under their top group."""
     out: list[tuple[dict, str, _Group | None]] = []
     for index, raw in enumerate(layers):
         layer = _d(raw)
@@ -392,8 +396,6 @@ def _extras(webmap: dict, loss: LossReport) -> None:
         loss.add("spatialReference", "spatial_reference", "drawn in Web Mercator")
     for item in _l(webmap.get("tables")):
         loss.add("tables", "table_in_map", _text(_d(item).get("title"), 120))
-    if webmap.get("bookmarks"):
-        loss.add("bookmarks", "bookmarks", str(len(_l(webmap["bookmarks"]))))
     if webmap.get("timeSlider") or _d(webmap.get("widgets")).get("timeSlider"):
         loss.add("timeSlider", "time")
     if webmap.get("widgets") or _d(webmap.get("applicationProperties")).get("viewing"):
@@ -417,44 +419,158 @@ def _viewpoint(webmap: dict, result: Translation) -> None:
         result.loss.add("initialState.viewpoint", "viewpoint", "extent not usable")
         return
     result.center_lng, result.center_lat, result.zoom = view
+    result.bearing = _bearing(viewpoint)
+
+
+def _bearing(viewpoint: dict) -> float | None:
     rotation = num(viewpoint.get("rotation"))
-    if rotation:
-        # ArcGIS rotates due north clockwise from the top; a MapLibre bearing is
-        # the compass direction at the top, so the two have opposite signs.
-        bearing = (-rotation) % 360
-        result.bearing = round(bearing - 360 if bearing > 180 else bearing, 2)
+    if not rotation:
+        return None
+    # ArcGIS rotates due north clockwise from the top; a MapLibre bearing is
+    # the compass direction at the top, so the two have opposite signs.
+    bearing = (-rotation) % 360
+    return round(bearing - 360 if bearing > 180 else bearing, 2)
 
 
-def _add_layer(
-    result: Translation,
+def _bookmarks(webmap: dict, result: Translation) -> None:
+    items = _l(webmap.get("bookmarks"))
+    report_unknown_keys(items, BOOKMARK_KEYS, "bookmarks", result.loss)
+    skipped = 0
+    for index, raw in enumerate(items):
+        item = _d(raw)
+        path = f"bookmarks[{index}]"
+        name = _text(item.get("name"), 120).strip()
+        if not name:
+            result.loss.add(path, "bookmark_skipped", "no name")
+            continue
+        viewpoint = _d(item.get("viewpoint"))
+        report_unknown_keys(
+            [viewpoint], VIEWPOINT_KEYS, f"{path}.viewpoint", result.loss
+        )
+        try:
+            extent = extent_to_bbox(viewpoint.get("targetGeometry")) or extent_to_bbox(
+                item.get("extent")
+            )
+        except (ArithmeticError, TypeError, ValueError):
+            extent = None
+        if extent is None:
+            result.loss.add(path, "bookmark_skipped", f"{name[:60]}: extent not usable")
+            continue
+        if len(result.bookmarks) >= MAX_MAP_BOOKMARKS:
+            skipped += 1
+            continue
+        try:
+            bookmark = MapBookmark(
+                name=name, extent=extent, bearing=_bearing(viewpoint)
+            )
+        except ValidationError:
+            result.loss.add(path, "bookmark_skipped", f"{name[:60]}: not valid")
+            continue
+        result.bookmarks.append(bookmark)
+        if item.get("timeExtent"):
+            result.loss.add(path, "time", f"{name[:60]}: time extent")
+    if skipped:
+        result.loss.add(
+            "bookmarks",
+            "bookmark_skipped",
+            f"{skipped} past the {MAX_MAP_BOOKMARKS} limit",
+        )
+
+
+_Built = tuple[MapLayerInput | None, LossReport]
+
+
+def _build_layer(
     layer: dict,
     path: str,
     dataset_id: uuid.UUID,
     group: _Group | None,
     columns: Sequence[Mapping[str, Any]] | None,
-) -> None:
+) -> _Built:
+    """The translated layer and its losses, or None and why it is invalid."""
     scratch = LossReport()
-    ref = UnmatchedLayer(
-        _text(layer.get("id"), 255),
-        _text(layer.get("title"), 255),
-        _text(layer.get("url"), 2000),
-        "invalid",
-    )
     try:
         data = _layer_input(layer, path, dataset_id, group, scratch, columns)
-        built = MapLayerInput.model_validate(
-            {**data, "sort_order": min(len(result.layers), 32767)}
-        )
+        return MapLayerInput.model_validate({**data, "sort_order": 0}), scratch
     except ValidationError as exc:
-        result.loss.add(path, "layer_invalid", str(exc.errors()[0].get("msg", "")))
+        detail = str(exc.errors()[0].get("msg", ""))
     except Exception as exc:  # broad: hostile portal JSON must report a loss, not a 500
-        result.loss.add(path, "layer_invalid", type(exc).__name__)
-    else:
-        result.loss.merge(scratch)
-        result.layers.append(built)
-        result.layer_sources.append(ref.layer_id)
+        detail = type(exc).__name__
+    invalid = LossReport()
+    invalid.add(path, "layer_invalid", detail)
+    return None, invalid
+
+
+def _add_layer(result: Translation, layer: dict, built: _Built) -> None:
+    translated, losses = built
+    result.loss.merge(losses)
+    layer_id = _text(layer.get("id"), 255)
+    if translated is not None:
+        result.layers.append(translated)
+        result.layer_sources.append(layer_id)
         return
-    result.unmatched.append(ref)
+    result.unmatched.append(
+        UnmatchedLayer(
+            layer_id,
+            _text(layer.get("title"), 255),
+            _text(layer.get("url"), 2000),
+            "invalid",
+        )
+    )
+
+
+def _fates(
+    entries: list[tuple[dict, str, _Group | None]],
+    dataset_matches: Mapping[str, uuid.UUID],
+) -> list[tuple[str, Any]]:
+    """Each operational layer's loss kind and detail, or ``("match", dataset)``."""
+    seen_ids: set[str] = set()
+    fates: list[tuple[str, Any]] = []
+    for layer, _path, _group in entries:
+        unsupported = _unsupported_type(layer)
+        layer_id = _text(layer.get("id"), 255)
+        if unsupported is not None:
+            fates.append(("unsupported_layer_type", unsupported))
+        elif layer_id in seen_ids:
+            fates.append(("duplicate_layer_id", layer_id))
+        else:
+            seen_ids.add(layer_id)
+            dataset_id = dataset_matches.get(layer_id)
+            fates.append(
+                ("match", dataset_id)
+                if dataset_id is not None
+                else ("unmatched_layer", _text(layer.get("title"), 255))
+            )
+    return fates
+
+
+def _build_top_layers(
+    entries: list[tuple[dict, str, _Group | None]],
+    fates: list[tuple[str, Any]],
+    dataset_columns: Mapping[uuid.UUID, Sequence[Mapping[str, Any]]] | None,
+) -> dict[int, _Built]:
+    """Matched layers built top first, the end ArcGIS lists last, until the map
+    holds its cap; a layer that fails to build doesn't count."""
+    built: dict[int, _Built] = {}
+    kept = 0
+    for index in range(len(entries) - 1, -1, -1):
+        kind, dataset_id = fates[index]
+        if kind != "match" or kept >= _MAX_LAYERS_PER_MAP:
+            continue
+        layer, path, group = entries[index]
+        columns = (dataset_columns or {}).get(dataset_id)
+        built[index] = _build_layer(layer, path, dataset_id, group, columns)
+        kept += built[index][0] is not None
+    return built
+
+
+def _cap_detail(title: str) -> str:
+    cut = f"left out with the map's bottom layers past {_MAX_LAYERS_PER_MAP}"
+    if not title:
+        return cut
+    # A loss detail holds 255 characters; shorten the title, never the reason.
+    room = 255 - len(": ") - len(cut)
+    return f"{title if len(title) <= room else title[: room - 1] + '…'}: {cut}"
 
 
 def translate_webmap(
@@ -473,40 +589,37 @@ def translate_webmap(
     entries = _flatten(
         _l(webmap.get("operationalLayers")), loss, "operationalLayers", None, 0
     )
-    seen_ids: set[str] = set()
-    for layer, path, group in entries:
-        title = _text(layer.get("title"), 255)
-        unsupported = _unsupported_type(layer)
-        if unsupported is not None:
-            loss.add(path, "unsupported_layer_type", unsupported)
-            continue
-        layer_id = _text(layer.get("id"), 255)
-        if layer_id in seen_ids:
-            loss.add(path, "duplicate_layer_id", layer_id)
-            continue
-        seen_ids.add(layer_id)
-        dataset_id = dataset_matches.get(layer_id)
-        if dataset_id is None:
-            result.unmatched.append(
-                UnmatchedLayer(
-                    layer_id, title, _text(layer.get("url"), 2000), "no_match"
-                )
-            )
-            loss.add(path, "unmatched_layer", title)
-        elif len(result.layers) >= _MAX_LAYERS_PER_MAP:
-            loss.add(path, "layer_cap", title)
+    fates = _fates(entries, dataset_matches)
+    built = _build_top_layers(entries, fates, dataset_columns)
+    for index, (layer, path, _group) in enumerate(entries):
+        kind, detail = fates[index]
+        if index in built:
+            _add_layer(result, layer, built[index])
+        elif kind == "match":
+            title = _text(layer.get("title"), 255)
+            loss.add(path, "layer_cap", _cap_detail(title))
         else:
-            _add_layer(
-                result,
-                layer,
-                path,
-                dataset_id,
-                group,
-                (dataset_columns or {}).get(dataset_id),
-            )
+            if kind == "unmatched_layer":
+                result.unmatched.append(
+                    UnmatchedLayer(
+                        _text(layer.get("id"), 255),
+                        detail,
+                        _text(layer.get("url"), 2000),
+                        "no_match",
+                    )
+                )
+            loss.add(path, kind, detail)
 
+    # operationalLayers lists the bottom layer first, and a GeoLens layer at
+    # sort_order 0 draws on top.
+    result.layers = [
+        layer.model_copy(update={"sort_order": n})
+        for n, layer in enumerate(reversed(result.layers))
+    ]
+    result.layer_sources.reverse()
     result.basemap_style = _basemap(webmap, basemap_map, available_basemaps, loss)
     report_unknown_keys([webmap], WEBMAP_KEYS, "webmap", loss)
     _viewpoint(webmap, result)
+    _bookmarks(webmap, result)
     _extras(webmap, loss)
     return result

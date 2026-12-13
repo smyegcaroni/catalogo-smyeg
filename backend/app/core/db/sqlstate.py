@@ -20,6 +20,9 @@ from sqlalchemy.exc import DBAPIError
 # probe the schema; see `schema_exists()` and `get_dataset_rows()`.
 TABLE_ABSENT = frozenset({"42P01"})  # undefined_table
 
+# LOCK TABLE on a materialized view or a foreign table.
+WRONG_OBJECT_TYPE = "42809"
+
 # The caller sent something the table cannot answer — a bad filter column or an
 # unparseable literal. These are 4xx, not 5xx.
 BAD_QUERY_INPUT = frozenset(
@@ -100,6 +103,18 @@ def sqlstate(exc: DBAPIError) -> str | None:
     return str(code) if code else None
 
 
+QUERY_CANCELED = "57014"
+
+
+def is_query_canceled(exc: BaseException) -> bool:
+    """True when PostgreSQL cancelled the statement, as a statement timeout does.
+
+    The transaction is aborted after it, so a caller that degrades on database
+    errors must re-raise this one rather than answer from a partial read.
+    """
+    return isinstance(exc, DBAPIError) and sqlstate(exc) == QUERY_CANCELED
+
+
 def is_operational(exc: DBAPIError) -> bool:
     """True when *exc* means the database failed us, not that the request was bad.
 
@@ -126,6 +141,13 @@ LOCK_CONFLICT = frozenset(
         "40P01",  # deadlock_detected — this transaction was the victim
     }
 )
+
+DEADLOCK_DETECTED = "40P01"
+
+
+def is_deadlock(exc: BaseException) -> bool:
+    """True when PostgreSQL picked this transaction as a deadlock victim."""
+    return isinstance(exc, DBAPIError) and sqlstate(exc) == DEADLOCK_DETECTED
 
 
 def is_lock_conflict(exc: BaseException) -> bool:

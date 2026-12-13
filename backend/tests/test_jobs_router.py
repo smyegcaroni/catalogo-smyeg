@@ -13,7 +13,7 @@ from sqlalchemy import text
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.platform.jobs.models import IngestJob, commit_attempted_marker
+from app.platform.jobs.models import COMMIT_ATTEMPTED_METADATA_KEY, IngestJob
 
 from tests.factories import create_user, get_user_id
 from tests.test_api_key_publish_scope import _mint
@@ -351,7 +351,12 @@ class TestGetJobStatus:
             # The row this test is about is one whose dispatch was
             # attempted and never landed. An unstamped pending row is an
             # upload nobody committed, which the poll settles `cancelled`.
-            user_metadata=commit_attempted_marker(),
+            # A dispatch restarts the pending clock, so it is dated too.
+            user_metadata={
+                COMMIT_ATTEMPTED_METADATA_KEY: (
+                    datetime.now(timezone.utc) - timedelta(hours=2)
+                ).isoformat()
+            },
         )
         # Backdate created_at to 2 hours ago
         await test_db_session.execute(
@@ -478,6 +483,26 @@ class TestGetJobStatus:
         resp = await client.get(f"/jobs/{job.id}", headers=admin_auth_header)
 
         assert resp.json()["warnings"][0]["details"]["polar_only"] is True
+
+    async def test_get_job_surfaces_the_features_that_lost_z_or_m(
+        self, client: AsyncClient, admin_auth_header: dict, test_db_session
+    ):
+        from app.processing.ingest.tasks_common import _append_job_warning
+        from app.processing.ingest.warnings import make_zm_dropped_warning
+
+        admin_id = await get_user_id(test_db_session, "admin")
+        job = await _create_job(test_db_session, created_by=admin_id, status="complete")
+        job.user_metadata = {"title": "Survey points"}
+        assert make_zm_dropped_warning(0) is None
+        _append_job_warning(job, make_zm_dropped_warning(7))
+        await test_db_session.commit()
+
+        resp = await client.get(f"/jobs/{job.id}", headers=admin_auth_header)
+
+        assert resp.status_code == 200
+        assert resp.json()["warnings"] == [
+            {"kind": "zm_dropped", "details": {"features": 7}}
+        ]
 
     async def test_get_job_surfaces_archive_failed(
         self, client: AsyncClient, admin_auth_header: dict, test_db_session
@@ -609,6 +634,32 @@ class TestGetJobStatus:
         assert data["warnings"][0]["details"] == [
             {"original": "gid", "renamed": "src_gid"}
         ]
+
+    async def test_get_job_drops_a_warning_whose_kind_is_not_a_string(
+        self, client: AsyncClient, admin_auth_header: dict, test_db_session
+    ):
+        admin_id = await get_user_id(test_db_session, "admin")
+        job = await _create_job(test_db_session, created_by=admin_id, status="complete")
+        job.user_metadata = {
+            "warnings": [
+                {"kind": ["reserved_rename"], "details": []},
+                {"kind": {"name": "zm_dropped"}, "details": []},
+                {
+                    "kind": "reserved_rename",
+                    "details": [{"original": "gid", "renamed": "src_gid"}],
+                },
+            ],
+        }
+        await test_db_session.commit()
+
+        single = await client.get(f"/jobs/{job.id}", headers=admin_auth_header)
+        batch = await client.post(
+            "/jobs/status", json={"job_ids": [str(job.id)]}, headers=admin_auth_header
+        )
+
+        assert single.status_code == 200, single.text
+        assert [w["kind"] for w in single.json()["warnings"]] == ["reserved_rename"]
+        assert batch.status_code == 200, batch.text
 
     async def test_get_job_drops_unknown_temporal_parse_error_keys(
         self, client: AsyncClient, admin_auth_header: dict, test_db_session
@@ -1320,6 +1371,132 @@ class TestRetryJob:
         assert details["next_attempt_id"] is not None
         assert details["next_attempt_id"] != "None"
         queued.assert_awaited_once()
+
+    async def _failed_job_with_staging_table(
+        self, session, tmp_path
+    ) -> tuple[IngestJob, str]:
+        from app.platform.jobs.heartbeat import attempt_scoped_staging_table
+
+        admin_id = await get_user_id(session, "admin")
+        staged_file = tmp_path / "staged-retry.geojson"
+        staged_file.write_text("{}")
+        job = await _create_job(
+            session,
+            created_by=admin_id,
+            status="failed",
+            file_path=str(staged_file),
+            error_message="Worker failure",
+        )
+        staging = attempt_scoped_staging_table(
+            f"retry_{uuid.uuid4().hex[:8]}", job.attempt_id
+        )
+        await session.execute(text(f'CREATE TABLE data."{staging}" (gid int)'))
+        await session.commit()
+        return job, staging
+
+    async def _table_exists(self, session, name: str) -> bool:
+        found = await session.scalar(
+            text("SELECT to_regclass(:name)"), {"name": f'data."{name}"'}
+        )
+        await session.commit()
+        return found is not None
+
+    async def test_retry_drops_the_failed_attempts_staging_table(
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        test_db_session,
+        tmp_path,
+        monkeypatch,
+    ):
+        """A retry drops the staging table its failed attempt left, then re-queues."""
+        job, staging = await self._failed_job_with_staging_table(
+            test_db_session, tmp_path
+        )
+        queued = AsyncMock()
+        monkeypatch.setattr("app.platform.jobs.router.queue_ingest_job", queued)
+
+        resp = await client.post(f"/jobs/{job.id}/retry", headers=admin_auth_header)
+
+        assert resp.status_code == 202, resp.text
+        assert not await self._table_exists(test_db_session, staging)
+        queued.assert_awaited_once()
+
+    async def test_retry_refuses_while_the_staging_table_cannot_be_dropped(
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        test_db_session,
+        tmp_path,
+        monkeypatch,
+    ):
+        """A staging table a view depends on is kept, and the retry answers 409 and logs it."""
+        import structlog
+
+        job, staging = await self._failed_job_with_staging_table(
+            test_db_session, tmp_path
+        )
+        attempt = job.attempt_id
+        view = f"view_{uuid.uuid4().hex[:8]}"
+        await test_db_session.execute(
+            text(f'CREATE VIEW data."{view}" AS SELECT gid FROM data."{staging}"')
+        )
+        await test_db_session.commit()
+        queued = AsyncMock()
+        monkeypatch.setattr("app.platform.jobs.router.queue_ingest_job", queued)
+
+        try:
+            with structlog.testing.capture_logs() as captured:
+                resp = await client.post(
+                    f"/jobs/{job.id}/retry", headers=admin_auth_header
+                )
+            await test_db_session.refresh(job)
+            assert resp.status_code == 409, resp.text
+            assert (job.status, job.attempt_id) == ("failed", attempt)
+            assert await self._table_exists(test_db_session, staging)
+            queued.assert_not_awaited()
+            warnings = [
+                entry
+                for entry in captured
+                if entry["log_level"] == "warning" and entry.get("table") == staging
+            ]
+            assert warnings and warnings[0]["job_id"] == str(job.id)
+        finally:
+            await test_db_session.execute(text(f'DROP TABLE data."{staging}" CASCADE'))
+            await test_db_session.commit()
+
+    async def test_retry_of_a_job_purged_mid_request_is_not_found(
+        self,
+        client: AsyncClient,
+        admin_auth_header: dict,
+        test_db_session,
+        tmp_path,
+        monkeypatch,
+    ):
+        """A job deleted before the retry locks it answers 404."""
+        from sqlalchemy import delete
+
+        job, staging = await self._failed_job_with_staging_table(
+            test_db_session, tmp_path
+        )
+        job_id = job.id
+
+        async def _purge(*_args, **_kwargs):
+            await test_db_session.execute(
+                delete(IngestJob).where(IngestJob.id == job_id)
+            )
+            await test_db_session.commit()
+
+        monkeypatch.setattr(
+            "app.modules.quota.service.check_dataset_count_quota", _purge
+        )
+        try:
+            resp = await client.post(f"/jobs/{job_id}/retry", headers=admin_auth_header)
+            assert resp.status_code == 404, resp.text
+            assert resp.json()["detail"] == "Job not found"
+        finally:
+            await test_db_session.execute(text(f'DROP TABLE data."{staging}"'))
+            await test_db_session.commit()
 
     async def test_authenticated_service_job_requires_fresh_credentials(
         self,

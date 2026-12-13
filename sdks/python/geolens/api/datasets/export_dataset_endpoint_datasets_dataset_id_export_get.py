@@ -23,6 +23,7 @@ def _get_kwargs(
     target_crs: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     where: None | str | Unset = UNSET,
+    xy: bool | Unset = False,
 ) -> dict[str, Any]:
 
     params: dict[str, Any] = {}
@@ -53,6 +54,8 @@ def _get_kwargs(
     else:
         json_where = where
     params["where"] = json_where
+
+    params["xy"] = xy
 
     params = {k: v for k, v in params.items() if v is not UNSET and v is not None}
 
@@ -159,15 +162,18 @@ def sync_detailed(
     target_crs: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     where: None | str | Unset = UNSET,
+    xy: bool | Unset = False,
 ) -> Response[Any | File | ProblemDetail]:
     """Export a dataset
 
      Export a dataset as a downloadable file.
 
     Supports GeoPackage, GeoJSON, Shapefile (zipped), CSV, GeoParquet,
-    FlatGeobuf, and PMTiles formats. Optional CRS reprojection, spatial
-    filtering, and attribute filtering. GeoParquet is always emitted in
-    EPSG:4326 (OGC:CRS84). PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).
+    FlatGeobuf, PMTiles, KML, and KMZ formats. Optional CRS reprojection,
+    spatial filtering, and attribute filtering. GeoParquet, KML and KMZ are
+    always emitted in EPSG:4326 (OGC:CRS84), and GeoJSON is unless
+    ``target_crs`` names another CRS; KML styling is not exported. PMTiles renders zooms 0..N where N is
+    extent-budgeted (ceiling 14).
 
     Args:
         dataset_id (UUID):
@@ -175,6 +181,10 @@ def sync_detailed(
         target_crs (None | str | Unset): Target CRS, e.g. EPSG:3857
         bbox (None | str | Unset): Bounding box: minx,miny,maxx,maxy (WGS84)
         where (None | str | Unset): Attribute filter expression, e.g. pop > 1000
+        xy (bool | Unset): CSV only: add WGS 84 longitude and latitude columns after the geometry,
+            filled for a point or a one-point multipoint and empty otherwise. Ignored for other
+            formats, for layers that are not point or multipoint, and for a dataset that already has a
+            longitude or latitude column. Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -190,6 +200,7 @@ def sync_detailed(
         target_crs=target_crs,
         bbox=bbox,
         where=where,
+        xy=xy,
     )
 
     response = client.get_httpx_client().request(
@@ -207,15 +218,18 @@ def sync(
     target_crs: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     where: None | str | Unset = UNSET,
+    xy: bool | Unset = False,
 ) -> Any | File | ProblemDetail | None:
     """Export a dataset
 
      Export a dataset as a downloadable file.
 
     Supports GeoPackage, GeoJSON, Shapefile (zipped), CSV, GeoParquet,
-    FlatGeobuf, and PMTiles formats. Optional CRS reprojection, spatial
-    filtering, and attribute filtering. GeoParquet is always emitted in
-    EPSG:4326 (OGC:CRS84). PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).
+    FlatGeobuf, PMTiles, KML, and KMZ formats. Optional CRS reprojection,
+    spatial filtering, and attribute filtering. GeoParquet, KML and KMZ are
+    always emitted in EPSG:4326 (OGC:CRS84), and GeoJSON is unless
+    ``target_crs`` names another CRS; KML styling is not exported. PMTiles renders zooms 0..N where N is
+    extent-budgeted (ceiling 14).
 
     Args:
         dataset_id (UUID):
@@ -223,6 +237,10 @@ def sync(
         target_crs (None | str | Unset): Target CRS, e.g. EPSG:3857
         bbox (None | str | Unset): Bounding box: minx,miny,maxx,maxy (WGS84)
         where (None | str | Unset): Attribute filter expression, e.g. pop > 1000
+        xy (bool | Unset): CSV only: add WGS 84 longitude and latitude columns after the geometry,
+            filled for a point or a one-point multipoint and empty otherwise. Ignored for other
+            formats, for layers that are not point or multipoint, and for a dataset that already has a
+            longitude or latitude column. Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -239,6 +257,7 @@ def sync(
         target_crs=target_crs,
         bbox=bbox,
         where=where,
+        xy=xy,
     ).parsed
 
 
@@ -250,15 +269,18 @@ async def asyncio_detailed(
     target_crs: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     where: None | str | Unset = UNSET,
+    xy: bool | Unset = False,
 ) -> Response[Any | File | ProblemDetail]:
     """Export a dataset
 
      Export a dataset as a downloadable file.
 
     Supports GeoPackage, GeoJSON, Shapefile (zipped), CSV, GeoParquet,
-    FlatGeobuf, and PMTiles formats. Optional CRS reprojection, spatial
-    filtering, and attribute filtering. GeoParquet is always emitted in
-    EPSG:4326 (OGC:CRS84). PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).
+    FlatGeobuf, PMTiles, KML, and KMZ formats. Optional CRS reprojection,
+    spatial filtering, and attribute filtering. GeoParquet, KML and KMZ are
+    always emitted in EPSG:4326 (OGC:CRS84), and GeoJSON is unless
+    ``target_crs`` names another CRS; KML styling is not exported. PMTiles renders zooms 0..N where N is
+    extent-budgeted (ceiling 14).
 
     Args:
         dataset_id (UUID):
@@ -266,6 +288,10 @@ async def asyncio_detailed(
         target_crs (None | str | Unset): Target CRS, e.g. EPSG:3857
         bbox (None | str | Unset): Bounding box: minx,miny,maxx,maxy (WGS84)
         where (None | str | Unset): Attribute filter expression, e.g. pop > 1000
+        xy (bool | Unset): CSV only: add WGS 84 longitude and latitude columns after the geometry,
+            filled for a point or a one-point multipoint and empty otherwise. Ignored for other
+            formats, for layers that are not point or multipoint, and for a dataset that already has a
+            longitude or latitude column. Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -281,6 +307,7 @@ async def asyncio_detailed(
         target_crs=target_crs,
         bbox=bbox,
         where=where,
+        xy=xy,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -296,15 +323,18 @@ async def asyncio(
     target_crs: None | str | Unset = UNSET,
     bbox: None | str | Unset = UNSET,
     where: None | str | Unset = UNSET,
+    xy: bool | Unset = False,
 ) -> Any | File | ProblemDetail | None:
     """Export a dataset
 
      Export a dataset as a downloadable file.
 
     Supports GeoPackage, GeoJSON, Shapefile (zipped), CSV, GeoParquet,
-    FlatGeobuf, and PMTiles formats. Optional CRS reprojection, spatial
-    filtering, and attribute filtering. GeoParquet is always emitted in
-    EPSG:4326 (OGC:CRS84). PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).
+    FlatGeobuf, PMTiles, KML, and KMZ formats. Optional CRS reprojection,
+    spatial filtering, and attribute filtering. GeoParquet, KML and KMZ are
+    always emitted in EPSG:4326 (OGC:CRS84), and GeoJSON is unless
+    ``target_crs`` names another CRS; KML styling is not exported. PMTiles renders zooms 0..N where N is
+    extent-budgeted (ceiling 14).
 
     Args:
         dataset_id (UUID):
@@ -312,6 +342,10 @@ async def asyncio(
         target_crs (None | str | Unset): Target CRS, e.g. EPSG:3857
         bbox (None | str | Unset): Bounding box: minx,miny,maxx,maxy (WGS84)
         where (None | str | Unset): Attribute filter expression, e.g. pop > 1000
+        xy (bool | Unset): CSV only: add WGS 84 longitude and latitude columns after the geometry,
+            filled for a point or a one-point multipoint and empty otherwise. Ignored for other
+            formats, for layers that are not point or multipoint, and for a dataset that already has a
+            longitude or latitude column. Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -329,5 +363,6 @@ async def asyncio(
             target_crs=target_crs,
             bbox=bbox,
             where=where,
+            xy=xy,
         )
     ).parsed

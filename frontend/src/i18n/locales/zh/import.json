@@ -6,7 +6,8 @@
     "url": "文件 URL",
     "register": "注册数据表",
     "service": "服务 URL",
-    "stac": "STAC 目录"
+    "stac": "STAC 目录",
+    "database": "数据库"
   },
   "vrt": {
     "pageTitle": "创建虚拟栅格",
@@ -108,6 +109,13 @@
       "dropped_other": "{{count}} 个要素完全失去了几何",
       "clipped_one": "{{count}} 个要素在边界处被裁剪",
       "clipped_other": "{{count}} 个要素在边界处被裁剪"
+    },
+    "zmDropped": {
+      "title": "未保留 Z 或 M 值",
+      "description": "GeoLens 未保留这些要素的 Z 或 M 值。X 和 Y 保持不变。以下情况会导致这一结果：数据源中的几何有的带 Z 或 M 值、有的不带；其中的曲线在转换为线时无法保留 Z 或 M 值（圆弧和复合曲线会丢失 M，曲线多边形会丢失 Z 和 M）；或带 M 值的要素超出了 Web Mercator 的纬度上限 ±85.06°，其 M 值会被丢弃。若要保留这些值，请让所有几何使用相同的维度，将这些曲线存储为线，并在数据源中将带 M 值的数据裁剪到该上限以内。该数量是在复制前后从数据源统计的，因此可能包含导入期间写入的行。",
+      "features_one": "{{count}} 个要素丢失了 Z 或 M 值",
+      "features_many": "{{count}} 个要素丢失了 Z 或 M 值",
+      "features_other": "{{count}} 个要素丢失了 Z 或 M 值"
     },
     "archiveFailed": {
       "title": "原始文件归档失败",
@@ -388,7 +396,10 @@
     "completePointCloudDesc": "在数据集的“访问”标签页获取 COPC 文件网址。",
     "completeDesc": "已完成的数据集可在目录中查看。",
     "pointcloudLabel": "COPC 点云",
-    "pointcloudDesc": "供外部 COPC 客户端使用；没有内置地图预览。"
+    "pointcloudDesc": "供外部 COPC 客户端使用；没有内置地图预览。",
+    "databaseHint": "从数据库导入",
+    "databaseDesc": "从管理员已连接的数据库中选择空间表或视图。GeoLens 会将其复制到目录中，用于切片和查询。",
+    "databaseNote": "只读访问 · 刷新会重新复制该表"
   },
   "register": {
     "discovering": "正在发现表...",
@@ -418,6 +429,31 @@
     "successToast_other": "{{count}} 张表注册成功",
     "registerFailed": "表注册失败",
     "internalFailure": "注册失败的原因服务器无法安全报告。请让运维人员检查服务器日志。",
+    "failure": {
+      "source_table_name_invalid": "“{{table}}”不是有效的表名。只能使用小写字母、数字和下划线。",
+      "source_table_staging": "“{{table}}”是导入的暂存表。它只属于一次导入尝试，该尝试结束时会被删除，因此注册在它上面的数据集会丢失全部行。如果想保留，请先重命名该表。",
+      "source_table_previous_version": "“{{table}}”的名称与某个数据集保留的上一版本相同。请为该表改一个新名称，然后重新注册。",
+      "source_table_analysis_output": "“{{table}}”已为某个分析作业保留，不能手动注册。",
+      "source_table_missing": "data 模式中不存在“{{table}}”，或数据库用户看不到它。",
+      "source_matview_unpopulated": "无法注册“{{table}}”。它是尚未填充的物化视图，没有可读取的行。请先对其执行 REFRESH MATERIALIZED VIEW，然后再注册。",
+      "source_table_registered": "“{{table}}”已注册为数据集。",
+      "source_table_name_retired": "“{{table}}”使用了已删除数据集的名称，无法注册。请重命名该表后重新注册。",
+      "source_geometry_misnamed": "“{{table}}”的几何存放在名称不是 geom 的列中，而 GeoLens 从 geom 列读取几何。请重命名该列，或使用 -lco GEOMETRY_NAME=geom 重新导出该表。",
+      "source_srid_undeclared": "无法注册“{{table}}”。其 geom 列没有声明 SRID，GeoLens 无法确定坐标所在位置。请先设置 SRID（例如使用 UpdateGeometrySRID），然后再注册。",
+      "source_view_geom_4326_missing": "无法注册“{{table}}”。视图、物化视图或外部表必须自行选出 geom_4326 列，因为 GeoLens 只能向表中添加该列。",
+      "source_view_gid_missing": "无法注册“{{table}}”。GeoLens 通过名为 gid 的列识别要素，且只能向表中添加该列。请让它选出一个整数 gid，每个值对应一行且不会改变（例如其基表的主键），然后再注册。",
+      "source_view_gid_unusable": "无法注册“{{table}}”。GeoLens 通过名为 gid 的列识别要素，在视图、物化视图或外部表中该列必须是整数。请让它选出一个整数 gid，每个值对应一行且不会改变，然后再注册。",
+      "source_gid_unusable": "无法注册“{{table}}”。GeoLens 通过名为 gid 的列识别要素：它必须是 NOT NULL 且唯一的整数（例如主键），并且没有其他表继承该表。请添加或修正 gid 列，或将 GeoLens 无法使用的同名列改名以便其添加自己的列，然后再注册该表。",
+      "source_gid_repeated": "无法注册“{{table}}”。其中有些行共用同一个 gid 或没有 gid，因此 GeoLens 会把一个要素显示成另一个。请为每一行提供一个属于它自己且不会改变的 gid（例如其基表的主键），然后再注册。",
+      "source_prepare_failed": "GeoLens 无法为注册准备“{{table}}”。服务器报告：",
+      "source_geom_4326_curved": "无法注册“{{table}}”。其 geom_4326 列包含曲线几何，会破坏切片、要素读取和分析。请让该列变为线性（例如使用 ST_CurveToLine），然后再注册。",
+      "source_view_srid_undeclared": "无法注册“{{table}}”。其 geom 列没有声明 SRID，GeoLens 无法确定坐标所在位置。请在 SELECT 中转换该列（例如 geom::geometry(Point, 4326)），然后再注册。"
+    },
+    "kind": {
+      "view": "视图",
+      "materializedView": "物化视图",
+      "foreignTable": "外部表"
+    },
     "refusal": {
       "source_srid_undeclared": "其 geom 列未声明 SRID，GeoLens 无法确定其坐标所在的位置。请先设置 SRID（例如使用 UpdateGeometrySRID），然后再注册该表。",
       "source_gid_unusable": "GeoLens 通过名为 gid 的列来识别要素：该列必须是 NOT NULL 且唯一的整数（例如主键），并且所在的表没有被其他表继承。此表不满足该条件。请添加或修正 gid 列，或将无法使用的 gid 列重命名以便 GeoLens 添加自己的 gid 列，然后再注册该表。"
@@ -479,6 +515,7 @@
     "crsPlaceholderDetected": "留空以使用检测到的 CRS（{{crs}}）",
     "crsPlaceholderEmpty": "EPSG 代码",
     "crsHelpText": "覆盖检测到的 CRS（EPSG 代码）。留空以使用检测到的值。",
+    "crsUnresolved": "此文件声明了 GeoLens 无法解析为 EPSG 代码的 CRS。请输入其坐标所用的 EPSG 代码，否则导入会失败。",
     "temporalStartLabel": "开始日期",
     "temporalEndLabel": "结束日期",
     "temporalHelpText": "此数据集的日期范围。用于时间搜索。",
@@ -562,6 +599,7 @@
     "rasterSummary": "{{bands}} · {{width}}×{{height}} · {{crs}}",
     "vectorSummary": "{{geometryType}} · {{features}} · {{crs}}",
     "noCrs": "无 CRS",
+    "pointFromColumns": "点（来自列）",
     "actionSummary": "{{files}} · {{vectors}} · {{rasters}} · {{tables}}",
     "actionHint": "默认导入：每个文件 → 目录中的新数据集。",
     "actionHintMultiLayer": "默认导入：每个文件 → 目录中的新数据集。多图层文件仅导入所选图层，除非您导入全部图层。",
@@ -673,5 +711,31 @@
     "crs": "坐标参考系",
     "pointFormat": "点格式",
     "size": "大小"
-  }
+  },
+  "database": {
+    "loadingConnections": "正在加载数据库连接…",
+    "connection": "连接",
+    "loadingTables": "正在列出空间表…",
+    "listFailed": "无法列出此连接的表。",
+    "retry": "重试",
+    "noTables": "在 {{database}} 中未找到空间表或视图。",
+    "filterLabel": "筛选表",
+    "filterPlaceholder": "模式.表",
+    "tablesLegend": "{{database}} 中的空间表",
+    "view": "视图",
+    "table": "表",
+    "noSrid": "无 SRID",
+    "noMatches": "没有符合筛选条件的表。",
+    "truncated": "仅列出前 {{limit}} 个空间列，因此可能缺少某些表。",
+    "srsNeeded": "此表没有自己的 SRID。请在下一步输入其坐标所用的 EPSG 代码。",
+    "continue": "继续",
+    "back": "返回表列表",
+    "reviewing": "正在从 {{connection}} 导入 {{table}}",
+    "importFailed": "无法开始导入。",
+    "crsHint": "此表没有 SRID。请输入其坐标所用的 EPSG 代码。",
+    "alreadyImported": "已导入：“{{title}}”",
+    "notImportable": "此名称包含 GeoLens 无法导入的字符。"
+  },
+  "capabilitiesFailed": "无法检查可用的数据库连接，因此可能缺少“数据库”来源。",
+  "capabilitiesRetry": "重试"
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from 'react';
+import type { PaddingOptions } from 'maplibre-gl';
 import { useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router';
 import { ChevronLeft, ChevronRight, Pencil } from 'lucide-react';
@@ -66,11 +67,15 @@ interface PanelProps extends Omit<StoryReaderProps, 'settings' | 'chromeless'> {
   bare?: boolean;
   /** Height of the docked Map data panel a floating panel must end above. */
   clearance?: number;
+  /** The navigation bar above shows the story title. */
+  titleInNav?: boolean;
 }
 
 interface ScrollPanelHandle {
   /** Scrolls so the chapter is the one the reader is on. */
   scrollToChapter(index: number): void;
+  /** The scrolling panel, for measuring how much map it covers. */
+  element(): HTMLElement | null;
 }
 
 // Floating panels sit clear of the map's layers button at the top left and its
@@ -93,6 +98,21 @@ function openLinkOutsideFrame(event: MouseEvent<HTMLElement>) {
   if (!(link instanceof HTMLAnchorElement) || link.getAttribute('href')!.startsWith('#')) return;
   event.preventDefault();
   window.open(link.href, '_blank', 'noopener,noreferrer');
+}
+
+// Space kept between a floating panel and the scene's centre area.
+const PANEL_GAP_PX = 16;
+const NO_PADDING: PaddingOptions = { top: 0, bottom: 0, left: 0, right: 0 };
+
+/** The side padding that centres a scene in the map a floating panel leaves free. */
+function panelPadding(panel: DOMRect, map: DOMRect): PaddingOptions {
+  if (panel.width === 0 || map.width === 0) return NO_PADDING;
+  // A centred panel leaves both sides the same, so it asks for none.
+  if (Math.abs(panel.left + panel.width / 2 - (map.left + map.width / 2)) < 1) return NO_PADDING;
+  const onLeft = panel.left + panel.width / 2 < map.left + map.width / 2;
+  return onLeft
+    ? { ...NO_PADDING, left: Math.round(panel.right - map.left + PANEL_GAP_PX) }
+    : { ...NO_PADDING, right: Math.round(map.right - panel.left + PANEL_GAP_PX) };
 }
 
 function isTextless(chapter: StoryChapter): boolean {
@@ -161,6 +181,29 @@ export function StoryReader({
 
   const bare = floating !== undefined && isTextless(chapter);
   const [dataPanelHeight, setDataPanelHeight] = useState(0);
+  const mapArea = useRef<HTMLDivElement>(null);
+  const [measured, setMeasured] = useState(NO_PADDING);
+  // Measured, not derived from rem widths: the panel's width changes at lg and its max-width caps it.
+  useLayoutEffect(() => {
+    const panel = floating ? scroller.current?.element() : null;
+    const area = mapArea.current;
+    if (!panel || !area) {
+      setMeasured(NO_PADDING);
+      return;
+    }
+    const measure = () => {
+      const next = panelPadding(panel.getBoundingClientRect(), area.getBoundingClientRect());
+      setMeasured((prev) => (prev.left === next.left && prev.right === next.right ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(panel);
+    observer.observe(area);
+    return () => observer.disconnect();
+  }, [floating, textOnly]);
+  // A textless chapter hides the panel, so its scene fills the map.
+  const padding = bare ? NO_PADDING : measured;
   const selectChapter = (index: number) => {
     changeChapter(index);
     scroller.current?.scrollToChapter(index);
@@ -178,6 +221,7 @@ export function StoryReader({
     active,
     onActiveChange: changeChapter,
     textOnly,
+    titleInNav: !!settings?.navigation,
   };
   return (
     <div
@@ -215,6 +259,7 @@ export function StoryReader({
         )}
         {!textOnly && (
           <div
+            ref={mapArea}
             className={cn(
               floating ? 'absolute inset-0' : 'relative h-[45vh] shrink-0 md:h-auto md:min-w-0 md:flex-1',
             )}
@@ -226,6 +271,7 @@ export function StoryReader({
               legendSide={floating === 'left' ? 'end' : undefined}
               panel={floating}
               defaultTransition={settings?.transition}
+              padding={floating ? padding : undefined}
               onDataPanelHeightChange={floating ? setDataPanelHeight : undefined}
             />
           </div>
@@ -253,7 +299,6 @@ function StoryHeader({
   headerActions?: ReactNode;
   logoUrl?: string;
 }) {
-  const { t } = useTranslation('stories');
   return (
     <header className="space-y-2">
       {logoUrl && (
@@ -272,22 +317,28 @@ function StoryHeader({
       )}
       <div className="flex items-start justify-between gap-2">
         <h1 className="text-2xl font-semibold text-foreground">{title}</h1>
-        {(headerActions || editHref) && (
-          <div className="flex shrink-0 gap-2">
-            {headerActions}
-            {editHref && (
-              <Button asChild variant="outline" size="sm">
-                <Link to={editHref}>
-                  <Pencil className="h-4 w-4" aria-hidden="true" />
-                  {t('reader.edit')}
-                </Link>
-              </Button>
-            )}
-          </div>
-        )}
+        <StoryActions editHref={editHref} headerActions={headerActions} />
       </div>
       {summary && <p className="text-sm text-muted-foreground">{summary}</p>}
     </header>
+  );
+}
+
+function StoryActions({ editHref, headerActions }: { editHref?: string; headerActions?: ReactNode }) {
+  const { t } = useTranslation('stories');
+  if (!headerActions && !editHref) return null;
+  return (
+    <div className="flex shrink-0 gap-2">
+      {headerActions}
+      {editHref && (
+        <Button asChild variant="outline" size="sm">
+          <Link to={editHref}>
+            <Pencil className="h-4 w-4" aria-hidden="true" />
+            {t('reader.edit')}
+          </Link>
+        </Button>
+      )}
+    </div>
   );
 }
 
@@ -330,7 +381,7 @@ function StoryScrollPanel({
     panel.scrollTo?.({ top: Math.max(0, top), behavior: 'instant' });
     jumpedTo.current = panel.scrollTop;
   }, []);
-  useImperativeHandle(ref, () => ({ scrollToChapter }), [scrollToChapter]);
+  useImperativeHandle(ref, () => ({ scrollToChapter, element: () => panelRef.current }), [scrollToChapter]);
 
   // A change of the panel's height (the Map data panel docking, a resize) moves
   // the activation line; scrolling by the same amount keeps the text that was on
@@ -447,6 +498,7 @@ function StoryStepper({
   active,
   onActiveChange,
   textOnly,
+  titleInNav,
 }: PanelProps) {
   const { t } = useTranslation('stories');
   const contentRef = useRef<HTMLDivElement>(null);
@@ -461,6 +513,9 @@ function StoryStepper({
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+    // A focused box that scrolls sideways, such as a wide code block, keeps its arrow keys.
+    const target = event.target;
+    if (target instanceof HTMLElement && target !== event.currentTarget && target.scrollWidth > target.clientWidth) return;
     event.preventDefault();
     onActiveChange(event.key === 'ArrowRight' ? active + 1 : active - 1);
   }
@@ -481,19 +536,27 @@ function StoryStepper({
         aria-labelledby={chapterHeadingId(chapter)}
         className="relative min-h-0 flex-1 space-y-4 overflow-y-auto p-4 focus-visible:outline-2 focus-visible:outline-ring"
       >
-        <StoryHeader
-          storyId={storyId}
-          coverAssetId={isFirst ? coverAssetId : null}
-          title={title}
-          summary={isFirst ? summary : null}
-          editHref={editHref}
-          headerActions={headerActions}
-          logoUrl={readerLogoUrl(readerTheme)}
-        />
+        {/* Later chapters leave the sheet to the text: a one-line title unless the navigation bar
+            shows it. The actions stay beside the chapter count on every chapter, so a focused one
+            keeps focus when the arrow keys change chapter. */}
+        {isFirst ? (
+          <StoryHeader
+            storyId={storyId}
+            coverAssetId={coverAssetId}
+            title={title}
+            summary={summary}
+            logoUrl={readerLogoUrl(readerTheme)}
+          />
+        ) : (
+          <h1 className={titleInNav ? 'sr-only' : 'truncate text-sm font-semibold text-foreground'}>{title}</h1>
+        )}
         <div className="space-y-3">
-          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            {t('reader.chapterOf', { index: active + 1, total: chapters.length })}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+              {t('reader.chapterOf', { index: active + 1, total: chapters.length })}
+            </p>
+            <StoryActions editHref={editHref} headerActions={headerActions} />
+          </div>
           <StoryChapterBody storyId={storyId} chapter={chapter} index={active} />
         </div>
       </div>

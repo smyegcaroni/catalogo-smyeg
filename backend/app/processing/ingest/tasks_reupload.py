@@ -7,29 +7,51 @@ from functools import partial, wraps
 
 import structlog
 from sqlalchemy import exists, select, text, update
+from sqlalchemy.orm import joinedload
 
 from app.core.db.tenant_session import tenant_task
-from app.core.failure_reason import FixedReason
-from app.core.upload_errors import geometry_loss_refusal
+from app.core.failure_reason import FixedReason, failure_code, redact_failure_reason
+from app.core import geometry_build_errors
+from app.core.upload_errors import (
+    REGISTERED_TABLE_REUPLOAD_MESSAGE,
+    geometry_loss_refusal,
+)
 from app.core.url_redaction import scrub_secret_from_exception
 from app.platform.catalog_locks import (
     CATALOG_LOCK_CONFLICT_CODE,
     CatalogLockConflict,
 )
 from app.platform.dataset_origin import (
+    KEEP,
     BoundPointer,
+    SourceBinding,
     bound_pointer,
     classify_origin,
     clear_source_probe_state,
+    operator_owns_live_relation,
+    restamp,
     service_layer_identity,
     still_bound,
+)
+from app.platform.source_geometry_columns import (
+    GeometrySelection,
+    build_srid,
+    columns_to_build,
+    geometry_selection,
+    recorded_geometry_selection,
 )
 from app.processing.raster.cog import sha256_file
 
 from app.platform.jobs.models import owned_presigned_staging_key
 from app.processing.ingest.uploaded_source import UploadedSource
 from app.platform.refresh import verification as refresh_policy
+from app.platform.source_copies import (
+    rebound_copy,
+    second_copy_reason,
+    service_identity,
+)
 from app.platform.refresh.credentials import resolve_worker_credential
+from app.platform.service_items import SERVICE_AUTH_REFUSED_CODE
 from app.platform.refresh.service import (
     drift_status_from_diff,
     record_refresh_blocked,
@@ -55,11 +77,11 @@ from app.processing.ingest.tasks_common import (
     _append_mercator_clip_warning,
     _bind_task_log_context,
     _current_tenant_schema,
+    _detect_and_override_geometry,
     _install_reupload_table,
     _run_service_import_with_wfs_fallback,
     _write_reupload_catalog,
-    apply_manifest_publication,
-    apply_manifest_record_metadata,
+    apply_manifest_replacement,
     purge_token_on_failure,
     resolve_service_type,
     task_app,
@@ -163,7 +185,8 @@ async def _detect_reupload_crs(
     original_filename: str | None = None,
     record_type: str | None,
     dataset_geometry_type: str | None,
-) -> tuple[dict, int]:
+    recorded: GeometrySelection | None = None,
+) -> tuple[dict, int, GeometrySelection | None]:
     """Detect CRS/geometry for a reupload file and resolve the effective SRID.
 
     ``layer_name`` targets the user-chosen layer in a multi-layer GPKG rather
@@ -174,10 +197,14 @@ async def _detect_reupload_crs(
     the preview door's geometry-loss refusal, for a client that skipped the
     preview. ``record_type`` is the dataset's current one.
 
-    Returns (ogrinfo result dict, effective_srid).
+    ``recorded`` is the selection the dataset's geometry was built from. The
+    file builds its geometry the same way, in the recorded CRS unless the
+    commit overrides it, and is refused naming any column it lacks.
+
+    Returns (ogrinfo result dict, effective_srid, the selection to build from).
     """
     from app.processing.ingest.ogr import MissingCrsError, run_ogrinfo
-    from app.processing.ingest.tasks_common import check_missing_crs
+    from app.core.missing_crs import check_missing_crs
 
     info = await run_ogrinfo(
         file_path, layer_name=layer_name, original_filename=original_filename
@@ -186,11 +213,25 @@ async def _detect_reupload_crs(
     geometry_type = info.get("geometry_type")
     srid_override = user_metadata.get("srid_override")
 
+    build, missing = columns_to_build(
+        recorded,
+        source_geometry_type=geometry_type,
+        source_columns=info.get("columns") or (),
+        driver=info.get("driver"),
+    )
+    if missing:
+        raise geometry_build_errors.columns_missing(missing)
+    if build is not None:
+        effective_srid = build_srid(build, srid_override=srid_override, detected=srid)
+        return info, effective_srid, GeometrySelection(build.columns, effective_srid)
+
     missing_crs = check_missing_crs(
         file_path=file_path,
         has_geometry=geometry_type is not None,
         detected_srid=srid,
         srid_override=srid_override,
+        crs_unresolved=bool(info.get("crs_unresolved")),
+        driver=info.get("driver"),
     )
     if missing_crs:
         raise MissingCrsError(missing_crs)
@@ -206,7 +247,7 @@ async def _detect_reupload_crs(
         if srid_override is not None
         else (srid if srid is not None else 4326)
     )
-    return info, effective_srid
+    return info, effective_srid, None
 
 
 async def _hold_live_table(session, dataset, *, schema: str) -> None:
@@ -244,6 +285,8 @@ async def _hold_live_table(session, dataset, *, schema: str) -> None:
             "n_dims",
             "current_version",
             "data_revision",
+            "origin_ref",
+            "source_format",
         ],
     )
 
@@ -377,16 +420,12 @@ async def _live_content_digest(
 
 
 async def _table_row_count(table_name: str, *, schema: str) -> int | None:
-    """The table's row count, read on a connection of its own; None when unreadable."""
-    from app.core.db import async_session
-    from app.processing.ingest.metadata import _qtable
+    """A staging table's row count, read on a connection of its own after
+    granting the tenant reader; None when unreadable."""
+    from app.processing.ingest.ogr import staged_row_count
 
     try:
-        async with async_session() as session:
-            return await session.scalar(
-                # codeql[py/sql-injection] identifiers validated by _qtable (metadata_sql.py)
-                text(f"SELECT count(*) FROM {_qtable(table_name, schema=schema)}")
-            )
+        return await staged_row_count(table_name, schema)
     except Exception:  # broad: an unread count only means the replacement publishes
         structlog.get_logger().warning(
             "reupload_row_count_failed", table=table_name, exc_info=True
@@ -409,6 +448,11 @@ class _LiveComparison:
     @property
     def unchanged(self) -> bool:
         return bool(self.verification and self.verification.get("data_unchanged"))
+
+    @property
+    def keeps_relation(self) -> bool:
+        # An unchanged run installs nothing, so the live relation keeps its flag.
+        return self.unchanged
 
     async def _digest_staged(self, session, *, has_geometry: bool) -> None:
         """Digest the staged table in a savepoint; on an error nothing is compared."""
@@ -528,6 +572,48 @@ async def _staged_input_needed_elsewhere(job_id: str, file_path: str) -> bool:
         return True
 
 
+_REGISTERED_TABLE_REUPLOAD = FixedReason(
+    REGISTERED_TABLE_REUPLOAD_MESSAGE, code="registered_table_reupload_unsupported"
+)
+_REGISTERED_TABLE_REFUSAL = Failure(
+    _REGISTERED_TABLE_REUPLOAD.code,
+    reason=_REGISTERED_TABLE_REUPLOAD,
+    refused=True,
+    expected=True,
+)
+
+
+class RegisteredTableReplaceRefused(Exception):
+    """A replacement reached a dataset whose live table the operator owns."""
+
+
+async def _refuse_operator_relation(session, dataset) -> None:
+    if await operator_owns_live_relation(
+        session, dataset, schema=_current_tenant_schema()
+    ):
+        raise RegisteredTableReplaceRefused
+
+
+async def _refuse_operator_relation_before_fetch(dataset_id) -> None:
+    """Refuse before anything is downloaded or staged.
+
+    For a job a door admitted before the doors refused a registered table,
+    and for a manifest replacement, which skips them.
+    """
+    from app.core.db import async_session
+    from app.platform.extensions import get_processing_port
+
+    Dataset = get_processing_port().get_dataset_orm_class()
+    async with async_session() as session:
+        dataset = await session.scalar(
+            select(Dataset)
+            .options(joinedload(Dataset.record))
+            .where(Dataset.id == dataset_id)
+        )
+        if dataset is not None:
+            await _refuse_operator_relation(session, dataset)
+
+
 class _FileReupload(_LiveComparison):
     """A browser upload's bytes, loaded by ogr2ogr into this attempt's table."""
 
@@ -547,6 +633,7 @@ class _FileReupload(_LiveComparison):
         self.verification: dict | None = None
         # Kept while a person can still accept this upload's blocked run.
         self.held = False
+        self.live_selection: GeometrySelection | None = None
 
     def prepare(self, job, dataset, staging_table: str) -> None:
         # Read off the row, not the local `file_path` a download rebinds.
@@ -581,6 +668,9 @@ class _FileReupload(_LiveComparison):
         self.accepted_version = self.user_metadata.get("accepted_dataset_version")
         self.prior_record_type = dataset.record.record_type
         self.prior_geometry_type = dataset.geometry_type
+        self.dataset_id = dataset.id
+        self.prior_version = dataset.current_version
+        self.prior_origin_ref = dict(dataset.origin_ref or {})
         # The user-chosen layer of a multi-layer file.
         self.layer_name = job.source_layer
 
@@ -589,6 +679,7 @@ class _FileReupload(_LiveComparison):
         from app.processing.ingest.ogr import build_pg_conn_str, run_ogr2ogr
         from app.processing.ingest.service import resolve_file_path
 
+        await _refuse_operator_relation_before_fetch(self.dataset_id)
         self.file_path = await resolve_file_path(self.file_path, self.job_id)
         async with async_session() as session:
             try:
@@ -600,15 +691,26 @@ class _FileReupload(_LiveComparison):
             except ValueError:
                 self.refused = True
                 raise
+            self.live_selection = recorded = await recorded_geometry_selection(
+                session,
+                dataset_id=self.dataset_id,
+                current_version=self.prior_version,
+                ref=self.prior_origin_ref,
+            )
 
         # Effective SRID: override > detected > 4326.
-        self.info, self.effective_srid = await _detect_reupload_crs(
+        (
+            self.info,
+            self.effective_srid,
+            self.geometry_build,
+        ) = await _detect_reupload_crs(
             self.file_path,
             self.layer_name,
             self.user_metadata,
             original_filename=self.source_filename,
             record_type=self.prior_record_type,
             dataset_geometry_type=self.prior_geometry_type,
+            recorded=recorded,
         )
         self.layer_name = layer_to_load(self.info, self.layer_name)
         self.srid = self.info.get("srid")
@@ -617,7 +719,11 @@ class _FileReupload(_LiveComparison):
             self.staging_table,
             build_pg_conn_str(),
             source_srid=self.srid,
-            geometry_type=self.info.get("geometry_type"),
+            # Built from the recorded columns: loaded without any geometry
+            # GDAL detects on its own.
+            geometry_type=None
+            if self.geometry_build is not None
+            else self.info.get("geometry_type"),
             layer_name=self.layer_name,
             schema=_current_tenant_schema(),
             effective_srid=self.effective_srid,
@@ -688,10 +794,21 @@ class _FileReupload(_LiveComparison):
                     collisions=dbf_collisions,
                 )
 
+        has_geometry = self.info.get("geometry_type") is not None
+        if self.geometry_build is not None:
+            await _detect_and_override_geometry(
+                session,
+                table_name=self.staging_table,
+                user_metadata=self.geometry_build.columns,
+                effective_srid=self.effective_srid,
+                renamed_columns=reserved_renames,
+            )
+            has_geometry = True
+
         staging_result = await _run_staging_pipeline(
             session,
             table_name=self.staging_table,
-            has_geometry=self.info.get("geometry_type") is not None,
+            has_geometry=has_geometry,
             effective_srid=self.effective_srid,
             source_columns=source_columns_for(self.info, self.layer_name),
         )
@@ -716,6 +833,9 @@ class _FileReupload(_LiveComparison):
     async def _verify(self, session, dataset) -> Verdict:
         schema = _current_tenant_schema()
         await _hold_live_table(session, dataset, schema=schema)
+        # Asked again of the row the hold re-read: a restore since the fetch
+        # may have put the operator's table back.
+        await _refuse_operator_relation(session, dataset)
         self.live_geometry_types = await _held_live_geometry_types(
             session, dataset, self.live_scan, schema=schema
         )
@@ -760,7 +880,8 @@ class _FileReupload(_LiveComparison):
             data_revision=dataset.data_revision,
         )
         # What an acceptance of this run must still find live.
-        self.verification["live_version"] = dataset.current_version
+        held = refresh_policy.held_version_key(self.user_metadata)
+        self.verification[held] = dataset.current_version
         if self.verification["decision"] == "allowed":
             if self.compares_live:
                 await self._compare_live(session, dataset)
@@ -807,6 +928,7 @@ class _FileReupload(_LiveComparison):
                 contacted_origin=False,
                 reaps_staged_upload=True,
             )
+            self._record_unchanged_selection(dataset)
             await self._apply_manifest(session, dataset)
             return published
         version, schema_diff = await _write_reupload_catalog(
@@ -820,7 +942,11 @@ class _FileReupload(_LiveComparison):
             file_hash=self.file_hash,
             # The new bytes came from a file, so the binding says upload, even
             # when the dataset was a registered table or service.
-            origin_ref={"filename": self.source_filename, "file_hash": self.file_hash},
+            origin_ref={
+                "filename": self.source_filename,
+                "file_hash": self.file_hash,
+                **self._geometry_fields(),
+            },
             field_labels={},
         )
         await self._apply_manifest(session, dataset)
@@ -839,14 +965,39 @@ class _FileReupload(_LiveComparison):
             ),
         )
 
-    async def _apply_manifest(self, session, dataset) -> None:
-        # A manifest re-apply lands here carrying the manifest's current
-        # attribution, which replaces the old credit.
-        await apply_manifest_record_metadata(
-            session, dataset.record, self.user_metadata
+    def _geometry_fields(self) -> dict:
+        return {} if self.geometry_build is None else self.geometry_build.fields()
+
+    def _record_unchanged_selection(self, dataset) -> None:
+        """Record on the binding the selection the unchanged live data was built from.
+
+        A dataset imported before bindings recorded one otherwise has it only
+        on its import job, which retention can drop once this run's job is
+        the newer one.
+        """
+        ref = dataset.origin_ref or {}
+        live = self.live_selection
+        if (
+            live is None
+            or ref.get("kind") != "upload"
+            or geometry_selection(ref) == live
+        ):
+            return
+        fields = {key: value for key, value in ref.items() if key != "kind"}
+        restamp(
+            dataset,
+            SourceBinding.from_ref(dataset.source_format, {**fields, **live.fields()}),
+            contacted_at=dataset.last_checked_at,
+            refreshed_at=KEEP,
         )
-        await apply_manifest_publication(
-            session, dataset, self.user_metadata, actor_id=uuid.UUID(self.user_id)
+
+    async def _apply_manifest(self, session, dataset) -> None:
+        await apply_manifest_replacement(
+            session,
+            dataset,
+            job_id=self.job_id,
+            user_id=self.user_id,
+            user_metadata=self.user_metadata,
         )
 
     def classify(self, exc: BaseException) -> Failure:
@@ -854,6 +1005,8 @@ class _FileReupload(_LiveComparison):
 
         if self.refused:
             return Failure("validation_failed", refused=True)
+        if isinstance(exc, RegisteredTableReplaceRefused):
+            return _REGISTERED_TABLE_REFUSAL
         if isinstance(exc, MissingCrsError):
             # Its own code: check_missing_crs's text ends with the SRID override
             # remedy, which the vector gate's missing_crs sentence lacks.
@@ -861,6 +1014,8 @@ class _FileReupload(_LiveComparison):
                 "missing_crs_reupload",
                 reason=FixedReason(str(exc), code="missing_crs_reupload"),
             )
+        if isinstance(exc, geometry_build_errors.GeometryBuildError):
+            return Failure(exc.reason.code, reason=exc.reason)
         return Failure(_file_refresh_error_code(exc))
 
     async def release(
@@ -935,6 +1090,20 @@ reupload_verified_file = task_app.task(
     name="app.ingest.tasks.reupload_verified_file",
 )
 
+# A manifest version 2 replacement is queued under its own name for rolling
+# upgrades: an earlier worker would apply the visibility and status its job
+# stored without judging them again against the record as it is then. A
+# kwarg can't fence that worker off (the signature ends in **kwargs), but
+# the name can: it raises TaskNotFound and nothing runs. The stale sweep then
+# fails the job and its run, which gives a consumed acceptance back, and the
+# caller applies again once the roll finishes.
+reupload_manifest_v2_file = task_app.task(
+    reupload_file.func,
+    queue="ingest",
+    retry=0,
+    name="app.ingest.tasks.reupload_manifest_v2_file",
+)
+
 
 def _file_refresh_error_code(exc: BaseException) -> str:
     """Map a file-reupload failure onto its run ``error_code``.
@@ -992,7 +1161,7 @@ async def _fetch_service_layer_with_paging_guard(
     from app.platform.security import make_safe_client
     from app.processing.ingest import tasks_vector as _tv
     from app.processing.ingest.ogr import run_ogr2ogr_service
-    from app.processing.ingest.tasks_common import run_paged_arcgis_service_fetch
+    from app.processing.ingest.tasks_arcgis import run_paged_arcgis_service_fetch
 
     port = get_processing_port()
     page_size = _tv._ARCGIS_SERVICE_IMPORT_CHUNK_SIZE
@@ -1090,7 +1259,7 @@ async def _fetch_service_layer_with_paging_guard(
         order_field=pagination_order_field,
         return_z=return_z,
     )
-    await run_ogr2ogr_service(
+    stated_total = await run_ogr2ogr_service(
         gdal_source,
         layer_arg,
         staging_table,
@@ -1101,6 +1270,8 @@ async def _fetch_service_layer_with_paging_guard(
         on_spawn=on_spawn,
         keep_z=return_z,
     )
+    if service_type != "arcgis_featureserver":
+        feature_count = stated_total
     return feature_count, id_plan, pagination_order_field
 
 
@@ -1120,7 +1291,7 @@ async def _arcgis_id_coverage_evidence(
 
     from app.platform.extensions import get_processing_port
     from app.platform.security import make_safe_client
-    from app.processing.ingest.tasks_common import verify_arcgis_staged_oid_coverage
+    from app.processing.ingest.tasks_arcgis import verify_arcgis_staged_oid_coverage
 
     coverage = await verify_arcgis_staged_oid_coverage(
         session,
@@ -1224,9 +1395,11 @@ def _service_refresh_error_code(exc: BaseException) -> str:
         return "credential_store_unavailable"
     if isinstance(exc, RefreshPublicationFenceError):
         return exc.code
-    if getattr(exc, "code", None) in (498, 499):
+    if getattr(exc, "code", None) in (498, 499, SERVICE_AUTH_REFUSED_CODE):
         return "credential_expired"
-    return "service_refresh_failed"
+    # Every FixedReason code has a frontend translation (test_job_failure_codes).
+    fixed = failure_code(redact_failure_reason(exc))
+    return fixed or "service_refresh_failed"
 
 
 async def _enforce_refresh_publication_fence(
@@ -1262,8 +1435,8 @@ async def _enforce_refresh_publication_fence(
             "source_changed", "Refresh source changed before publication."
         )
     try:
-        current_fingerprint = (
-            refresh_policy.canonical_service_source_binding_fingerprint(current_origin)
+        current_fingerprint = refresh_policy.canonical_source_binding_fingerprint(
+            current_origin
         )
     except ValueError as exc:
         raise RefreshPublicationFenceError(
@@ -1409,6 +1582,7 @@ class _ServiceReupload(_LiveComparison):
         from app.processing.ingest import tasks_vector as _tv
         from app.processing.ingest.ogr import IngestionError, build_pg_conn_str
 
+        await _refuse_operator_relation_before_fetch(self.dataset_id)
         self.source_url_value = _require_service_source_url(
             self.job_source_url or self.source_url
         )
@@ -1532,6 +1706,28 @@ class _ServiceReupload(_LiveComparison):
         )
         from app.processing.ingest import tasks_vector as _tv
 
+        if not self.is_refresh and (
+            copy := await rebound_copy(
+                session,
+                service_identity(
+                    self.service_type_raw,
+                    self.source_url_value,
+                    layer_id=self.layer_id,
+                    layer_name=self.source_layer_value,
+                ),
+                dataset,
+                lock=True,
+            )
+        ):
+            reason = second_copy_reason(
+                copy, named=dataset.record.created_by == job.created_by
+            )
+            return Verdict(
+                publish=False,
+                reason=reason,
+                settle=partial(self._refuse_second_copy, reason=reason),
+                notify=True,
+            )
         if self.service_type == "arcgis_featureserver":
             _tv._record_arcgis_order_field(job, self.order_field)
         schema = _current_tenant_schema()
@@ -1604,6 +1800,8 @@ class _ServiceReupload(_LiveComparison):
     async def _verify(self, session, dataset) -> Verdict:
         schema = _current_tenant_schema()
         await _hold_live_table(session, dataset, schema=schema)
+        # Asked again of the row the hold re-read, as the file replacement does.
+        await _refuse_operator_relation(session, dataset)
         self.live_geometry_types = await _held_live_geometry_types(
             session, dataset, self.live_scan, schema=schema
         )
@@ -1691,6 +1889,14 @@ class _ServiceReupload(_LiveComparison):
             data_revision=dataset.data_revision,
         )
 
+    async def _refuse_second_copy(self, session, *, reason: FixedReason) -> None:
+        await record_refresh_failure(
+            session,
+            ingest_job_id=self.job_uuid,
+            error_code=reason.code,
+            error_message=reason,
+        )
+
     async def _hold_back(
         self, session, *, dataset, rejected: bool, error_code: str, message: str
     ) -> None:
@@ -1752,7 +1958,7 @@ class _ServiceReupload(_LiveComparison):
                 baseline=self.verification["data_revision_baseline"],
             )
         if self.unchanged:
-            return await self._publish_unchanged(
+            published = await self._publish_unchanged(
                 session,
                 dataset,
                 field_labels=self.field_labels,
@@ -1760,6 +1966,9 @@ class _ServiceReupload(_LiveComparison):
                 contacted_origin=True,
                 reembed=False,
             )
+            # The service just answered, as in a changed swap.
+            dataset.source_health = "healthy"
+            return published
         version, schema_diff = await _write_reupload_catalog(
             session,
             dataset=dataset,
@@ -1796,6 +2005,8 @@ class _ServiceReupload(_LiveComparison):
         # Exact-value scrub first, in place, before anything reads `exc`: only
         # this task knows the credential's literal value.
         scrub_secret_from_exception(exc, self.token)
+        if isinstance(exc, RegisteredTableReplaceRefused):
+            return _REGISTERED_TABLE_REFUSAL
         return Failure(
             _service_refresh_error_code(exc),
             feature_count_after=self.measured_feature_count,

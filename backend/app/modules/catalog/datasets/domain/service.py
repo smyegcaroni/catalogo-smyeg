@@ -8,8 +8,11 @@ a sub-module directly — enforced by
 """
 
 from app.modules.catalog.datasets.domain._sql_safety import (
-    _safe_column_ref,  # noqa: F401 -- re-exported for features/retention.py
     _safe_table_ref,  # noqa: F401 -- re-exported for tests/test_sql_safety.py
+)
+from app.modules.catalog.datasets.domain.column_stats import (
+    is_aggregate_number_type,
+    is_date_type,
 )
 from app.modules.catalog.datasets.domain.service_analysis import (
     PREVIEW_FEATURE_CAP,
@@ -33,6 +36,7 @@ from app.modules.catalog.datasets.domain.service_lifecycle import (
 )
 from app.modules.catalog.datasets.domain.service_metadata import (
     compute_schema_diff,
+    dataset_publication_refusal,
     defer_metadata_embedding,
     get_attribute,
     list_attributes,
@@ -40,6 +44,7 @@ from app.modules.catalog.datasets.domain.service_metadata import (
     reset_attribute,
     sample_example_values,
     update_attribute,
+    update_manifest_attributes,
     ValueLabelsOverBudget,
     update_user_metadata,
 )
@@ -65,7 +70,12 @@ from app.modules.catalog.datasets.domain.service_query import (
 from app.modules.catalog.datasets.domain.service_sharing import (
     GroupNotJoinedError,
     UnknownGroupsError,
+    apply_manifest_dataset_groups,
     dataset_groups,
+    dataset_share_refusal,
+    manifest_dataset_group_names,
+    plan_manifest_dataset_groups,
+    lock_dataset_share,
     set_dataset_groups,
 )
 from app.modules.catalog.datasets.domain.service_relationships import (
@@ -118,6 +128,8 @@ __all__ = [
     "list_datasets",
     "preview_slot_bound",
     "is_sortable_column",
+    "is_aggregate_number_type",
+    "is_date_type",
     "nulls_last_keyset",
     "sortable_columns",
     "list_relationships",
@@ -126,11 +138,18 @@ __all__ = [
     "refuse_stranding_shared_maps",
     "reset_attribute",
     "sample_example_values",
+    "lock_dataset_share",
     "set_dataset_groups",
+    "manifest_dataset_group_names",
+    "apply_manifest_dataset_groups",
+    "dataset_publication_refusal",
+    "dataset_share_refusal",
+    "plan_manifest_dataset_groups",
     "resolve_source_feature_count",
     "run_analysis_preview",
     "UnknownGroupsError",
     "update_attribute",
+    "update_manifest_attributes",
     "ValueLabelsOverBudget",
     "update_user_metadata",
 ]

@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.core.db as db_module
@@ -18,25 +18,56 @@ from app.modules.catalog.datasets.domain.models import (
     Record,
 )
 from app.modules.catalog.maps.models import Map, MapLayer
+from app.platform.write_fence import system_write
 from tests.factories import create_dataset, create_user
 
 
+async def delete_users(*user_ids: uuid.UUID) -> None:
+    """Remove users a test created; their role rows and tokens cascade."""
+    async with db_module.async_session() as session:
+        await session.execute(text("SET LOCAL lock_timeout = '5s'"))
+        await session.execute(delete(User).where(User.id.in_(user_ids)))
+        await session.commit()
+
+
 @pytest.fixture
-async def people(client: AsyncClient, admin_auth_header: dict) -> dict:
-    owner_headers, owner_id = await create_user(client, admin_auth_header, "editor")
-    _, target_id = await create_user(client, admin_auth_header, "editor")
-    admin_headers, admin_id = await create_user(client, admin_auth_header, "admin")
-    return {
-        "owner": (owner_headers, uuid.UUID(owner_id)),
-        "target": uuid.UUID(target_id),
-        "admin": (admin_headers, uuid.UUID(admin_id)),
-    }
+async def leaves_no_users(client: AsyncClient):
+    """Delete every user a test adds, whichever helper created it."""
+    async with db_module.async_session() as session:
+        before = set(await session.scalars(select(User.id)))
+    yield
+    async with db_module.async_session() as session:
+        created = set(await session.scalars(select(User.id))) - before
+    if created:
+        await delete_users(*created)
+
+
+@pytest.fixture
+async def people(client: AsyncClient, admin_auth_header: dict):
+    ids: list[uuid.UUID] = []
+    try:
+        owner_headers, owner_id = await create_user(client, admin_auth_header, "editor")
+        ids.append(uuid.UUID(owner_id))
+        _, target_id = await create_user(client, admin_auth_header, "editor")
+        ids.append(uuid.UUID(target_id))
+        admin_headers, admin_id = await create_user(client, admin_auth_header, "admin")
+        ids.append(uuid.UUID(admin_id))
+        yield {
+            "owner": (owner_headers, ids[0]),
+            "target": ids[1],
+            "admin": (admin_headers, ids[2]),
+        }
+    finally:
+        if ids:
+            await delete_users(*ids)
 
 
 async def _commit(statement) -> None:
     async with db_module.async_session() as session:
-        await session.execute(statement)
-        await session.commit()
+        # Another request's change, which that request was judged for.
+        with system_write(session, "a test's stand-in for another request"):
+            await session.execute(statement)
+            await session.commit()
 
 
 def _transfer_dataset(dataset_id: uuid.UUID, owner_id: uuid.UUID):
@@ -67,6 +98,33 @@ def _deactivate(user_id: uuid.UUID):
         .where(User.id == user_id)
         .values(status="deactivated", is_active=False)
     )
+
+
+@pytest.fixture
+def at_recheck(monkeypatch: pytest.MonkeyPatch):
+    """Commit statements from another session when the request's write is
+    judged after its locks: once every lock is held and before the caller is
+    read again, the order of a change that lands while the write waits.
+
+    A change is a statement to commit or an async callable to run. The
+    returned callable says whether the write was judged at all.
+    """
+    from app.modules.catalog import write_recheck
+
+    def arm(*changes) -> Callable[[], bool]:
+        calls = 0
+
+        async def change() -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                for step in changes:
+                    await (step() if callable(step) else _commit(step))
+
+        monkeypatch.setattr(write_recheck, "_before_recheck", change)
+        return lambda: calls >= 1
+
+    return arm
 
 
 def _then(guard: Callable[..., Awaitable], statement) -> Callable[..., Awaitable]:

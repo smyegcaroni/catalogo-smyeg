@@ -82,20 +82,6 @@ _REFUSED_ROUTES: dict[tuple[str, str], str] = {
     ),
     **dict.fromkeys(
         [
-            ("PUT", "/datasets/{dataset_id}/groups"),
-            ("PUT", "/datasets/{dataset_id}/groups/"),
-        ],
-        "widens who reads a dataset, which a publish key may not",
-    ),
-    **dict.fromkeys(
-        [
-            ("PUT", "/maps/{map_id}/groups"),
-            ("PUT", "/maps/{map_id}/groups/"),
-        ],
-        "widens who reads a map, which a publish key may not",
-    ),
-    **dict.fromkeys(
-        [
             ("PUT", "/stories/{story_id}/groups"),
             ("PUT", "/stories/{story_id}/groups/"),
         ],
@@ -735,8 +721,9 @@ async def test_lowering_visibility_revokes_links_by_the_locked_read(
     """A map published while the update waited for the lock still loses its links."""
     from sqlalchemy import update
 
-    from app.modules.catalog.maps import service_groups
+    from app.modules.catalog.maps import service_groups, service_links
     from app.modules.catalog.maps.models import Map
+    from app.platform.write_fence import system_write
 
     headers, _ = owner
     map_id = (await create_map_via_api(client, headers))["id"]
@@ -744,19 +731,22 @@ async def test_lowering_visibility_revokes_links_by_the_locked_read(
     revoked: list[uuid.UUID] = []
 
     async def published_while_waiting(session, locked_map_id):
-        await session.execute(
-            update(Map)
-            .where(Map.id == locked_map_id)
-            .values(visibility="public")
-            .execution_options(synchronize_session=False)
-        )
+        # The request holds the map row by now, so the other request's
+        # publish is written on its session, as a write for no caller.
+        with system_write(session, "another request's publish"):
+            await session.execute(
+                update(Map)
+                .where(Map.id == locked_map_id)
+                .values(visibility="public")
+                .execution_options(synchronize_session=False)
+            )
         await lock(session, locked_map_id)
 
     async def record_revoke(session, revoked_map_id):
         revoked.append(revoked_map_id)
 
     monkeypatch.setattr(service_groups, "lock_map_layers", published_while_waiting)
-    monkeypatch.setattr(service_groups, "revoke_share_token_by_map", record_revoke)
+    monkeypatch.setattr(service_links, "revoke_share_token_by_map", record_revoke)
     try:
         resp = await client.put(
             f"/maps/{map_id}", json={"visibility": "private"}, headers=headers
@@ -908,20 +898,23 @@ async def test_a_publish_key_cannot_refresh_a_stac_dataset(
 
 
 @pytest.mark.parametrize(
-    "scope,source_format,refused",
+    "scope,source_format,record_type,refused",
     [
-        ("publish", "stac", True),
-        ("publish", "wfs", True),
-        ("publish", None, True),
-        ("publish", "geojson", False),
-        ("publish", "created", False),
-        ("full", "stac", False),
+        ("publish", "stac", "vector_dataset", True),
+        ("publish", "wfs", "vector_dataset", True),
+        ("publish", None, "vector_dataset", True),
+        ("publish", "geojson", "vector_dataset", False),
+        ("publish", "created", "vector_dataset", False),
+        ("full", "stac", "vector_dataset", False),
+        ("publish", "geotiff", "raster_dataset", True),
+        ("full", "geotiff", "raster_dataset", False),
     ],
 )
-def test_a_manifest_update_refuses_a_publish_key_on_a_remote_origin(
-    scope, source_format, refused
+def test_a_manifest_update_refuses_a_publish_key_what_a_restore_cant_undo(
+    scope, source_format, record_type, refused
 ):
-    """The manifest update replaces the binding, as a reupload does."""
+    """The manifest update replaces the binding, and a raster's data, as a
+    reupload does; a replaced raster keeps no previous version."""
     from types import SimpleNamespace
 
     from fastapi import HTTPException
@@ -929,7 +922,7 @@ def test_a_manifest_update_refuses_a_publish_key_on_a_remote_origin(
 
     from app.platform.request_credential import ApiKeyCredential, record_api_key
     from app.processing.ingest.manifest_service import (
-        _refuse_publish_key_remote_origin,
+        _refuse_publish_key_irreversible_replace,
     )
 
     session = AsyncSession()
@@ -938,29 +931,77 @@ def test_a_manifest_update_refuses_a_publish_key_on_a_remote_origin(
     )
     dataset = SimpleNamespace(
         source_format=source_format,
-        record=SimpleNamespace(record_type="vector_dataset"),
+        record=SimpleNamespace(record_type=record_type),
     )
     if refused:
         with pytest.raises(HTTPException) as exc:
-            _refuse_publish_key_remote_origin(session, dataset)
+            _refuse_publish_key_irreversible_replace(session, dataset)
         assert exc.value.detail["code"] == "api_key_scope"
     else:
-        _refuse_publish_key_remote_origin(session, dataset)
+        _refuse_publish_key_irreversible_replace(session, dataset)
 
 
-def test_the_manifest_update_path_runs_the_remote_origin_refusal():
-    """Wired where the update is validated, before staging or a dry-run answer."""
-    import inspect
-
-    from app.processing.ingest import manifest_service
-
-    source = inspect.getsource(manifest_service)
-    validated = source.index(
-        "_validate_existing_dataset_update(existing_dataset, prepared)"
+@pytest.mark.anyio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
+@pytest.mark.parametrize("source_format", ["wfs", "stac"])
+async def test_a_publish_keys_manifest_update_of_a_remote_origin_vector_is_refused(
+    test_db_session, clean_tables, source_format, dry_run
+):
+    """A dry run reports the refusal, and an apply fetches and queues nothing."""
+    from app.platform.request_credential import ApiKeyCredential, record_api_key
+    from app.processing.ingest.manifest_service import apply_manifest
+    from tests.factories import create_dataset
+    from tests.test_manifest_apply_service import (
+        _admin_user,
+        _create_completed_manifest_job,
+        _http_request,
+        _manifest_dataset,
+        _request,
     )
-    refused = source.index("_refuse_publish_key_remote_origin(db, existing_dataset)")
-    dry_run = source.index("if request.dry_run:", validated)
-    assert validated < refused < dry_run
+
+    user = await _admin_user(test_db_session)
+    key = f"remote-origin-{source_format}"
+    dataset = await create_dataset(
+        test_db_session, created_by=user.id, source_format=source_format
+    )
+    await _create_completed_manifest_job(
+        test_db_session,
+        user=user,
+        dataset=dataset,
+        manifest_dataset=_request(_manifest_dataset(key=key)).datasets[0],
+    )
+    changed = _request(
+        _manifest_dataset(key=key, uri="https://93.184.216.34/roads.geojson"),
+        dry_run=dry_run,
+    )
+    record_api_key(
+        test_db_session,
+        ApiKeyCredential(id=uuid.uuid4(), scope="publish", dataset_id=None),
+    )
+    try:
+        with (
+            patch(
+                "app.processing.ingest.manifest_service._stage_source_if_needed",
+                new=AsyncMock(),
+            ) as stage,
+            patch(
+                "app.processing.ingest.manifest_service.defer_async_with_tenant",
+                new=AsyncMock(),
+            ) as defer,
+        ):
+            response = await apply_manifest(
+                test_db_session, changed, user, _http_request()
+            )
+    finally:
+        test_db_session.info.pop(_SESSION_KEY, None)
+
+    [result] = response.results
+    assert (result.action, result.message) == (
+        "error",
+        "A publish key can't replace a dataset bound to a remote origin",
+    )
+    stage.assert_not_awaited()
+    defer.assert_not_awaited()
 
 
 def test_manifest_admission_rechecks_the_origin_under_the_lock():
@@ -972,7 +1013,7 @@ def test_manifest_admission_rechecks_the_origin_under_the_lock():
     source = inspect.getsource(_admit_refresh_run)
     locked = source.index("lock_dataset_rows_for_write(db, dataset)")
     reread = source.index('db.refresh(dataset, attribute_names=["source_format"])')
-    refused = source.index("_refuse_publish_key_remote_origin(db, dataset)")
+    refused = source.index("_refuse_publish_key_irreversible_replace(db, dataset)")
     assert locked < reread < refused
 
 
@@ -991,6 +1032,8 @@ _DATA_KEEPING_ROUTES = {
     ("PATCH", "/datasets/{dataset_id}/attributes/{attribute_id}"),
     ("PATCH", "/datasets/{dataset_id}/attributes/{attribute_id}/"),
     ("POST", "/datasets/{dataset_id}/reupload/{job_id}/preview"),
+    ("PUT", "/datasets/{dataset_id}/groups"),
+    ("PUT", "/datasets/{dataset_id}/groups/"),
 }
 
 
@@ -1225,9 +1268,11 @@ def test_the_preview_image_refusal_is_rechecked_under_the_asset_lock():
     """A preview uploaded while the request waited is still not replaced."""
     import inspect
 
-    from app.modules.catalog.maps.router import upload_og_image
+    from app.modules.catalog.maps.router import store_map_image, upload_og_image
 
-    source = inspect.getsource(upload_og_image)
+    assert "store_map_image(" in inspect.getsource(upload_og_image)
+    assert '"og_image",' in inspect.getsource(upload_og_image)
+    source = inspect.getsource(store_map_image)
     locked = source.index("locked = await lock_map_for_asset_write(db, map_id)")
     refused = source.index("refuse_publish_key(", locked)
     written = source.index("_record_image_capture(", locked)
@@ -1536,6 +1581,9 @@ async def test_a_publish_keys_manifest_update_keeps_the_datasets_visibility(
         metadata = reserved.job.user_metadata
         assert ("visibility" in metadata) is kept, metadata
         assert metadata["record_status"] == "internal"
+        # Version 1 drops the visibility, and its one publishing intent asks
+        # for public, which a key is refused: nothing is left to re-check.
+        assert "admitted_publish_key" not in metadata, metadata
     finally:
         test_db_session.info.pop(_SESSION_KEY, None)
         if reserved is not None:
@@ -1625,9 +1673,11 @@ def test_the_thumbnail_refusal_is_rechecked_under_the_asset_lock():
     """A thumbnail uploaded while the request waited is still not replaced."""
     import inspect
 
-    from app.modules.catalog.maps.router import upload_thumbnail
+    from app.modules.catalog.maps.router import store_map_image, upload_thumbnail
 
-    source = inspect.getsource(upload_thumbnail)
+    assert "store_map_image(" in inspect.getsource(upload_thumbnail)
+    assert '"thumbnail",' in inspect.getsource(upload_thumbnail)
+    source = inspect.getsource(store_map_image)
     locked = source.index("locked = await lock_map_for_asset_write(db, map_id)")
     refused = source.index("refuse_publish_key(", locked)
     written = source.index("_record_image_capture(", locked)

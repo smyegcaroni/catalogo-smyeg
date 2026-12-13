@@ -40,6 +40,7 @@ from app.modules.catalog.maps.service import (
     with_visible_vrt_extents,
 )
 from app.modules.catalog.maps.visibility_contract import map_visibility_contract
+from app.modules.catalog.write_recheck import expect_caller_row
 from app.standards.ogc.errors import ERROR_RESPONSES_WRITE
 
 router = APIRouter(
@@ -133,6 +134,7 @@ async def import_arcgis_webmap_endpoint(
         center_lat=translation.center_lat,
         zoom=translation.zoom,
         bearing=translation.bearing,
+        bookmarks=translation.bookmarks,
     )
     if body.dry_run:
         if visibility == "public":
@@ -152,7 +154,11 @@ async def import_arcgis_webmap_endpoint(
             notes=notes,
         )
 
-    map_obj = await create_map(db, translation.name, None, user.id, notes=notes)
+    # The map row references its owner's account.
+    expect_caller_row(db, user)
+    map_obj = await create_map(
+        db, translation.name, body.description, user.id, notes=notes
+    )
     # Records the writer admission that update_map's lock re-checks.
     await check_map_ownership(map_obj, user, db)
     await update_map(

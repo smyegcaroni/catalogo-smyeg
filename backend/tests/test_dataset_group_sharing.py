@@ -240,7 +240,7 @@ async def test_an_internal_or_public_dataset_keeps_its_audience(
     assert await _version(test_db_session, dataset_id) == before
 
 
-async def _owners_internal_map(session, dataset_id, owner_id: str) -> None:
+async def _owners_internal_map(session, dataset_id, owner_id: str) -> Map:
     team_map = Map(
         name=f"Team map {uuid.uuid4().hex[:6]}",
         visibility="internal",
@@ -250,6 +250,7 @@ async def _owners_internal_map(session, dataset_id, owner_id: str) -> None:
     await session.flush()
     session.add(MapLayer(map_id=team_map.id, dataset_id=dataset_id, sort_order=0))
     await session.commit()
+    return team_map
 
 
 @pytest.mark.parametrize("narrowing", ["unshare", "swap"])
@@ -262,14 +263,22 @@ async def test_narrowing_that_strands_the_owners_shared_map_is_refused(
     assert (
         await _share(client, dataset_id, [owned["mine"]], owned["owner"])
     ).is_success
-    await _owners_internal_map(test_db_session, dataset_id, owned["owner_id"])
+    team_map = await _owners_internal_map(
+        test_db_session, dataset_id, owned["owner_id"]
+    )
     without_member = await _new_group(client, admin_auth_header, [owned["owner_id"]])
     target = [] if narrowing == "unshare" else [without_member]
 
     refused = await _share(client, dataset_id, target, owned["owner"])
 
     assert refused.status_code == 422, refused.text
-    assert "shared maps" in refused.json()["detail"]
+    body = refused.json()
+    assert body["detail"] == (
+        f"Cannot restrict visibility: dataset is used in shared maps: {team_map.name}"
+    )
+    assert body["code"] == "dataset_in_shared_maps"
+    assert body["action"] == "restrict_visibility"
+    assert body["shared_maps"] == [{"id": str(team_map.id), "name": team_map.name}]
     assert await _granted(test_db_session, dataset_id) == {owned["mine"]}
     member_read = await client.get(f"/datasets/{dataset_id}", headers=owned["member"])
     assert member_read.status_code == 200
@@ -534,14 +543,19 @@ async def test_only_a_full_key_may_share(client: AsyncClient, owned):
     }
 
 
-async def test_an_admins_publish_key_lists_only_the_admins_own_groups(
-    client: AsyncClient, admin_auth_header: dict, owned
+@pytest.mark.parametrize("scope", ["publish", "map_author"])
+async def test_an_admins_restricted_key_lists_only_the_admins_own_groups(
+    client: AsyncClient, admin_auth_header: dict, owned, scope
 ):
-    publish = await _mint_key(client, admin_auth_header, "publish")
+    key = await _mint_key(client, admin_auth_header, scope)
+    full = await _mint_key(client, admin_auth_header, "full")
 
-    as_key = await client.get("/groups/mine/", params={"limit": 200}, headers=publish)
+    as_key = await client.get("/groups/mine/", params={"limit": 200}, headers=key)
+    as_full = await client.get("/groups/mine/", params={"limit": 200}, headers=full)
     as_admin = await client.get("/groups/mine/", headers=admin_auth_header)
 
     assert as_key.status_code == 200, as_key.text
     assert owned["other"] not in {g["id"] for g in as_key.json()["groups"]}
     assert as_key.json()["total"] < as_admin.json()["total"]
+    assert owned["other"] in {g["id"] for g in as_full.json()["groups"]}
+    assert as_full.json()["total"] == as_admin.json()["total"]

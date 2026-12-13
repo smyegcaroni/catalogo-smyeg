@@ -17,7 +17,13 @@ from html.parser import HTMLParser
 from typing import Any
 from uuid import UUID
 
-from .arcgis_migrate_session import GeoLensError, ItemFailed, MigrationContext
+from .arcgis_migrate_session import (
+    GeoLensError,
+    ItemFailed,
+    MigrationContext,
+    refuse_credentials,
+    writable,
+)
 from .arcgis_migrate_state import ItemState
 
 MAX_SUMMARY = 5000
@@ -163,7 +169,10 @@ _DATASET_ATTRS = {"license": "license_"}
 
 def _current(dataset: Any, name: str) -> str:
     value = getattr(dataset, _DATASET_ATTRS.get(name, name), None)
-    return value if isinstance(value, str) else ""
+    if not isinstance(value, str):
+        return ""
+    # GeoLens keeps a committed title as sent and stores a written one NFC.
+    return unicodedata.normalize("NFC", value) if name == "title" else value
 
 
 def _decide(
@@ -177,13 +186,15 @@ def _decide(
     equality with what GeoLens holds claims nothing. The exception is a dataset
     with no baseline at all, from a state file that predates it or a dataset
     seen for the first time: there an equal value is taken as ours, except a
-    summary the file's ``metadata_hash`` doesn't vouch for.
+    summary the file's ``metadata_hash`` doesn't vouch for, and only an empty
+    field or a summary that hash vouches for is written. Anything else it
+    holds may be an edit made before this first write.
     """
     if base is None:
         ours = name != "summary" or summary_hash(existing) == old_hash
         if existing == value:
             return "same", ours
-        if name != "summary" or not existing or ours:
+        if not existing or (name == "summary" and ours):
             return "write", True
         return "keep", False
     if existing == value:
@@ -193,18 +204,56 @@ def _decide(
     return "keep", False
 
 
+def _refuse_credentials(
+    ctx: MigrationContext,
+    item: Mapping[str, Any],
+    row: Mapping[str, Any],
+    fields: Mapping[str, Any],
+    titles: Mapping[str, str] | None,
+) -> None:
+    """``ItemFailed`` when a field the metadata pass writes, tags included,
+    contains a token or password the run was given, as the portal holds it or
+    as it would be sent: converted, normalised, lowercased and shortened."""
+    raw = {
+        "summary": [row.get("snippet"), row.get("description")],
+        "attribution": row.get("access_information"),
+        "license": row.get("license_info"),
+        "source_organization": (ctx.portal_info or {}).get("name"),
+    }
+    title = item["target"]["title"] or item.get("title")
+    refuse_credentials(
+        ctx,
+        {
+            "title": [title, *(titles or {}).values()],
+            **{
+                name: [_strings(value), fields.get(name, "")]
+                for name, value in raw.items()
+            },
+            "tags": [*(item["target"].get("tags") or []), *fields["keywords"]],
+        },
+    )
+
+
+def _strings(value: Any) -> list[str]:
+    values = value if isinstance(value, list) else [value]
+    return [str(v) for v in values if v]
+
+
 def apply_item_metadata(
     ctx: MigrationContext,
     item: Mapping[str, Any],
     entry: ItemState,
     datasets: Container[str] | None = None,
+    titles: Mapping[str, str] | None = None,
 ) -> None:
     """Write the item's metadata onto each of its datasets, or only those in
-    *datasets*, as the operator.
+    *datasets*, as the operator, and the title *titles* gives a dataset.
 
     A field someone edited in GeoLens since the last run is kept and listed in
     the item's notes: a field is written only while it still holds what this
-    command wrote (``entry.metadata_baseline``), or is empty.
+    command wrote (``entry.metadata_baseline``), or is empty. A title is never
+    emptied. ``ItemFailed`` before any write when a value it would send, tags
+    included, contains a token or password the run was given.
     """
     from geolens.api.datasets import get_single_dataset_datasets_dataset_id_get as get
     from geolens.api.datasets import (
@@ -213,35 +262,46 @@ def apply_item_metadata(
     from geolens.models.dataset_meta import DatasetMeta
 
     row = ctx.inventory.get(item["id"])
-    ids = [d for d in entry.dataset_ids if datasets is None or d in datasets]
+    ids = [
+        d
+        for d in writable(ctx, entry, entry.dataset_ids)
+        if datasets is None or d in datasets
+    ]
     if row is None or not ids:
         return
     fields = item_metadata(row, item["target"], ctx.portal_info)
+    _refuse_credentials(ctx, item, row, fields, titles)
     keywords = fields.pop("keywords")
     record_ids: list[str] = []
     try:
         for dataset_id in ids:
             current = ctx.geolens.call(get.sync_detailed, dataset_id=UUID(dataset_id))
             base = entry.metadata_baseline.get(dataset_id)
+            if base and isinstance(base.get("title"), str):
+                base["title"] = unicodedata.normalize("NFC", base["title"])
             meta: dict[str, Any] = {}
             baseline = dict(base or {})
             # A field this command wrote that the portal has since emptied is
             # emptied too, by the same rule as any other change.
+            wanted = dict(fields)
+            if titles and dataset_id in titles:
+                wanted["title"] = unicodedata.normalize("NFC", titles[dataset_id])
             cleared = {
                 name: ""
                 for name, written in (base or {}).items()
-                if name != "keywords" and written and name not in fields
+                if name not in ("keywords", "title") and written and name not in wanted
             }
-            for name, value in {**fields, **cleared}.items():
+            for name, value in {**wanted, **cleared}.items():
                 action, claim = _decide(
                     name, _current(current, name), value, base, entry.metadata_hash
                 )
                 if action == "write":
                     meta[name] = value or None
                 elif action == "keep":
-                    entry.notes.append(
+                    _note(
+                        entry,
                         f"kept the {name.replace('_', ' ')} edited in GeoLens on "
-                        f"dataset {dataset_id}"
+                        f"dataset {dataset_id}",
                     )
                 if claim:
                     baseline[name] = value
@@ -268,13 +328,21 @@ def apply_item_metadata(
                 keywords,
                 entry.metadata_baseline[dataset_id]["keywords"],
             )
-            entry.notes.extend(
-                f"kept the removal of keyword {word!r} on dataset {dataset_id}"
-                for word in kept
-            )
+            for word in kept:
+                _note(
+                    entry,
+                    f"kept the removal of keyword {word!r} on dataset {dataset_id}",
+                )
     except GeoLensError as exc:
         raise ItemFailed(f"writing the item metadata failed, {exc}") from None
     ctx.save()
+
+
+def _note(entry: ItemState, note: str) -> None:
+    """Add *note* once: a rerun's refresh writes the metadata again into the
+    notes the item already has."""
+    if note not in entry.notes:
+        entry.notes.append(note)
 
 
 def _plan_keywords(

@@ -8,25 +8,27 @@ import this one, so the orchestration in ``arcgis_migrate`` can import them.
 
 from __future__ import annotations
 
+import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ._sdk_helpers import call_sdk_with_reauth, detail_text
+from . import arcgis_migrate_shared as _shared
 from .arcgis_migrate_state import DONE
 from .arcgis_portal import (
-    TOKEN_EXPIRATION_MINUTES,
     PortalClient,
     Redactor,
     _retry_after,
+    holds_secret,
 )
 
 RATE_LIMIT_ATTEMPTS = 3
 RATE_LIMIT_WAIT = 5.0
-# A token minted from a password is replaced this long before it expires, so
-# a preview never starts with a token about to lapse.
+# A renewable token is replaced this long before it expires, so a preview
+# never starts with a token about to lapse.
 TOKEN_RENEW_MARGIN = 120.0
 
 
@@ -34,7 +36,9 @@ class GeoLensError(Exception):
     """A GeoLens request answered with an error status.
 
     ``detail`` is the problem body's ``detail``: text, or the object a coded
-    refusal carries.
+    refusal carries. A refusal whose code sits beside ``detail`` on the body
+    (such as ``dataset_in_shared_maps``) is carried as that object, with the
+    sentence as its ``message``.
     """
 
     def __init__(self, message: str, status: int, detail: Any = None) -> None:
@@ -45,6 +49,11 @@ class GeoLensError(Exception):
 
 class ItemFailed(Exception):
     """An item could not be migrated; the message goes to the state file."""
+
+
+class CredentialRefused(ItemFailed):
+    """A GeoLens request would have carried a token or password the run was
+    given; it wasn't sent. Fails the item in scope, or stops the run."""
 
 
 class WriteRaced(ItemFailed):
@@ -110,10 +119,25 @@ class GeoLens:
             raise
 
     def call(
-        self, fn: Callable[..., Any], *, expected: int = 200, **kwargs: Any
+        self,
+        fn: Callable[..., Any],
+        *,
+        expected: int = 200,
+        sends: tuple[str, ...] = (),
+        **kwargs: Any,
     ) -> Any:
+        """Send one request. ``CredentialRefused`` before sending when a
+        parameter or body field holds a secret the redactor knows, except the
+        fields *sends* names, which carry one by design (a new user's
+        password); see ``outgoing_secret`` for what else is exempt."""
         from geolens.models.problem_detail import ProblemDetail  # lazy
 
+        refused = outgoing_secret(fn, kwargs, self._redact, sends)
+        if refused is not None:
+            raise CredentialRefused(
+                f"the request to {refused[0]} holds this run's ArcGIS credential "
+                f"in {refused[1]}, so it wasn't sent"
+            )
         restore: list[tuple[Any, Any]] = []
 
         def replace_client(replacement: Any) -> None:
@@ -152,16 +176,28 @@ class GeoLens:
             raw = resp.parsed.detail
             detail = raw.to_dict() if hasattr(raw, "to_dict") else raw
             text = detail_text(raw)
+            problem = resp.parsed.to_dict()
+            if problem.get("code") == "dataset_in_shared_maps":
+                # The refusal's structured fields sit beside detail on the
+                # problem body; carry them as the coded object the callers
+                # read, with the sentence as its message.
+                detail = {
+                    "code": problem["code"],
+                    "message": text,
+                    "action": problem.get("action"),
+                    "shared_maps": problem.get("shared_maps") or [],
+                }
         raise GeoLensError(f"HTTP {status}: {text}", status, detail)
 
 
 class PortalAuth:
     """The run's ArcGIS token, presented to GeoLens as a bearer credential.
 
-    A token minted from a password is renewed shortly before it expires, and
-    once after GeoLens reports it rejected; a pasted token can't be renewed.
-    The portal client keeps the password in memory and stops renewing after
-    one failed sign-in, since ArcGIS locks an account after five.
+    A token minted from a password or an OAuth sign-in is renewed shortly
+    before it expires, and once after GeoLens reports it rejected; a pasted
+    token can't be renewed. The portal client keeps the password or refresh
+    token in memory and stops renewing after one failed sign-in, since ArcGIS
+    locks an account after five.
     """
 
     def __init__(
@@ -184,7 +220,9 @@ class PortalAuth:
 
         if self._minted_at is not None:
             age = self._clock() - self._minted_at
-            if age > TOKEN_EXPIRATION_MINUTES * 60 - TOKEN_RENEW_MARGIN:
+            lifetime = self._client.token_lifetime
+            # A lifetime under twice the margin would renew on every call.
+            if age > lifetime - min(TOKEN_RENEW_MARGIN, lifetime / 2):
                 self.renew()
         return ServiceAuthRequest(method="bearer", token=self._client.token)
 
@@ -226,8 +264,17 @@ class MigrationContext:
     # A skipped hosted view's item id -> the parent item whose datasets stand
     # in for it, from the plan's alias_of.
     aliases: dict[str, str] = field(default_factory=dict)
+    # (item id, service URL) -> its probe, read once a run: the pass that
+    # settles pending jobs and the item's import share it.
+    probes: dict[tuple[str, str], Any] = field(default_factory=dict)
+    # Which plan item owns each service layer several items import
+    # (arcgis_migrate_shared.SharedLayers); None when nothing is shared.
+    shared_layers: Any = None
     portal_root: str = ""
     redact: Callable[[str], str] = str
+    # Notes on titles and visibilities the current item's import kept as
+    # GeoLens holds them.
+    kept_notes: list[str] = field(default_factory=list)
     # The GeoLens operator's user id, whose writes a rerun recognises as its own.
     operator_id: str | None = None
     # An editor migrating their own content: items stay with the operator.
@@ -246,14 +293,105 @@ class MigrationContext:
     clock: Callable[[], float] = time.monotonic
 
 
-def operator_or_nobody_wrote_last(ctx: MigrationContext, dataset: Any) -> bool:
-    """Whether *dataset*'s last writer is this run's operator or nobody.
-    GeoLens stamps the writer of every feature, column and metadata write, and
-    a fresh vector import leaves no writer."""
+def write_refusal(ctx: MigrationContext, entry: Any, dataset: str) -> str | None:
+    """Why the item whose state is *entry* may not write *dataset* now, or
+    None (arcgis_migrate_shared.may_write); every dataset writer asks it."""
+    return _shared.may_write(ctx, entry, dataset)
+
+
+def writable(ctx: MigrationContext, entry: Any, datasets: Any) -> list[str]:
+    """Those of *datasets* the item whose state is *entry* may write now."""
+    return [d for d in datasets if write_refusal(ctx, entry, d) is None]
+
+
+def outgoing_secret(
+    fn: Callable[..., Any],
+    kwargs: Mapping[str, Any],
+    redact: Any,
+    sends: tuple[str, ...] = (),
+) -> tuple[str, str] | None:
+    """(request path, parameter or body key) of the first value in an SDK
+    call's arguments that holds a registered secret; None when none does.
+
+    Every argument but the client is read: path and query parameters, body
+    fields at any depth (keys included), and an upload's file name, never its
+    bytes. Exempt are the client's own authentication, which travels in a
+    header, and a body's ``auth`` member when it is the service credential
+    an import, preview, commit or refresh of a non-public service carries.
+    """
+    for name, value in kwargs.items():
+        if name == "client":
+            continue
+        for key, text in _texts(name, value):
+            if key not in sends and holds_secret(text, redact):
+                return _request_path(fn, kwargs), key
+    return None
+
+
+def _texts(name: str, value: Any) -> Iterator[tuple[str, str]]:
+    if isinstance(value, Path):
+        yield name, value.name
+        return
+    if hasattr(value, "to_dict"):
+        from geolens.models.service_auth_request import ServiceAuthRequest
+
+        data = value.to_dict()
+        if isinstance(getattr(value, "auth", None), ServiceAuthRequest):
+            data.pop("auth", None)
+        value = data
+    stack: list[tuple[str, Any]] = [(name, value)]
+    while stack:
+        key, node = stack.pop()
+        if isinstance(node, str):
+            yield key, node
+        elif isinstance(node, Mapping):
+            for k, v in node.items():
+                yield key, str(k)
+                stack.append((f"{key}.{k}", v))
+        elif isinstance(node, list | tuple):
+            stack.extend((f"{key}[{i}]", v) for i, v in enumerate(node))
+
+
+def _request_path(fn: Callable[..., Any], kwargs: Mapping[str, Any]) -> str:
+    """The request's path as the SDK builds it, or the function's name."""
+    build = getattr(sys.modules.get(fn.__module__), "_get_kwargs", None)
+    try:
+        args = {k: v for k, v in kwargs.items() if k != "client"}
+        return str(build(**args)["url"])  # type: ignore[misc]
+    except Exception:  # broad: only names the refused request, never sends it
+        return f"{fn.__module__.rsplit('.', 1)[-1]}.{fn.__name__}"
+
+
+def refuse_credentials(ctx: MigrationContext, fields: Mapping[str, Any]) -> None:
+    """``ItemFailed`` naming each field, never its value, whose value (text, a
+    list or a JSON document) contains a token or password the run was given.
+    Callers pass each value as the portal holds it and as it is sent."""
+    held = [name for name, value in fields.items() if holds_secret(value, ctx.redact)]
+    if held:
+        shown = ", ".join(dict.fromkeys(name.replace("_", " ") for name in held))
+        raise ItemFailed(
+            f"the item's {shown} holds this run's ArcGIS credential, so it isn't "
+            "written"
+        )
+
+
+def wrote_last(dataset: Any) -> str | None:
+    """The user who last wrote *dataset*, or None. GeoLens stamps the writer
+    of every feature, column and metadata write, and a fresh vector import
+    leaves no writer."""
     from .refresh import _value
 
     by = _value(getattr(dataset, "updated_by", None))
-    return by is None or str(by) == ctx.operator_id
+    return None if by is None else str(by)
+
+
+def operator_or_nobody_wrote_last(ctx: MigrationContext, dataset: Any) -> bool:
+    """Whether *dataset*'s last writer is this run's operator or nobody."""
+    return wrote_last(dataset) in (None, ctx.operator_id)
+
+
+def kept_visibility_note(dataset_id: str) -> str:
+    return f"kept the visibility dataset {dataset_id} has in GeoLens, not the plan's"
 
 
 def changed_before_handover(dataset_id: str) -> ItemFailed:

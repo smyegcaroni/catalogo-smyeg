@@ -7,6 +7,8 @@ from decimal import Decimal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.platform.relation_columns import relation_column_types
+from app.platform.sql_text import quote_ident_for_text
 from app.platform.timestamptz_text import utc_timestamptz_text
 
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]*$", re.IGNORECASE)
@@ -40,6 +42,45 @@ _NATIVE_VALUE_TYPES = {
 }
 
 
+# Built-in types with no btree operator class, so COUNT(DISTINCT) on them
+# fails; they are counted through their text form. `_` marks the array forms.
+_UNSORTABLE_TYPES = frozenset(
+    prefix + name
+    for name in (
+        "json",
+        "xml",
+        "point",
+        "line",
+        "lseg",
+        "box",
+        "path",
+        "polygon",
+        "circle",
+    )
+    for prefix in ("", "_")
+)
+
+
+def _distinct_operand(quoted: str, udt_name: str) -> str:
+    """The expression to count distinct values of."""
+    return f"{quoted}::text" if udt_name in _UNSORTABLE_TYPES else quoted
+
+
+def is_aggregate_number_type(data_type: str) -> bool:
+    """Whether the aggregate endpoint sums, averages and bins a column of
+    this information_schema type."""
+    return data_type in _NUMERIC_TYPES
+
+
+def is_date_type(data_type: str) -> bool:
+    """Whether the aggregate endpoint groups a column of this type by date."""
+    # Imported here: aggregate_rows imports the service façade, which
+    # imports this module.
+    from app.modules.catalog.datasets.domain.aggregate_rows import DATE_TYPES
+
+    return data_type in DATE_TYPES
+
+
 def _validate_identifier(name: str, label: str) -> None:
     """Validate a SQL identifier to prevent injection.
 
@@ -63,16 +104,6 @@ def _qtable(table_name: str, *, schema: str | None = None) -> str:
     resolved_schema = schema or _current_data_schema()
     _validate_identifier(resolved_schema, "schema name")
     return f'"{resolved_schema}"."{table_name}"'
-
-
-def _sql_quote_ident(name: str) -> str:
-    """Return a safely double-quoted SQL identifier for use inside text().
-
-    Colons are backslash-escaped because SQLAlchemy ``text()``
-    parses ``:name`` as a bind parameter even inside double-quoted
-    identifiers. Only valid inside ``text()``.
-    """
-    return '"' + name.replace('"', '""').replace(":", "\\:") + '"'
 
 
 def _json_number(value):
@@ -126,16 +157,12 @@ async def get_distinct_values(
     table_ref = _qtable(table_name)
     # Quote so a reserved-word column name (desc, order,
     # user) doesn't 500 the query.
-    col_q = _sql_quote_ident(column_name)
+    col_q = quote_ident_for_text(column_name)
 
-    type_result = await session.execute(
-        text(
-            "SELECT data_type FROM information_schema.columns "
-            "WHERE table_schema = :schema AND table_name = :t "
-            "AND column_name = :c"
-        ).bindparams(schema=_current_data_schema(), t=table_name, c=column_name)
+    column_types = await relation_column_types(
+        session, _current_data_schema(), table_name
     )
-    expr = value_expr(col_q, type_result.scalar_one_or_none() or "")
+    expr = value_expr(col_q, column_types.get(column_name, ("", ""))[0])
 
     sql = text(
         # codeql[py/sql-injection]
@@ -175,14 +202,8 @@ async def get_column_null_cardinality(
 
     schema = _current_data_schema()
 
-    live_result = await session.execute(
-        text(
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_schema = :schema AND table_name = :t"
-        ).bindparams(schema=schema, t=table_name)
-    )
-    live_columns = {row[0] for row in live_result.all()}
-    candidates: list[tuple[str, str]] = []
+    live_columns = await relation_column_types(session, schema, table_name)
+    candidates: list[tuple[str, str, str]] = []
     for col in columns:
         if not col or col not in live_columns:
             continue
@@ -190,7 +211,7 @@ async def get_column_null_cardinality(
             _validate_identifier(col, "column name")
         except ValueError:
             continue
-        candidates.append((col, _sql_quote_ident(col)))
+        candidates.append((col, quote_ident_for_text(col), live_columns[col][1]))
         if len(candidates) >= max_columns:
             break
 
@@ -217,15 +238,15 @@ async def get_column_null_cardinality(
         from_clause = _qtable(table_name, schema=schema)
 
     parts = ["COUNT(*) AS _total"]
-    for idx, (_, quoted) in enumerate(candidates):
+    for idx, (_, quoted, udt) in enumerate(candidates):
         parts.append(f"COUNT({quoted}) AS _nn_{idx}")
-        parts.append(f"COUNT(DISTINCT {quoted}) AS _dc_{idx}")
+        parts.append(f"COUNT(DISTINCT {_distinct_operand(quoted, udt)}) AS _dc_{idx}")
 
     query = f"SELECT {', '.join(parts)} FROM {from_clause}"
     row = (await session.execute(text(query))).one()
     sampled_total = int(row[0]) if row[0] is not None else 0
     out: dict[str, dict] = {}
-    for idx, (col_name, _) in enumerate(candidates):
+    for idx, (col_name, _, _) in enumerate(candidates):
         nn = int(row[1 + idx * 2]) if row[1 + idx * 2] is not None else 0
         dc = int(row[2 + idx * 2]) if row[2 + idx * 2] is not None else 0
         if approximate and sampled_total > 0:
@@ -268,25 +289,22 @@ async def get_column_stats(
     schema = _current_data_schema()
 
     # Never cast a text column ::numeric -- that raises DataError -> 500.
-    type_result = await session.execute(
-        text(
-            "SELECT data_type FROM information_schema.columns "
-            "WHERE table_schema = :schema AND table_name = :t "
-            "AND column_name = :c"
-        ).bindparams(schema=schema, t=table_name, c=column_name)
+    column_type = (await relation_column_types(session, schema, table_name)).get(
+        column_name
     )
-    data_type = type_result.scalar_one_or_none()
-    if data_type is None:
+    if column_type is None:
         raise ValueError(f"Column not found: {column_name!r}")
+    data_type, udt_name = column_type
 
-    col_q = _sql_quote_ident(column_name)
+    col_q = quote_ident_for_text(column_name)
     tbl_q = _qtable(table_name, schema=schema)
 
     if data_type not in _NUMERIC_TYPES:
         # Non-numeric: return a categorical summary instead of casting.
+        distinct_q = _distinct_operand(col_q, udt_name)
         cat_sql = text(
-            # codeql[py/sql-injection] column passed _validate_identifier and is quoted by _sql_quote_ident; table via _qtable
-            f"SELECT COUNT({col_q}), COUNT(DISTINCT {col_q}) "
+            # codeql[py/sql-injection] column passed _validate_identifier and is quoted by quote_ident_for_text; table via _qtable
+            f"SELECT COUNT({col_q}), COUNT(DISTINCT {distinct_q}) "
             f"FROM {tbl_q} "
             f"WHERE {col_q} IS NOT NULL"
         )
@@ -306,7 +324,7 @@ async def get_column_stats(
     fractions_str = ", ".join(str(f) for f in fractions)
 
     combined_sql = text(
-        # codeql[py/sql-injection] column passed _validate_identifier and is quoted by _sql_quote_ident; table via _qtable; fractions are computed from an int
+        # codeql[py/sql-injection] column passed _validate_identifier and is quoted by quote_ident_for_text; table via _qtable; fractions are computed from an int
         f"SELECT MIN({col_q}::numeric), MAX({col_q}::numeric), "
         f"COUNT({col_q}), AVG({col_q}::numeric), "
         f"percentile_cont(ARRAY[{fractions_str}]) "

@@ -1,22 +1,27 @@
 """Map layer access checks and mutation helpers."""
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
+from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, func, select, text, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db.sqlstate import is_lock_conflict
 from app.core.identity import Identity
 from app.modules.catalog.authorization import apply_visibility_filter, get_user_roles
 from app.modules.catalog.datasets.domain.models import Dataset, DatasetGrant, Record
-from app.modules.catalog.maps.models import Map, MapLayer
+from app.modules.catalog.maps.author_key import (
+    NOT_ITS_MAP,
+    map_author_key_id,
+    map_author_may_change,
+)
+from app.modules.catalog.maps.models import NEXT_MAP_VERSION, Map, MapLayer
 from app.modules.catalog.maps.schemas import (
     _MAX_LAYERS_PER_MAP,
     MapLayerInput,
+    check_sort_order,
     split_legacy_builder_paint,
 )
 from app.modules.catalog.maps.service_shared import (
@@ -25,9 +30,24 @@ from app.modules.catalog.maps.service_shared import (
     get_dataset_meta,
     normalize_dem_style_config,
 )
-from app.modules.catalog.write_recheck import admit_writer, recheck_admitted_writer
+from app.modules.catalog.write_recheck import (
+    admit_writer,
+    expect_dataset_read,
+    expect_map_edit,
+    recheck_admitted_writer,
+    recheck_after_locks,
+    refuse_stale_write,
+    write_scope,
+)
+from app.platform.catalog_locks import CatalogLockConflict, bounded_row_lock
+from app.platform.request_credential import api_key_scope_refusal
 
 MAP_WRITE_DENIED = "Not authorized to modify this map"
+
+
+_MAP_BUSY = "Another change to this map is in progress. Retry shortly."
+
+DATASET_BUSY = "A dataset on this map is being changed. Retry shortly."
 
 
 async def bulk_check_dataset_access(
@@ -111,26 +131,85 @@ async def lock_map_layers(session: AsyncSession, map_id: uuid.UUID) -> None:
     leaves the map's key shareable, so a layer delete holding its rows can still
     insert the history event that references the map. Re-checks the writer
     ``check_map_ownership`` admitted, so a write that leaves the map row itself
-    unchanged takes it before its first write too.
+    unchanged takes it before its first write too. A transaction that holds
+    the row already takes nothing.
     """
-    await session.execute(
-        text("SELECT set_config('lock_timeout', :timeout, true)"),
-        {"timeout": _LAYER_LOCK_TIMEOUT},
+    scope = write_scope(session)
+    if scope.holds("maps", [map_id]):
+        return
+    await bounded_row_lock(
+        session,
+        select(Map.id).where(Map.id == map_id).with_for_update(key_share=True),
+        message=_MAP_BUSY,
+        detail=_MAP_BUSY,
+        lock_timeout=_LAYER_LOCK_TIMEOUT,
     )
-    try:
-        await session.execute(
-            select(Map.id).where(Map.id == map_id).with_for_update(key_share=True)
-        )
-    except DBAPIError as exc:
-        if not is_lock_conflict(exc):
-            raise
-        await session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Another change to this map is in progress. Retry shortly.",
-        ) from exc
-    await session.execute(text("RESET lock_timeout"))
+    scope.hold("maps", [map_id])
     await recheck_map_ownership(session, map_id)
+
+
+async def lock_new_layer_datasets(
+    session: AsyncSession,
+    dataset_ids: Collection[uuid.UUID],
+    *,
+    moved_from: Collection[uuid.UUID] = (),
+) -> set[uuid.UUID]:
+    """Take ``FOR KEY SHARE`` on the datasets a write is about to insert or
+    repoint a layer onto, and on the datasets ``moved_from`` its repointed
+    layers leave, in one id order, and return those of ``dataset_ids`` that
+    no longer exist.
+
+    Call holding the map row and before writing any layer row. A dataset
+    delete takes the dataset row before the layer rows it cascades into, and
+    the new layer's foreign key check would otherwise wait for that delete
+    while holding layer rows it needs. A move is judged on both datasets'
+    audiences (``stranding_moves``), and a visibility change holds its
+    dataset's row, so the judgement sees that change or the change waits for
+    the save. A lost wait answers 409.
+    """
+    wanted = set(dataset_ids)
+    if not wanted:
+        return set()
+    return wanted - await lock_layer_move_ends(session, wanted | set(moved_from))
+
+
+async def lock_layer_move_ends(
+    session: AsyncSession,
+    dataset_ids: Collection[uuid.UUID],
+    *,
+    read_layers: Collection[MapLayer] = (),
+) -> set[uuid.UUID]:
+    """Take ``FOR KEY SHARE`` on ``dataset_ids`` in id order, as every save
+    takes its datasets, and return those that exist. A lost wait answers
+    409, and so does a map whose layers are no longer ``read_layers``, as
+    the caller read them before the wait: the map row the caller holds
+    stops every layer write but a dataset delete's cascade. Datasets the
+    transaction holds already are not taken again."""
+    if not dataset_ids:
+        return set()
+    wanted = set(dataset_ids)
+    scope = write_scope(session)
+    if scope.holds("datasets", wanted):
+        found = wanted
+    else:
+        locked = await bounded_row_lock(
+            session,
+            select(Dataset.id)
+            .where(Dataset.id.in_(wanted))
+            .order_by(Dataset.id)
+            .with_for_update(read=True, key_share=True),
+            message=DATASET_BUSY,
+        )
+        found = set(locked.scalars())
+        scope.hold("datasets", found)
+    if read_layers:
+        [map_id] = {layer.map_id for layer in read_layers}
+        now = await session.scalars(
+            select(MapLayer.id).where(MapLayer.map_id == map_id)
+        )
+        if set(now) != {layer.id for layer in read_layers}:
+            raise CatalogLockConflict(DATASET_BUSY)
+    return found
 
 
 async def lock_maps_for_admin_write(
@@ -142,7 +221,30 @@ async def lock_maps_for_admin_write(
     capabilities ``require_permission`` admitted the request under."""
     for map_id in sorted(set(map_ids)):
         admit_writer(session, ("map", map_id), user)
+        expect_map_edit(session, user, map_id)
         await lock_map_layers(session, map_id)
+    await recheck_after_locks(session)
+
+
+def refuse_map_edit(
+    session: AsyncSession, user_id: uuid.UUID, roles: Collection[str], row: Any
+) -> None:
+    """The refusal ``check_map_ownership`` gives a caller holding ``roles``
+    for the map ``row`` (its ``created_by`` and ``created_by_api_key_id``;
+    None for a map that is gone): 404, 403, or 403 ``api_key_scope`` for a
+    map_author key on a map it did not create."""
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Map not found"
+        )
+    if row.created_by != user_id and "admin" not in roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=MAP_WRITE_DENIED
+        )
+    if not map_author_may_change(
+        session, user_id, row.created_by, row.created_by_api_key_id
+    ):
+        raise api_key_scope_refusal(NOT_ITS_MAP)
 
 
 async def recheck_map_ownership(session: AsyncSession, map_id: uuid.UUID) -> None:
@@ -150,27 +252,28 @@ async def recheck_map_ownership(session: AsyncSession, map_id: uuid.UUID) -> Non
     owner and roles as committed now. Call holding the map row lock."""
 
     async def enforce(user: Identity, row: Any) -> None:
-        if row is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Map not found"
-            )
-        if not row.active or (row.created_by != user.id and "admin" not in row.roles):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail=MAP_WRITE_DENIED
-            )
+        refuse_map_edit(session, user.id, row.roles if row is not None else (), row)
 
     await recheck_admitted_writer(
-        session, ("map", map_id), (Map.created_by,), Map.id == map_id, enforce
+        session,
+        ("map", map_id),
+        (Map.created_by, Map.created_by_api_key_id),
+        Map.id == map_id,
+        enforce,
     )
 
 
-async def _admit_layer(session: AsyncSession, map_id: uuid.UUID) -> None:
-    """Refuse an append past the per-map layer limit.
+async def _admit_layer(
+    session: AsyncSession, map_id: uuid.UUID, expected_updated_at: datetime | None
+) -> None:
+    """Refuse a stale append (``refuse_stale_map``) and one past the per-map
+    layer limit.
 
     Maps already over the limit can still shrink: only additions come through
     here.
     """
     await lock_map_layers(session, map_id)
+    await refuse_stale_map(session, map_id, expected_updated_at)
     layer_count = (
         await session.execute(
             select(func.count()).select_from(MapLayer).where(MapLayer.map_id == map_id)
@@ -183,6 +286,24 @@ async def _admit_layer(session: AsyncSession, map_id: uuid.UUID) -> None:
         )
 
 
+async def refuse_stale_map(
+    session: AsyncSession, map_id: uuid.UUID, expected: datetime | None
+) -> None:
+    """409 ``stale_write`` when the map's committed ``updated_at`` isn't
+    *expected*; nothing when *expected* is None. Call holding
+    ``lock_map_layers``, before the first write."""
+    if expected is None:
+        return
+    refuse_stale_write(await map_updated_at(session, map_id), expected)
+
+
+async def map_updated_at(session: AsyncSession, map_id: uuid.UUID) -> datetime:
+    """The map's ``updated_at`` as stored now, ``touch_map`` included."""
+    return (
+        await session.execute(select(Map.updated_at).where(Map.id == map_id))
+    ).scalar_one()
+
+
 async def touch_map(session: AsyncSession, map_id: uuid.UUID) -> None:
     """Advance the map's ``updated_at`` for a change to its layers, which
     leaves the map row as it was, so a reader comparing ``updated_at`` and a
@@ -190,8 +311,14 @@ async def touch_map(session: AsyncSession, map_id: uuid.UUID) -> None:
     await session.execute(
         update(Map)
         .where(Map.id == map_id)
-        .values(updated_at=func.now())
+        .values(updated_at=NEXT_MAP_VERSION)
         .execution_options(synchronize_session=False)
+    )
+
+
+def _cannot_access_dataset(dataset_ids: set[uuid.UUID]) -> Exception:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access this dataset"
     )
 
 
@@ -199,10 +326,18 @@ async def add_layer(
     session: AsyncSession,
     map_id: uuid.UUID,
     body: MapLayerInput,
+    *,
+    user: Identity,
+    expected_updated_at: datetime | None = None,
 ) -> MapLayer:
-    """Add a layer to a map. Applies default style if paint/layout is None.
+    """Add a layer to a map for ``user``. Applies default style if
+    paint/layout is None.
 
-    Raises 422 when the map is at its layer limit. Does NOT commit.
+    Raises 409 ``stale_write`` when the map changed since
+    ``expected_updated_at``, 422 when the map is at its layer limit, and 403
+    when the dataset is gone, or ``user`` can no longer read it, once the add
+    holds it; the add is judged again there (``recheck_after_locks``). Does
+    NOT commit.
     """
     meta = await get_dataset_meta(session, body.dataset_id)
     record_type = meta.record_type if meta else None
@@ -236,9 +371,14 @@ async def add_layer(
         style_config,
         is_dem=meta.is_dem if meta else None,
     )
-    await _admit_layer(session, map_id)
+    await _admit_layer(session, map_id, expected_updated_at)
+    if await lock_new_layer_datasets(session, [body.dataset_id]):
+        raise _cannot_access_dataset({body.dataset_id})
+    # The layer's response carries the dataset's columns and sample values.
+    expect_dataset_read(session, user, [body.dataset_id], _cannot_access_dataset)
+    await recheck_after_locks(session)
     sort_order = body.sort_order
-    if "sort_order" not in body.model_fields_set:
+    if body.sort_order is None or map_author_key_id(session) is not None:
         result = await session.execute(
             select(MapLayer.sort_order)
             .where(MapLayer.map_id == map_id)
@@ -247,6 +387,12 @@ async def add_layer(
         )
         highest_sort_order = result.scalar_one_or_none()
         sort_order = 0 if highest_sort_order is None else highest_sort_order + 1
+        try:
+            check_sort_order(sort_order)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
 
     layer = MapLayer(
         map_id=map_id,
@@ -277,9 +423,15 @@ async def remove_layer(
     layer_id: uuid.UUID,
     *,
     map_id: uuid.UUID,
+    expected_updated_at: datetime | None = None,
 ) -> bool:
-    """Delete a map layer by ID. Returns True if deleted, False if not found."""
+    """Delete a map layer by ID. Returns True if deleted, False if not found.
+
+    Raises 409 ``stale_write`` when the map changed since
+    ``expected_updated_at``."""
     await lock_map_layers(session, map_id)
+    await refuse_stale_map(session, map_id, expected_updated_at)
+    await recheck_after_locks(session)
     result = await session.execute(
         delete(MapLayer).where(MapLayer.id == layer_id, MapLayer.map_id == map_id)
     )
@@ -295,18 +447,23 @@ async def remove_layers_bulk(
     session: AsyncSession,
     layer_ids: list[uuid.UUID],
     map_id: uuid.UUID,
+    *,
+    expected_updated_at: datetime | None = None,
 ) -> tuple[list[str], list[tuple[str, str]]]:
     """Batch-delete multiple layers from a map in a single transaction.
 
     One SELECT to discover existing ids, then one DELETE. Returns
     (deleted_ids, failed_pairs); failed_pairs entries are
-    (layer_id_str, "not_found"). Does NOT commit — caller commits so
+    (layer_id_str, "not_found"). Raises 409 ``stale_write`` when the map
+    changed since ``expected_updated_at``. Does NOT commit — caller commits so
     audit/history can share the transaction.
     """
     if not layer_ids:
         return [], []
 
     await lock_map_layers(session, map_id)
+    await refuse_stale_map(session, map_id, expected_updated_at)
+    await recheck_after_locks(session)
     existing_result = await session.execute(
         select(MapLayer.id).where(
             MapLayer.map_id == map_id,

@@ -54,6 +54,11 @@ URL_DOWNLOAD_IN_FLIGHT_METADATA_KEY = "url_download_in_flight"
 # file is gone.
 URL_IMPORT_METADATA_KEY = "url_import"
 
+# Stamped by the database import door: ``{connection, schema, table}``. The
+# worker reads the connection from settings by name, so retry re-runs the
+# import from this alone and no host or login is ever stored on the job.
+DATABASE_SOURCE_METADATA_KEY = "database_source"
+
 # Stamped by ``defer_with_orphan_guard`` at dispatch time. ABSENCE is
 # load-bearing: a stamp-less pending row was never queued, so the stale
 # sweep settles it `cancelled` not `failed`. Read by sweep, status poll, worker startup.
@@ -63,10 +68,54 @@ COMMIT_ATTEMPTED_METADATA_KEY = "commit_attempted_at"
 def commit_attempted_marker() -> dict[str, str]:
     """The ``user_metadata`` fragment that records a dispatch attempt.
 
-    One producer for two writers (the guard and ``create_fan_out_jobs``), so
-    they can't disagree on the timestamp format the predicate reads.
+    It also restarts the pending clock (``staged_at``). An unclaimed upload
+    may wait a day, but a dispatched one gets only the pending timeout, so a
+    stamp that kept an old ``staged_at`` would let the stale sweep fail the
+    row before its queue entry exists. Every dispatch writer uses this one
+    producer, so none can stamp without the restart.
     """
-    return {COMMIT_ATTEMPTED_METADATA_KEY: datetime.now(timezone.utc).isoformat()}
+    now = datetime.now(timezone.utc).isoformat()
+    return {COMMIT_ATTEMPTED_METADATA_KEY: now, "staged_at": now}
+
+
+# The account a committed import publishes for; an admin may commit another
+# user's preview. A job committed without it publishes for ``created_by``.
+PUBLISHED_FOR_METADATA_KEY = "published_for"
+
+
+def publication_owner(job: "IngestJob") -> uuid.UUID | None:
+    """Who the dataset ``job`` publishes will belong to."""
+    metadata = job.user_metadata if isinstance(job.user_metadata, dict) else {}
+    stored = metadata.get(PUBLISHED_FOR_METADATA_KEY)
+    return uuid.UUID(stored) if isinstance(stored, str) else job.created_by
+
+
+# On the job an accept queues: the held job it was accepted from.
+ACCEPTED_FROM_JOB_METADATA_KEY = "accepted_from_job_id"
+
+# Written when a held file replacement is accepted: the account that submitted
+# it, which reads the accepting job's status as its creator does. It is no
+# claim to cancel or retry the job.
+HELD_RUN_SUBMITTER_METADATA_KEY = "held_run_submitter"
+
+
+def held_run_submitter(job: "IngestJob") -> uuid.UUID | None:
+    """Who submitted the held file replacement ``job`` was accepted from, or
+    None for any other job."""
+    metadata = job.user_metadata if isinstance(job.user_metadata, dict) else {}
+    stored = metadata.get(HELD_RUN_SUBMITTER_METADATA_KEY)
+    try:
+        return uuid.UUID(stored) if isinstance(stored, str) else None
+    except ValueError:
+        return None
+
+
+def dispatch_attempted():
+    """Predicate: the row carries the dispatch stamp ``commit_attempted_marker`` writes."""
+    return (
+        func.coalesce(IngestJob.user_metadata[COMMIT_ATTEMPTED_METADATA_KEY].astext, "")
+        != ""
+    )
 
 
 # Marks an admin embedding backfill run; the row exists so the
@@ -103,6 +152,13 @@ ADMITTED_CAPABILITY_METADATA_KEY = "admitted_capability"
 # Set when an admin's request under restrict_public_visibility made the data
 # public, which the publish checks they still are.
 ADMITTED_PUBLIC_VISIBILITY_METADATA_KEY = "admitted_public_visibility"
+
+# The id of the publish key that queued, accepted or retried a version 2
+# manifest job, whose limits the publish holds it to.
+ADMITTED_PUBLISH_KEY_METADATA_KEY = "admitted_publish_key"
+
+# A manifest job's request version; a job without it is version 1.
+MANIFEST_VERSION_METADATA_KEY = "manifest_version"
 
 # Set when the door admitted an admin-only raw seed source, a local staging
 # path or a same-bucket object key, which the publish checks they still are.
@@ -192,6 +248,7 @@ PUBLIC_METADATA_KEYS = frozenset(
         "source_type",
         "fan_out_parent_id",
         "all_layers",
+        DATABASE_SOURCE_METADATA_KEY,
         EMBEDDING_BACKFILL_METADATA_KEY,
         # What a manifest's author wrote.
         "record_status",
@@ -204,6 +261,10 @@ PUBLIC_METADATA_KEYS = frozenset(
         "manifest_license",
         "manifest_attribution",
         "manifest_bbox",
+        "manifest_collection_id",
+        MANIFEST_VERSION_METADATA_KEY,
+        "manifest_requested_visibility",
+        "manifest_public_fallback",
         # The outcome.
         "warnings",
         "origin_link_loss",

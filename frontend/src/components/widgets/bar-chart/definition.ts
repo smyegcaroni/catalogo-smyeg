@@ -174,8 +174,9 @@ function groupStat(config: CategoryBarChartConfig | DateBarChartConfig) {
 
 export const barChartWidget = defineWidget<BarChartConfig>({
   type: 'bar_chart',
-  v: 2,
+  v: 3,
   storedVersion: (config) => (needsVersion2(config) ? 2 : 1),
+  filterVersion: 3,
   surfaces: ['dashboard'],
   labelKey: 'types.bar_chart.label',
   i18nKeys: [
@@ -257,11 +258,18 @@ export const barChartWidget = defineWidget<BarChartConfig>({
           date_bucket: config.date_bucket,
           ...groupStat(config),
           limit: config.limit,
+          blank_text_as_null: false,
         };
       default:
         return config.stat === 'count' || config.stat_column === null
-          ? { op: 'value_counts', column: config.column, limit: config.limit }
-          : { op: 'group_by', group_column: config.column, ...groupStat(config), limit: config.limit };
+          ? { op: 'value_counts', column: config.column, limit: config.limit, blank_text_as_null: true }
+          : {
+              op: 'group_by',
+              group_column: config.column,
+              ...groupStat(config),
+              limit: config.limit,
+              blank_text_as_null: true,
+            };
     }
   },
   // Bars that aren't values of one column name none, so the host passes no onSelect.

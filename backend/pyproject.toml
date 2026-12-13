@@ -1,13 +1,14 @@
 [project]
 name = "geolens-backend"
-version = "1.30.0"
+version = "1.37.0"
 description = "PostGIS-native GIS data catalog"
 # Dockerfile pins the tested runtime; 3.13 is the compatibility floor.
 requires-python = ">=3.13"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
-    "fastapi[standard]>=0.141.1",
+    "fastapi>=0.141.1",
+    "uvicorn[standard]>=0.42.0",
     "sqlalchemy[asyncio]>=2.0.52",
     "asyncpg>=0.29.0",
     "alembic>=1.19.1",
@@ -20,7 +21,8 @@ dependencies = [
     # JWKS fetch, HMAC key-confusion, detached-JWS DoS). Do not lower this floor.
     "pyjwt>=2.13.0",
     "pwdlib[bcrypt]>=0.3.1",
-    "procrastinate>=3.9.0",
+    # 3.12 changes the job queue schema; upgrading needs a migration of its own.
+    "procrastinate>=3.9.0,<3.12",
     "psycopg>=3.3.4",
     "shapely>=2.0",
     "pygeofilter[backend-sqlalchemy]>=0.4.0",
@@ -88,6 +90,8 @@ dev = [
     "moto[s3]>=5.2.2",
     "fakeredis[lua]>=2.37.0",
     "pystac>=1.15.2",
+    # test_cli_round_trip drives the CLI through typer's CliRunner.
+    "typer>=0.25.0,<0.30",
 ]
 # CI's pre-commit job installs only this group.
 pre-commit = ["pre-commit"]
@@ -114,7 +118,6 @@ max-complexity = 15
 "app/processing/ai/chat_actions.py" = ["C901"]
 "app/processing/ai/metadata_service.py" = ["C901"]
 "app/processing/ai/streaming.py" = ["C901"]
-"app/processing/export/router.py" = ["C901"]
 "app/processing/ingest/tasks_raster.py" = ["C901"]
 "app/processing/ingest/tasks_vector.py" = ["C901"]
 "app/processing/ingest/tasks_vrt.py" = ["C901"]

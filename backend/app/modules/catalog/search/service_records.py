@@ -19,6 +19,7 @@ from app.core.config import settings
 from app.core.geo import extent_to_bbox, shown_extent, shows_mosaic_size
 from app.core.pointcloud import POINTCLOUD_MEDIA_TYPE, pointcloud_path
 from app.core.raster_bands import band_display_name, stac_band_nodata
+from app.core.temporal import rfc3339_bound
 from app.core.record_types import RASTER_FAMILY_RECORD_TYPES, capabilities
 from app.core.tile_scope import (
     republished_tile_url,
@@ -32,6 +33,7 @@ from app.modules.catalog.datasets.domain.source_freshness import (
 )
 from app.modules.catalog.records.localization import select_localized_record_text
 from app.modules.catalog.search.record_metadata import (
+    PROPRIETARY_LICENSE,
     build_contacts,
     build_external_ids,
     build_themes,
@@ -52,6 +54,8 @@ _FORMAT_MEDIA = {
     "parquet": "application/vnd.apache.parquet",
     "fgb": "application/vnd.flatgeobuf",
     "pmtiles": "application/vnd.pmtiles",
+    "kml": "application/vnd.google-earth.kml+xml",
+    "kmz": "application/vnd.google-earth.kmz",
 }
 
 _RASTER_FORMAT_MEDIA = {
@@ -100,12 +104,15 @@ def build_assets(
     storage_provider: "StorageProvider | None" = None,
     public_app_url: str | None = None,
     cog_download: bool = False,
+    raster_meta: Mapping | None = None,
 ) -> dict:
     """Build a modality-aware unified assets dict for a dataset.
 
     ``cog_download``: the caller may use the COG download route, so a
     raster's stored data-role assets are advertised: a signed URL on S3,
     the route on any other store.
+
+    ``raster_meta``: its quicklook pointers advertise quicklooks no row names.
 
     The raster/VRT ``raster_tiles`` asset uses ``public_app_url``
     (nginx-rewritten to the tile proxy), not ``/api``; every other
@@ -195,6 +202,7 @@ def build_assets(
             "roles": ["data"],
         }
 
+    proxy_routes = _proxied_raster_asset_routes(dataset, record_type, record_status)
     # Merge DatasetAsset rows -- takes precedence on key conflict
     stac_built = _build_stac_assets(
         stac_asset_rows,
@@ -202,12 +210,34 @@ def build_assets(
         storage_backend=storage_backend,
         public_api_url=public_api_url,
         storage_provider=storage_provider,
-        proxy_routes=_proxied_raster_asset_routes(dataset, record_type, record_status),
+        proxy_routes=proxy_routes,
         cog_download=cog_download,
     )
     assets.update(stac_built)
+    # A mosaic's quicklooks link only to the route, which refuses a mosaic
+    # that reaches past a member; a signed storage URL would not.
+    if record_type == "vrt_dataset":
+        assets.pop("thumbnail", None)
+        assets.pop("overview", None)
+    for key, column, title in _QUICKLOOK_ASSETS:
+        if proxy_routes and raster_meta and raster_meta.get(column):
+            assets.setdefault(
+                key,
+                {
+                    "href": build_url(proxy_routes[key], base_url=public_api_url),
+                    "type": "image/png",
+                    "roles": [key],
+                    "title": title,
+                },
+            )
 
     return assets
+
+
+_QUICKLOOK_ASSETS = (
+    ("thumbnail", "quicklook_256_uri", "Quicklook (256px)"),
+    ("overview", "quicklook_512_uri", "Quicklook (512px)"),
+)
 
 
 def _proxied_raster_asset_routes(
@@ -223,7 +253,7 @@ def _proxied_raster_asset_routes(
     cache-key params: that route is cached publicly, and a replaced raster
     must not show the old images.
     """
-    if not (record_status == "published" and record_type == "raster_dataset"):
+    if not (record_status == "published" and record_type in RASTER_FAMILY_RECORD_TYPES):
         return None
     version = tile_template_params(
         getattr(dataset, "tile_cache_version", None),
@@ -373,7 +403,7 @@ def dataset_to_ogc_record(
     elif _ts is not None and _te is not None:
         stac_datetime = None
         stac_start_datetime = f"{_ts.isoformat()}T00:00:00Z"
-        stac_end_datetime = f"{_te.isoformat()}T00:00:00Z"
+        stac_end_datetime = rfc3339_bound(_te, end=True)
     else:
         stac_datetime = (
             record.created_at.isoformat().replace("+00:00", "Z")
@@ -394,7 +424,7 @@ def dataset_to_ogc_record(
     keywords = [keyword.keyword for keyword in record.keywords]
     if not keywords:
         keywords = list(record.theme_category or [])
-    license_value = record.license or "proprietary"
+    license_value = record.license or PROPRIETARY_LICENSE
 
     # Used for has_quicklook and formats below and for the STAC raster block.
     record_type = getattr(record, "record_type", "vector_dataset") or "vector_dataset"
@@ -551,6 +581,7 @@ def dataset_to_ogc_record(
             record_status=record.record_status or "draft",
             storage_backend=settings.storage_provider,
             public_app_url=public_app_url,
+            raster_meta=raster_meta,
         ),
     }
 

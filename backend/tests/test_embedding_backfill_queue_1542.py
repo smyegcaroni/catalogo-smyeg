@@ -37,9 +37,9 @@ from app.modules.admin import backfill_jobs, router as admin_router
 from app.modules.admin.backfill_jobs import run_embedding_backfill
 from app.platform.jobs.models import (
     ACTIVE_BACKFILL_INDEX_NAME,
+    COMMIT_ATTEMPTED_METADATA_KEY,
     EMBEDDING_BACKFILL_METADATA_KEY,
     IngestJob,
-    commit_attempted_marker,
 )
 from app.platform.jobs.router import get_retry_capability
 from app.processing.embeddings import backfill as backfill_module
@@ -145,14 +145,14 @@ async def _stale_job(
         # measuring a different pass.
         user_metadata=(
             {
-                **commit_attempted_marker(),
+                COMMIT_ATTEMPTED_METADATA_KEY: old.isoformat(),
                 EMBEDDING_BACKFILL_METADATA_KEY: {
                     "force": True,
                     "operation_id": f"sweep-pin-{uuid.uuid4().hex[:8]}",
                 },
             }
             if backfill
-            else {"file_type": "vector", **commit_attempted_marker()}
+            else {"file_type": "vector", COMMIT_ATTEMPTED_METADATA_KEY: old.isoformat()}
         ),
     )
     session.add(job)
@@ -248,6 +248,7 @@ async def test_enqueue_returns_promptly_instead_of_waiting_for_the_run(
         session, *, force=False, should_continue=None, on_progress=None
     ):
         backfill_started.set()
+        # test-wait: stands in for a backfill still running when the second request arrives
         await anyio.sleep(2.0)
         return {"processed": 0, "created": 0, "skipped": 0, "errors": 0}
 
@@ -791,11 +792,23 @@ async def test_a_run_the_worker_never_claims_still_reaches_a_terminal_record(
     job_id = resp.json()["job_id"]
 
     # Age the queued row past the pending-abandonment policy and let the real
-    # reaper take it, before the worker ever picks the delivery up.
+    # reaper take it, before the worker ever picks the delivery up. The
+    # pending clock runs from the dispatch, so that is aged too.
+    old = datetime.now(timezone.utc) - timedelta(hours=3)
     await test_db_session.execute(
         update(IngestJob)
         .where(IngestJob.id == uuid.UUID(job_id))
-        .values(created_at=datetime.now(timezone.utc) - timedelta(hours=3))
+        .values(
+            created_at=old,
+            user_metadata=IngestJob.user_metadata.op("||")(
+                func.jsonb_build_object(
+                    "staged_at",
+                    old.isoformat(),
+                    COMMIT_ATTEMPTED_METADATA_KEY,
+                    old.isoformat(),
+                )
+            ),
+        )
     )
     await test_db_session.commit()
     await fail_stale_jobs(test_db_session)
@@ -953,6 +966,7 @@ async def test_two_concurrent_transactions_cannot_both_create_an_active_run(
         # Give it room to either block or fail. Blocking is the correct
         # behaviour: PostgreSQL cannot decide uniqueness until the first
         # transaction resolves.
+        # test-wait: gives the second insert room to fail; blocking on the key is correct
         await asyncio.sleep(0.5)
         assert not contender.done(), (
             "the second insert did not contend for the key — the two "
@@ -1821,6 +1835,7 @@ async def test_one_run_gets_one_terminal_entry_whoever_writes_it_first(
     import asyncio as _asyncio
 
     worker = _asyncio.create_task(run_embedding_backfill(**kwargs))
+    # test-wait: lets the worker start and backdate its lease before the poll
     await _asyncio.sleep(0.2)
     poll = await client.get(f"/jobs/{job_id}", headers=admin_auth_header)
     assert poll.status_code == 200

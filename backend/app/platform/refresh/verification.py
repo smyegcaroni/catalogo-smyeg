@@ -4,9 +4,34 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from typing import Any
+
+from app.core.failure_reason import FixedReason
+
+# The dataset version a held file replacement was held against, which its
+# acceptance must still find live. A manifest version 2 run keeps it under its
+# own key: an earlier API's accept reads only the first, finds none and refuses
+# the run as superseded, consuming nothing, instead of queueing it for a worker
+# that would publish it without judging it again.
+LIVE_VERSION_KEY = "live_version"
+MANIFEST_V2_LIVE_VERSION_KEY = "manifest_v2_live_version"
+
+
+def held_version_key(job_metadata: dict[str, Any]) -> str:
+    """The key a held run of this job stores its live version under."""
+    if job_metadata.get("manifest_version") == "2":
+        return MANIFEST_V2_LIVE_VERSION_KEY
+    return LIVE_VERSION_KEY
+
+
+def held_live_version(verification: dict[str, Any]) -> Any:
+    """The live version a held run stored, under either key."""
+    if LIVE_VERSION_KEY in verification:
+        return verification[LIVE_VERSION_KEY]
+    return verification.get(MANIFEST_V2_LIVE_VERSION_KEY)
+
 
 # Why a held file replacement can no longer be accepted: its acceptance would
 # publish an upload over data that replaced what the run was compared with.
@@ -313,6 +338,57 @@ def canonical_service_source_binding_fingerprint(source_binding: dict[str, Any])
     ).hexdigest()
 
 
+DATABASE_SINGLE_READ_POLICY = "database_single_read_v1"
+
+
+def canonical_database_source_binding_fingerprint(
+    source_binding: dict[str, Any],
+) -> str:
+    """Fingerprint a database binding: its connection name, schema and table.
+
+    The name is the identity, so pointing the connection at another server
+    keeps the fingerprint, as the binding does.
+    """
+    payload = {}
+    for key in ("connection", "schema", "table"):
+        value = source_binding.get(key)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"database source binding requires a {key}")
+        payload[key] = value
+    return hashlib.sha256(
+        json.dumps(
+            {"kind": "database", **payload},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode()
+    ).hexdigest()
+
+
+def canonical_source_binding_fingerprint(origin_ref: dict[str, Any]) -> str:
+    """The fingerprint of a stored ``origin_ref`` under its own kind's rule."""
+    if origin_ref.get("kind") == "database":
+        return canonical_database_source_binding_fingerprint(origin_ref)
+    return canonical_service_source_binding_fingerprint(origin_ref)
+
+
+def verify_database_refresh(
+    *, fetched_feature_count: int | None, **evidence: Any
+) -> dict[str, Any]:
+    """``database_single_read_v1``: the decision for a staged database read.
+
+    One statement read the table, so the rows it returned are the source
+    count: no count or id-set rejection applies and the count is never
+    unavailable. The review reasons do, ``empty_result`` among them.
+    """
+    return verify_service_refresh(
+        expected_feature_count=fetched_feature_count,
+        fetched_feature_count=fetched_feature_count,
+        binding_fingerprint=canonical_database_source_binding_fingerprint,
+        **evidence,
+    )
+
+
 def verify_service_refresh(
     *,
     source_binding: dict[str, Any],
@@ -329,6 +405,9 @@ def verify_service_refresh(
     accepted_run_id: str | None = None,
     data_revision_baseline: int | None = None,
     data_revision: int | None = None,
+    binding_fingerprint: Callable[
+        [dict[str, Any]], str
+    ] = canonical_service_source_binding_fingerprint,
 ) -> dict[str, Any]:
     """Return durable evidence and a publication decision for a staged fetch.
 
@@ -419,9 +498,7 @@ def verify_service_refresh(
     return {
         "decision": decision,
         "source_binding": source_binding,
-        "source_binding_fingerprint": canonical_service_source_binding_fingerprint(
-            source_binding
-        ),
+        "source_binding_fingerprint": binding_fingerprint(source_binding),
         "source_count": expected_feature_count,
         "fetched_count": fetched_feature_count,
         "count_status": count_status,
@@ -445,10 +522,11 @@ def verify_service_refresh(
 def refresh_rejection_diagnostic(verification: dict[str, Any]) -> tuple[str, str]:
     """Describe the highest-priority hard verification failure."""
     if verification.get("count_status") == "mismatched":
-        return (
-            "source_count_mismatch",
+        reason = FixedReason(
             "The staged row count did not match the source count.",
+            code="source_count_mismatch",
         )
+        return reason.code, reason
 
     coverage = verification.get("arcgis_id_coverage")
     if isinstance(coverage, dict):

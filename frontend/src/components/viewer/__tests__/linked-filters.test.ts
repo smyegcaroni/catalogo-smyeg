@@ -31,6 +31,40 @@ const linkedPick = (widgetId: string, layerId: string, selection: WidgetSelectio
   cql2: selectionCql2(layer(layerId), selection)!,
 });
 
+describe('a null pick on a text column', () => {
+  const nullPick = pick([null, 'Residential']);
+  const matches = (filter: FilterSpecification, properties: Record<string, unknown>) =>
+    featureFilter(filter as never, 'filter').filter({ zoom: 0 }, { type: 1, properties } as never);
+
+  it('keeps empty text on the map, as the aggregate endpoint counts it', () => {
+    const filter = selectionFilter(nullPick, 'text');
+    expect(matches(filter, {})).toBe(true);
+    expect(matches(filter, { land_use: '' })).toBe(true);
+    expect(matches(filter, { land_use: 'Residential' })).toBe(true);
+    expect(matches(filter, { land_use: 'Commercial' })).toBe(false);
+  });
+
+  it('asks the server for the same rows', () => {
+    expect(selectionCql2(layer('a'), nullPick)).toEqual({
+      op: 'or',
+      args: [
+        { op: 'in', args: [{ property: 'land_use' }, ['Residential']] },
+        {
+          op: 'or',
+          args: [
+            { op: 'isNull', args: [{ property: 'land_use' }] },
+            { op: '=', args: [{ property: 'land_use' }, ''] },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('leaves a number column to plain null', () => {
+    expect(matches(selectionFilter(pick([null], 'floors'), 'integer'), { floors: 0 })).toBe(false);
+  });
+});
+
 describe('selectionFilter', () => {
   it('keeps the picked text values, numbers and empty values, as the server reads them too', () => {
     expect(cql2(selectionFilter(pick(['Residential', 'Commercial'])))).toEqual({
@@ -147,7 +181,13 @@ describe('linkMapLayers', () => {
           op: 'or',
           args: [
             { op: 'in', args: [{ property: 'land_use' }, ['Residential']] },
-            { op: 'isNull', args: [{ property: 'land_use' }] },
+            {
+              op: 'or',
+              args: [
+                { op: 'isNull', args: [{ property: 'land_use' }] },
+                { op: '=', args: [{ property: 'land_use' }, ''] },
+              ],
+            },
           ],
         },
       ],
@@ -274,6 +314,13 @@ describe('linkMapLayers on a bounded cluster', () => {
     expect(matches(lowerBin, { r: f(0.2) })).toBe(false);
   });
 
+  it('keeps a real histogram\'s first and last bin pickable at the float4 limit', () => {
+    const max = 3.4028234663852886e38;
+    const layer = pointLayer(false, 'r', 'real');
+    expect(selectionCql2(layer, range('r', -max, -2e38))).not.toBeNull();
+    expect(selectionCql2(layer, range('r', 2e38, max, true))).not.toBeNull();
+  });
+
   it('sends a real column\'s range as float4 edges, so the server\'s rounding keeps the bin\'s own values', () => {
     const f = Math.fround;
     // 0.35 as a float4 sits just below 0.35, so a plain 0.35 edge rounds to it and drops the point from [0.3, 0.35).
@@ -344,6 +391,7 @@ describe('widgetFilter', () => {
     const result = widgetFilter(layer('a', ['==', ['get', 'zone'], 'A']), [residential]);
     expect(result).toEqual({
       savedIgnored: false,
+      ownUnsupported: false,
       filter: {
         op: 'and',
         args: [
@@ -352,13 +400,14 @@ describe('widgetFilter', () => {
         ],
       },
     });
-    expect(widgetFilter(layer('a'), [])).toEqual({ savedIgnored: false, filter: null });
+    expect(widgetFilter(layer('a'), [])).toEqual({ savedIgnored: false, ownUnsupported: false, filter: null });
   });
 
   it('sends a legacy saved filter with the picks', () => {
     const residential = selectionCql2(layer('a'), pick(['Residential']))!;
     expect(widgetFilter(layer('a', ['in', 'zone', 'A', 'C'] as FilterSpecification), [residential])).toEqual({
       savedIgnored: false,
+      ownUnsupported: false,
       filter: {
         op: 'and',
         args: [
@@ -374,7 +423,29 @@ describe('widgetFilter', () => {
     const result = widgetFilter(layer('a', ['>', ['length', ['get', 'zone']], 3]), [residential]);
     expect(result).toEqual({
       savedIgnored: true,
+      ownUnsupported: false,
       filter: { op: 'in', args: [{ property: 'land_use' }, ['Residential']] },
     });
+  });
+
+  it("ANDs the layer's filter, the widget's own filter and the picks, in that order", () => {
+    const residential = selectionCql2(layer('a'), pick(['Residential']))!;
+    const own: FilterSpecification = ['>=', ['get', 'floors'], 3];
+    expect(widgetFilter(layer('a', ['==', ['get', 'zone'], 'A']), [residential], own)).toEqual({
+      savedIgnored: false,
+      ownUnsupported: false,
+      filter: { op: 'and', args: [cql2(['==', ['get', 'zone'], 'A']), cql2(own), residential] },
+    });
+  });
+
+  it("sends an unfiltered layer's widget filter as that layer would send it as its own filter", () => {
+    const own: FilterSpecification = ['all', ['>=', ['get', 'floors'], 3], ['==', ['get', 'zone'], 'A']];
+    expect(widgetFilter(layer('a'), [], own)).toEqual(widgetFilter(layer('a', own), []));
+  });
+
+  it('reports an own filter it cannot send instead of dropping it', () => {
+    const narrowed = { ...layer('a'), column_info: columns.filter((column) => column.name !== 'zone') };
+    const result = widgetFilter(narrowed as SharedLayerResponse, [], ['==', ['get', 'zone'], 'A']);
+    expect(result).toEqual({ savedIgnored: false, ownUnsupported: true, filter: null });
   });
 });

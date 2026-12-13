@@ -36,9 +36,13 @@ from app.core.service_tokens import (
 
 from app.core.db.tenant_session import tenant_task
 from app.platform.dataset_origin import (
+    KEEP,
     BoundPointer,
+    SourceBinding,
+    StacSource,
     bound_pointer,
-    set_dataset_origin,
+    read_source,
+    restamp,
 )
 from app.platform.refresh.credentials import (
     CredentialExpiredError,
@@ -53,7 +57,16 @@ from app.processing.ingest.publication import (
     Verdict,
     settle_replacement,
 )
-from app.processing.ingest.tasks_common import _bind_task_log_context, task_app
+from app.platform.storage.remote_quicklook import (
+    discard_remote_quicklooks,
+    draw_remote_quicklooks,
+    stretch_is_known,
+)
+from app.processing.ingest.tasks_common import (
+    _bind_task_log_context,
+    cleanup_step,
+    task_app,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -192,10 +205,8 @@ _CRS_UNIDENTIFIED_MESSAGE = (
 )
 
 
-def _stac_pointers(
-    origin_ref: dict | None,
-) -> tuple[str, str | None, str | None, str | None, str | None, str | None]:
-    """``(item_href, item_id, collection_id, asset_href, asset_key, url)``.
+def _stac_source(origin_ref: Any) -> StacSource:
+    """The stored STAC binding this refresh re-resolves.
 
     Raises when there is no ``item_href``: only the item document can answer
     where an asset moved to (the asset href answers a different question). A
@@ -204,23 +215,15 @@ def _stac_pointers(
     the worker's own copy of that refusal, since the binding could have
     changed since.
     """
-    ref = origin_ref or {}
-    item_href = ref.get("item_href")
-    if not item_href:
+    source = read_source("stac", origin_ref)
+    if not isinstance(source, StacSource):
         raise StacRefreshError(
             "This dataset's source binding does not record the STAC item its "
             "asset was published in, so there is nothing to re-resolve "
             "against. Re-import it from the catalog to record one.",
             error_code=_ERROR_CODE_GENERIC,
         )
-    return (
-        item_href,
-        ref.get("item_id"),
-        ref.get("collection_id"),
-        ref.get("asset_href"),
-        ref.get("asset_key"),
-        ref.get("url"),
-    )
+    return source
 
 
 def _failure_for(resolution: Any) -> StacRefreshError:
@@ -283,10 +286,10 @@ def _rebind(
 ) -> None:
     """Point the dataset at where the publisher now says its asset is.
 
-    Through ``set_dataset_origin``, the only door into ``origin_ref``, which
+    Through ``restamp``, the only door into ``origin_ref``, whose binding
     applies the per-kind key allowlist: a resolution carrying an extra
     field raises here rather than widening a STAC binding (ADR-002
-    invariant 4).
+    invariant 4). The caller writes the verdict and freshness after it.
 
     ``collection_id`` is the stored value or, for a binding that never had
     one, the value the resolution verified against, read from the stored
@@ -303,13 +306,7 @@ def _rebind(
     when it did not, so a token-less success clears the marker the same way
     the service path's does. Never the credential.
     """
-    set_dataset_origin(
-        dataset,
-        "stac",
-        uri=resolution.asset_href,
-        # Carried forward unchanged: a refresh re-resolves a binding, it does
-        # not re-point it at a catalog the caller never submitted.
-        url=catalog_url,
+    binding = SourceBinding.stac(
         asset_href=resolution.asset_href,
         item_href=resolution.item_href,
         # Written back on every rebind, so a dataset imported before the id
@@ -317,8 +314,13 @@ def _rebind(
         item_id=resolution.item_id,
         collection_id=collection_id,
         asset_key=resolution.asset_key,
-        auth_required=auth_required,
+        # Carried forward unchanged: a refresh re-resolves a binding, it does
+        # not re-point it at a catalog the caller never submitted.
+        url=catalog_url,
+        auth_required=bool(auth_required),
     )
+    # project_refresh_success dates the contact once the run commits.
+    restamp(dataset, binding, contacted_at=None, refreshed_at=KEEP)
 
 
 def _pixel_geometry(described: dict) -> dict:
@@ -422,35 +424,75 @@ async def _repoint_remote_asset(
     )
 
 
-async def _stored_nodata_is_missing(dataset_id: uuid.UUID) -> bool:
-    """Whether this dataset's remote raster row still has no nodata.
+async def _stored_remote_raster(dataset_id: uuid.UUID) -> Any:
+    """This dataset's remote raster row as ``fetch()`` needs it, or None.
 
     Read in its own short session, since the catalog locks the write step
-    takes afterward must not wait behind it. True for a row with none yet, so
-    ``fetch()`` knows the repair read is worth asking for at all; a dataset
-    without any remote raster row reads the same way and repairs nothing.
+    takes afterward must not wait behind it.
     """
     from app.core.db import async_session
     from app.processing.raster.models import RasterAsset
 
     async with async_session() as session:
-        nodata = await session.scalar(
-            select(RasterAsset.nodata).where(
-                RasterAsset.dataset_id == dataset_id,
-                RasterAsset.storage_backend == "remote",
+        return (
+            await session.execute(
+                select(
+                    RasterAsset.nodata,
+                    RasterAsset.band_count,
+                    RasterAsset.dtype,
+                    RasterAsset.band_info,
+                    RasterAsset.quicklook_256_uri,
+                    RasterAsset.quicklook_512_uri,
+                ).where(
+                    RasterAsset.dataset_id == dataset_id,
+                    RasterAsset.storage_backend == "remote",
+                )
+            )
+        ).one_or_none()
+
+
+async def _point_at_quicklooks(
+    session: Any, dataset_uuid: uuid.UUID, keys: tuple[str, str] | None
+) -> tuple[str, ...] | None:
+    """Point the remote raster row at newly drawn quicklooks, or at none.
+
+    Returns the keys this replaces, or None when the dataset has no remote
+    row any more.
+    """
+    from app.processing.raster.models import RasterAsset
+
+    scope = (
+        RasterAsset.dataset_id == dataset_uuid,
+        RasterAsset.storage_backend == "remote",
+    )
+    previous = (
+        await session.execute(
+            select(RasterAsset.quicklook_256_uri, RasterAsset.quicklook_512_uri).where(
+                *scope
             )
         )
-    return nodata is None
+    ).one_or_none()
+    if previous is None:
+        return None
+    await session.execute(
+        update(RasterAsset)
+        .where(*scope)
+        .values(
+            quicklook_256_uri=keys[0] if keys else None,
+            quicklook_512_uri=keys[1] if keys else None,
+        )
+    )
+    return tuple(key for key in previous if key is not None)
 
 
-async def _repair_remote_nodata(
-    session: Any, dataset_uuid: uuid.UUID, nodata: str
+async def _repair_remote_header(
+    session: Any, dataset_uuid: uuid.UUID, repaired: dict[str, Any]
 ) -> None:
-    """Backfill nodata alone, for the asset ``fetch()`` did not re-describe.
+    """Backfill missing nodata, band count and dtype for an unmoved asset.
 
-    Scoped like ``_repoint_remote_asset``: a remote row only. Every other
-    structural column is left as it was: an unmoved asset was not
-    re-probed for anything else.
+    Scoped like ``_repoint_remote_asset``: a remote row only. A stored value
+    is never overwritten, and every other structural column is left as it
+    was: an unmoved asset was not re-probed for anything else.
     """
     from app.processing.raster.models import RasterAsset
 
@@ -460,7 +502,12 @@ async def _repair_remote_nodata(
             RasterAsset.dataset_id == dataset_uuid,
             RasterAsset.storage_backend == "remote",
         )
-        .values(nodata=nodata)
+        .values(
+            **{
+                column: func.coalesce(getattr(RasterAsset, column), value)
+                for column, value in repaired.items()
+            }
+        )
     )
 
 
@@ -527,29 +574,40 @@ class _StacRefresh:
         # The binding this attempt resolves against, for the write's fence and
         # the failure's stamp. None until the claim reads it.
         self.bound: BoundPointer | None = None
+        # Quicklooks this attempt stored. The commit that names them owes the
+        # deletion of what they replaced; release() deletes them if none does.
+        self.drawn: tuple[str, str] | None = None
+        self.fill: dict[str, Any] = {}
+        self.redraw = False
 
     def prepare(self, job, dataset, staging_table: str) -> None:
         self.bound = bound_pointer(dataset)
         self.dataset_id = dataset.id
+        self.job_id = str(job.id)
 
     async def fetch(self) -> None:
         from app.platform.extensions import get_processing_port
 
-        (
-            self.item_href,
-            self.item_id,
-            self.collection_id,
-            self.asset_href,
-            self.asset_key,
-            self.catalog_url,
-        ) = _stac_pointers(self.bound.origin_ref)
+        source = _stac_source(self.bound.origin_ref)
+        self.item_href = source.item_href
+        self.item_id = source.item_id
+        self.collection_id = source.collection_id
+        self.asset_href = source.asset_href
+        self.asset_key = source.asset_key
+        self.catalog_url = source.catalog_url
+        self.marked_before = source.auth_required
         # Redeemed after the claim, so a delivery that loses it spends nothing.
         self.credential = _claimed_credential(
             await resolve_worker_credential(None, self.credential_ref)
         )
         # Read in its own short session, closed before the write step takes
         # any catalog lock.
-        repair_nodata = await _stored_nodata_is_missing(self.dataset_id)
+        stored = await _stored_remote_raster(self.dataset_id)
+        repair_nodata = stored is None or None in (
+            stored.nodata,
+            stored.band_count,
+            stored.dtype,
+        )
         self.resolution = await get_processing_port().resolve_stac_binding(
             item_href=self.item_href,
             item_id=self.item_id,
@@ -564,6 +622,47 @@ class _StacRefresh:
         )
         if not self.resolution.resolved:
             raise _failure_for(self.resolution)
+        # A moved asset is drawn from its new description, an unmoved one
+        # without quicklooks from the stored one; a failed draw changes nothing.
+        moved = self.resolution.asset_href != self.asset_href
+        self.fill = {}
+        if stored is not None and not moved:
+            reported = {
+                "nodata": self.resolution.repaired_nodata,
+                "band_count": self.resolution.repaired_band_count,
+                "dtype": self.resolution.repaired_dtype,
+            }
+            self.fill = {
+                column: value
+                for column, value in reported.items()
+                if value is not None and getattr(stored, column) is None
+            }
+        # Band count and dtype set the draw's band and stretch, so filling
+        # either redraws images made without them, unless the stretch would
+        # clip the data without statistics.
+        self.redraw = False
+        if stored is not None and not moved and self.reshaped:
+            self.redraw = stretch_is_known({**stored._mapping, **self.fill})
+        if stored is not None and (
+            moved
+            or stored.quicklook_256_uri is None
+            or stored.quicklook_512_uri is None
+            or self.redraw
+        ):
+            described = (
+                self.resolution.asset_metadata
+                if moved
+                else {**stored._mapping, **self.fill}
+            )
+            drawn = await draw_remote_quicklooks(
+                {self.dataset_id: (self.resolution.asset_href, described or {})}
+            )
+            self.drawn = drawn.get(self.dataset_id)
+
+    @property
+    def reshaped(self) -> bool:
+        """Whether this refresh filled band count or dtype, which quicklooks and the embedding read."""
+        return bool({"band_count", "dtype"} & self.fill.keys())
 
     async def stage(self, session, job, dataset) -> Verdict:
         return PUBLISH
@@ -608,14 +707,13 @@ class _StacRefresh:
         # True or None, never False: the origin_ref allowlist drops a None
         # key, which is how "no credential was used" is spelled.
         auth_required = True if self.credential is not None else None
-        marked_before = (dataset.origin_ref or {}).get("auth_required") is True
         if (
             moved
             or resolution.item_href != self.item_href
             or resolution.item_id != self.item_id
             or resolution.asset_key != self.asset_key
             or learned_collection != self.collection_id
-            or marked_before != (auth_required is True)
+            or self.marked_before != (auth_required is True)
         ):
             _rebind(
                 dataset,
@@ -642,10 +740,18 @@ class _StacRefresh:
                 dataset.record.spatial_extent = func.ST_GeomFromText(
                     bbox_to_extent_wkt(west, south, east, north), 4326
                 )
-        elif resolution.repaired_nodata is not None:
-            # The one column fetch() asked to have repaired, for an asset
-            # not re-described above.
-            await _repair_remote_nodata(session, dataset.id, resolution.repaired_nodata)
+        elif self.fill:
+            # The columns fetch() found missing and the read supplied, for an
+            # asset not re-described above.
+            await _repair_remote_header(session, dataset.id, self.fill)
+        # A moved asset that could not be drawn loses the old images, so the
+        # next refresh draws it rather than showing the previous raster.
+        superseded: tuple[str, ...] = ()
+        # A redraw that failed drops the images drawn without the filled
+        # header, so the next refresh draws them.
+        if self.drawn is not None or moved or self.redraw:
+            replaced = await _point_at_quicklooks(session, dataset.id, self.drawn)
+            superseded = (self.drawn or ()) if replaced is None else replaced
         # Unconditional: an unchanged answer rewrites the same values, and a
         # dataset imported before the row existed gets it.
         await _upsert_origin_data_asset(
@@ -663,15 +769,16 @@ class _StacRefresh:
         # or not anything moved.
         dataset.last_refreshed_at = datetime.now(timezone.utc)
         # A moved asset changes the tiles and the embedding's inputs; a
-        # repaired nodata alone changes only what a tile renders, so it
+        # repaired header columns change only what a tile renders, so it
         # bumps the tile version without asking for a re-embed.
         return Published(
             dataset_version_id=None,
             feature_count=None,
             schema_diff=None,
             contacted_origin=True,
-            tiles_changed=moved or resolution.repaired_nodata is not None,
-            reembed=moved,
+            tiles_changed=moved or bool(self.fill),
+            reembed=moved or self.reshaped,
+            superseded_keys=superseded,
         )
 
     def classify(self, exc: BaseException) -> Failure:
@@ -693,7 +800,10 @@ class _StacRefresh:
     async def release(
         self, *, publication: PublicationCommit | None, failed: bool
     ) -> None:
-        return None
+        if self.drawn is None or publication is not None:
+            return
+        async with cleanup_step("refresh_stac quicklooks", job_id=self.job_id):
+            await discard_remote_quicklooks(self.drawn)
 
 
 @task_app.task(queue="ingest", retry=0)

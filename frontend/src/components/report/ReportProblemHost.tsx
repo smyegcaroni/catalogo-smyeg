@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next';
 import { LifeBuoy } from 'lucide-react';
 import { countDistinctFailures, useReportDialog, useReportEntries } from '@/lib/report';
 import { cn } from '@/lib/utils';
+import { useAuthStore } from '@/stores/auth-store';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { ReportProblemWizard } from './ReportProblemWizard';
 
@@ -23,6 +24,7 @@ export function ReportProblemHost() {
   const { t } = useTranslation('report');
   const open = useReportDialog((s) => s.open);
   const setOpen = useReportDialog((s) => s.setOpen);
+  const sessionEpoch = useAuthStore((s) => s.sessionEpoch);
 
   // Distinct failures, not rows — one unrecovered map error writes
   // both a `maplibre` row and a `console` row, and counting rows would read "2".
@@ -44,7 +46,10 @@ export function ReportProblemHost() {
               className={cn(
                 // bottom-10 (not bottom-4) clears the MapLibre attribution bar
                 // that hugs the bottom-right corner of every map view.
-                'fixed bottom-10 right-4 z-40 inline-flex size-10 items-center justify-center rounded-full border border-destructive/50 bg-background/90 text-destructive shadow-sm backdrop-blur transition-colors duration-200 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                // The map builder sets the variable to move the button onto its tool
+                // rail. A shorter window has no room there under the rail's own
+                // buttons, so the button keeps its corner.
+                'fixed bottom-10 right-4 [@media(min-height:32rem)]:right-[var(--report-button-right,1rem)] z-40 inline-flex size-10 items-center justify-center rounded-full border border-destructive/50 bg-background/90 text-destructive shadow-sm backdrop-blur transition-colors duration-200 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               )}
             >
               <LifeBuoy className="size-5" aria-hidden />
@@ -60,7 +65,10 @@ export function ReportProblemHost() {
           <TooltipContent side="left">{t('button.tooltip')}</TooltipContent>
         </Tooltip>
       )}
-      <ReportProblemWizard open={open} onOpenChange={setOpen} entries={entries} />
+      {/* Keyed on the session: this host outlives a sign-out, which doesn't
+          reload the page, and an unsent draft can name the previous account's
+          private data. A token refresh or profile load keeps the session. */}
+      <ReportProblemWizard key={sessionEpoch} open={open} onOpenChange={setOpen} entries={entries} />
     </>
   );
 }

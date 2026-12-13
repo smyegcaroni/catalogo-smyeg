@@ -20,7 +20,7 @@ import { DrawingToolbar } from '@/components/drawing/DrawingToolbar';
 import { AttributeForm } from '@/components/drawing/AttributeForm';
 import { useTileToken, useInvalidateTileTokens } from '@/hooks/use-tile-token';
 import { isSessionRenewalPending, useTileAuthRecovery, useVisibleTileTokenRefresh } from '@/hooks/use-tile-auth-recovery';
-import { useMapLayers, getSourceLayerName, previewSourceId } from '@/components/maps/hooks/use-map-layers';
+import { useMapLayers, rasterMinzoomFromToken, getSourceLayerName, previewSourceId } from '@/components/maps/hooks/use-map-layers';
 import { computeLargeExtentView, isLargeExtent, isWorldSpanningExtent } from '@/lib/map-extent';
 import { splitBbox, toFitBounds } from '@/lib/bbox';
 import { findElevationColumn } from '@/lib/geo-utils';
@@ -134,6 +134,8 @@ interface DatasetMapProps {
    * all-family renderers. */
   hasGenericGeometry?: boolean;
   datasetId?: string;
+  /** Changes when the dataset's data is replaced (not on feature edits); the map then refits a moved extent. */
+  dataRevision?: string;
   columnInfo?: { name: string; type: string }[] | null;
   containerRef?: RefObject<HTMLDivElement | null>;
   canEdit?: boolean;
@@ -163,6 +165,7 @@ export const DatasetMap = memo(function DatasetMap({
   geometryType,
   hasGenericGeometry,
   datasetId,
+  dataRevision,
   columnInfo,
   containerRef,
   canEdit = false,
@@ -189,7 +192,7 @@ export const DatasetMap = memo(function DatasetMap({
   const tileConfigRef = useRef(tileConfig);
   tileConfigRef.current = tileConfig;
   const tileKind = recordTypeCapabilities(recordType).tileToken;
-  const { data: rawTileToken } = useTileToken(tileKind ? datasetId : undefined);
+  const { data: rawTileToken, isError: tileTokenFailed } = useTileToken(tileKind ? datasetId : undefined);
   // Raster tokens are a separate payload (preformatted tile_url) consumed via
   // the rasterTileUrl prop; the hooks downstream expect the vector shape.
   const tileToken = rawTileToken?.kind === 'vector' ? rawTileToken : null;
@@ -279,6 +282,9 @@ export const DatasetMap = memo(function DatasetMap({
     bounds: bbox,
     tileVersion,
     tileToken,
+    rasterMinzoom: rasterMinzoomFromToken(rawTileToken, tileTokenFailed),
+    // No dataset id means no token request, so there is nothing to wait for.
+    rasterTokenSettled: tileKind !== 'raster' || !datasetId || !!rawTileToken || tileTokenFailed,
     tileConfigCdnBaseUrl: tileConfig?.cdn_base_url ?? undefined,
     mvtSourceLayerPrefix: tileConfig?.mvt_source_layer_prefix,
     mvtSourceLayerReady: tileConfigReady,
@@ -653,6 +659,26 @@ export const DatasetMap = memo(function DatasetMap({
       map.fitBounds(toFitBounds(bbox!), { padding: 60, duration: motionDuration(1000) });
     }
   }, [hasBbox, bbox]);
+
+  // initialViewState only applies at mount, but a re-upload, refresh or raster
+  // swap replaces the data under a live map. A change of `dataRevision` that
+  // also moves the extent queues a refit, which waits for the map to load.
+  // In-place feature edits move the extent without a new revision, and must
+  // not jump the reader's camera.
+  const extentKey = hasBbox ? bbox!.slice(0, 4).join(',') : null;
+  const seenRevisionRef = useRef(dataRevision);
+  const previousExtentKeyRef = useRef(extentKey);
+  const refitPendingRef = useRef(false);
+  useEffect(() => {
+    if (seenRevisionRef.current !== dataRevision) {
+      seenRevisionRef.current = dataRevision;
+      if (previousExtentKeyRef.current !== extentKey) refitPendingRef.current = extentKey !== null;
+    }
+    previousExtentKeyRef.current = extentKey;
+    if (!refitPendingRef.current || !extentKey || !mapInstance) return;
+    refitPendingRef.current = false;
+    handleZoomToExtent();
+  }, [dataRevision, extentKey, mapInstance, handleZoomToExtent]);
 
   const handleToggleFullscreen = useCallback(() => {
     if (!containerRef?.current) return;

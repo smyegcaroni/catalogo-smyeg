@@ -142,6 +142,19 @@ async function seedFolderGroup(
   expect(response.ok(), `Seed folder group failed: ${response.status()} ${await response.text()}`).toBe(true);
 }
 
+const ONE_PIXEL_PNG =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+async function seedMapImages(request: APIRequestContext, mapId: string) {
+  for (const kind of ['thumbnail', 'og-image']) {
+    const response = await request.put(`${BASE_URL}/api/maps/${mapId}/${kind}/`, {
+      headers: authHeaders(),
+      data: { data_uri: ONE_PIXEL_PNG },
+    });
+    expect(response.ok(), `Seed ${kind} failed: ${response.status()} ${await response.text()}`).toBe(true);
+  }
+}
+
 async function createLayeredMap(
   request: APIRequestContext,
   name: string,
@@ -207,6 +220,11 @@ test.describe('Builder residual-risk hardening', () => {
       const groupId = `group-${Date.now()}`;
       const groupName = 'Large mixed group';
       await seedFolderGroup(request, mapId, groupedChildren, groupId, groupName);
+      // The builder captures a thumbnail and a share image when it opens a map
+      // missing either, and the server refuses those uploads with 409 when an
+      // edit lands first. The duplicate below can be that edit, so this map
+      // starts with both.
+      await seedMapImages(request, mapId);
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto(`/maps/${mapId}`);
       await waitForBuilder(page);
@@ -300,6 +318,7 @@ test.describe('Builder residual-risk hardening', () => {
           await route.fallback();
           return;
         }
+        // test-wait: holds each failing tile request briefly in flight before the 503
         await new Promise((resolve) => setTimeout(resolve, 150));
         await route.fulfill({ status: 503, body: '' });
       });
@@ -313,6 +332,7 @@ test.describe('Builder residual-risk hardening', () => {
       await page.route(`**/api/maps/${mapId}`, async (route) => {
         if (route.request().method() === 'PUT' && !failedOnce) {
           failedOnce = true;
+          // test-wait: holds the failing save in flight briefly before the 500
           await new Promise((resolve) => setTimeout(resolve, 250));
           await route.fulfill({
             status: 500,
@@ -340,6 +360,119 @@ test.describe('Builder residual-risk hardening', () => {
       await page.getByRole('button', { name: /history/i }).click();
       await expect(page.getByRole('list', { name: /map edit history/i })).toContainText(/Updated map settings/i, { timeout: 10_000 });
     } finally {
+      await deleteMap(request, mapId);
+    }
+  });
+
+  test('a layer save the diff route refuses fails and leaves another session\'s layer', async ({ page, request, browserName }) => {
+    test.skip(browserName !== 'chromium', 'concurrent-session saves are covered in the primary browser project');
+
+    const { mapId } = await createLayeredMap(request, `E2E Builder Stale Write ${Date.now()}`, 1);
+    const [original] = (await getMapDetails(request, mapId)).layers ?? [];
+    // A second page in the same context shares the rotating refresh cookie
+    // instead of redeeming a copy the first page has already rotated.
+    const a = await page.context().newPage();
+    try {
+      // Session B loads first, and its layer-diff route answers 405.
+      await page.route(`**/api/maps/${mapId}/layers`, async (route) => {
+        if (route.request().method() !== 'PATCH') {
+          await route.fallback();
+          return;
+        }
+        await route.fulfill({ status: 405, contentType: 'application/json', body: JSON.stringify({ detail: 'Method Not Allowed' }) });
+      });
+      await page.goto(`/maps/${mapId}`);
+      await waitForBuilder(page);
+      await expect(page.locator(`#stack-row-${original.id}`)).toBeVisible({ timeout: 10_000 });
+
+      // Session A duplicates the layer and saves.
+      await a.goto(`${BASE_URL}/maps/${mapId}`);
+      await waitForBuilder(a);
+      const duplicated = a.waitForResponse(
+        (response) => response.url().includes(`/api/maps/${mapId}/layers`) && response.request().method() === 'POST',
+      );
+      const row = a.locator(`#stack-row-${original.id}`);
+      await row.hover();
+      await row.locator('[data-kebab-trigger]').click();
+      await a.getByRole('menuitem', { name: /^Duplicate$/i }).click();
+      expect([200, 201]).toContain((await duplicated).status());
+      const aSaved = a.waitForResponse((response) => isMapUpdateResponse(response, mapId));
+      await a.getByRole('button', { name: /save/i }).first().click();
+      expect((await aSaved).status()).toBe(200);
+      const afterA = (await getMapDetails(request, mapId)).layers ?? [];
+      expect(afterA).toHaveLength(2);
+
+      // Session B, unaware of A's layer, changes its own and saves. The save
+      // fails without a map PUT, which would replace the layer list.
+      const bPuts: string[] = [];
+      page.on('request', (req) => {
+        if (req.method() === 'PUT' && new URL(req.url()).pathname === `/api/maps/${mapId}`) bPuts.push(req.url());
+      });
+      await page.locator(`#stack-row-${original.id}`).getByRole('button', { name: /toggle visibility/i }).click();
+      await page.getByRole('button', { name: /save/i }).first().click();
+      await expect(page.getByTestId('builder-save-status')).toHaveAttribute('data-save-status', 'failed');
+      await expect(
+        page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: /failed to save map/i }),
+      ).toBeVisible();
+      expect(bPuts).toHaveLength(0);
+
+      const afterB = (await getMapDetails(request, mapId)).layers ?? [];
+      expect(afterB.map((l) => l.id).sort()).toEqual(afterA.map((l) => l.id).sort());
+    } finally {
+      await a.close();
+      await deleteMap(request, mapId);
+    }
+  });
+
+  test('a save from a tab that missed another tab\'s layer delete is refused, and Reload shows that delete', async ({ page, request, browserName }) => {
+    test.skip(browserName !== 'chromium', 'concurrent-session saves are covered in the primary browser project');
+
+    const { mapId } = await createLayeredMap(request, `E2E Builder Two Tabs ${Date.now()}`, 2);
+    const [kept, removed] = (await getMapDetails(request, mapId)).layers ?? [];
+    // Same context, so both tabs share the rotating refresh cookie.
+    const a = page;
+    const b = await page.context().newPage();
+    try {
+      await a.goto(`/maps/${mapId}`);
+      await waitForBuilder(a);
+      await expect(a.locator(`#stack-row-${removed.id}`)).toBeVisible({ timeout: 10_000 });
+      await b.goto(`${BASE_URL}/maps/${mapId}`);
+      await waitForBuilder(b);
+
+      // Tab B deletes a layer, then saves.
+      const row = b.locator(`#stack-row-${removed.id}`);
+      await row.hover();
+      await row.locator('[data-kebab-trigger]').click();
+      await b.getByRole('menuitem', { name: /^Delete layer$/i }).click();
+      const deleted = b.waitForResponse(
+        (response) => response.url().includes(`/api/maps/${mapId}/layers/${removed.id}`) && response.request().method() === 'DELETE',
+      );
+      await b.getByRole('button', { name: /^Delete$/i }).click();
+      expect((await deleted).status()).toBe(204);
+      const bSave = b.getByRole('button', { name: /save/i }).first();
+      if (await bSave.isEnabled()) {
+        const bSaved = b.waitForResponse((response) => isMapUpdateResponse(response, mapId));
+        await bSave.click();
+        expect((await bSaved).status()).toBe(200);
+      }
+      const afterB = (await getMapDetails(request, mapId)).layers ?? [];
+      expect(afterB.map((l) => l.id)).toEqual([kept.id]);
+
+      // Tab A, which still shows the deleted layer, edits a layer and saves.
+      await a.locator(`#stack-row-${kept.id}`).getByRole('button', { name: /toggle visibility/i }).click();
+      await a.getByRole('button', { name: /save/i }).first().click();
+      await expect(a.getByTestId('builder-save-status')).toHaveAttribute('data-save-status', 'failed');
+      const conflict = a.locator('[data-sonner-toast]').filter({ hasText: /changed in another session/i });
+      await expect(conflict).toBeVisible();
+      expect((await getMapDetails(request, mapId)).layers ?? []).toEqual(afterB);
+
+      // Reload discards A's edit and shows B's delete.
+      await conflict.getByRole('button', { name: /reload/i }).click();
+      await waitForBuilder(a);
+      await expect(a.locator(`#stack-row-${kept.id}`)).toBeVisible({ timeout: 10_000 });
+      await expect(a.locator(`#stack-row-${removed.id}`)).toHaveCount(0);
+    } finally {
+      await b.close();
       await deleteMap(request, mapId);
     }
   });
@@ -407,9 +540,11 @@ test.describe('Builder residual-risk hardening', () => {
       await page.getByRole('button', { name: /close panel/i }).click();
 
       await page.getByRole('button', { name: /ask ai|ai unavailable/i }).click();
-      await expect(page.getByRole('dialog')).toBeVisible();
+      const aiSheet = page.getByRole('dialog');
+      await expect(aiSheet).toBeVisible();
+      // The page keeps empty live regions outside the sheet, so look inside it.
       await expect(
-        page.getByRole('status').or(page.getByPlaceholder(/describe a map change/i)).first(),
+        aiSheet.getByRole('status').or(aiSheet.getByPlaceholder(/describe a map change/i)).first(),
       ).toBeVisible({ timeout: 10_000 });
 
       const hasHorizontalOverflow = await page.evaluate(

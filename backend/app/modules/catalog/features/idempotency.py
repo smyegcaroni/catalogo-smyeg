@@ -101,30 +101,66 @@ async def current_table_oid(db: AsyncSession, table_name: str) -> int | None:
     )
 
 
+async def _relation_kind(db: AsyncSession, table_name: str) -> str | None:
+    """The ``pg_class.relkind`` of a dataset's relation, None when it is missing."""
+    return await db.scalar(
+        text(
+            "SELECT relkind::text FROM pg_class WHERE oid = to_regclass("
+            "format('%I.%I', CAST(:schema AS text), CAST(:table AS text)))"
+        ),
+        {"schema": tenant_data_schema(current_tenant_var.get()), "table": table_name},
+    )
+
+
 async def held_table_oid(db: AsyncSession, table_name: str) -> int | None:
     """The oid of the physical table behind a dataset, taking hold of it first.
 
-    The read's lock lasts until the transaction ends, so no swap or overwrite
-    can replace the table between this and a later write in the transaction.
+    The ACCESS SHARE lock lasts until the transaction ends, so no swap or
+    overwrite can replace the table between this and a later write in the
+    transaction.
     """
     quoted = get_catalog_port().quote_table(table_name)
-    await db.execute(text(f"SELECT FROM {quoted} LIMIT 0"))
+    # The planner proves a constant-false filter empty, so no scan of a foreign
+    # child or foreign table is planned or started and its server is never
+    # contacted, yet every relation the statement names is locked.
+    # codeql[py/sql-injection] table identifier from quote_table, which validates it
+    await db.execute(text(f"SELECT FROM {quoted} WHERE false"))
     return await current_table_oid(db, table_name)
 
 
-async def current_row_xmin(
+async def current_row_version(
     db: AsyncSession, table_name: str, gid: int, *, lock: bool = False
 ) -> int | None:
-    """The ``xmin`` of a feature's row, which changes when a transaction writes it.
+    """A feature row's version, which changes when a transaction writes the row.
+
+    On a row stored in the table it is the row's ``xmin``. A view has no
+    ``xmin``, and a row read through a foreign table, whether the dataset's
+    own relation or a foreign partition or child of its table, reads 0 there,
+    which no stored row carries. Those rows are versioned by a hash of their
+    content, with the sign bit set: such a version is negative and an
+    ``xmin`` is not, so a version stored for one never equals one read from
+    the other and reads as changed. Rewriting such a row with the values it
+    already holds leaves its version alone, and nothing is lost by that.
 
     ``lock`` takes the row for update first, so a writer still in flight is
     waited out and what comes back is the version it left; the lock then keeps
-    anyone else from changing the row before this transaction does. The id is
-    32 bits, so a freeze or wraparound of an untouched row also changes it,
-    which reads as someone else's edit and is refused rather than overwritten.
+    anyone else from changing the row before this transaction does. The ``xmin``
+    id is 32 bits, so a freeze or wraparound of an untouched row also changes
+    it, which reads as someone else's edit and is refused rather than
+    overwritten.
     """
     quoted = get_catalog_port().quote_table(table_name)
-    sql = f"SELECT xmin::text::bigint FROM {quoted} WHERE gid = :gid"
+    # A row's text form carries geometry as hex EWKB, so a change to any
+    # coordinate, including Z or M, changes the hash. ROW(t.*), because a
+    # bare t would name a view column called t before the row.
+    content = "hashtextextended(ROW(t.*)::text, 0) | (-9223372036854775807 - 1)"
+    if await _relation_kind(db, table_name) == "v":
+        version = content
+    else:
+        version = (
+            f"CASE WHEN t.xmin::text = '0' THEN {content} ELSE t.xmin::text::bigint END"
+        )
+    sql = f"SELECT {version} FROM {quoted} AS t WHERE t.gid = :gid"
     if lock:
         sql += " FOR UPDATE"
     return await db.scalar(text(sql), {"gid": gid})

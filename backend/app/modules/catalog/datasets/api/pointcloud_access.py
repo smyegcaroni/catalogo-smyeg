@@ -2,22 +2,26 @@
 
 Each read resolves the caller, checks the dataset and reads the live pointer,
 so a revoked credential, a dataset made private or a replaced file stops
-serving at once. A viewer reads one file in many ranges, so only the audit row
-is deduplicated: one per tenant, dataset, attempt, credential, caller and
-client address in each ``AUDIT_WINDOW_SECONDS``, per worker process. The
-dedupe grants nothing.
+serving at once. A public file's ranges are the exception: a shared cache may
+keep serving them for up to ``SHARED_CACHE_MAX_AGE`` seconds, a browser the
+ranges it already fetched for up to an hour, and neither writes an audit row.
+A viewer reads one file in many ranges, so only the audit row is
+deduplicated: one per tenant, dataset, attempt, credential, caller and client
+address in each ``AUDIT_WINDOW_SECONDS``, per worker process. The dedupe
+grants nothing.
 """
 
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import structlog
 from cachetools import TTLCache
 from fastapi import HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.db.read_snapshot import release_for_wait
 from app.core.db.tenant_session import current_tenant_var
 from app.core.identity import Identity
 from app.core.pointcloud import POINTCLOUD_FILENAME, pointcloud_attempt_of
@@ -28,6 +32,7 @@ from app.modules.catalog.datasets.domain.service import (
     get_dataset,
     get_pointcloud_pointer,
 )
+from app.platform.cache.scope import shared_cache_may_store
 from app.platform.storage.titiler_url import resolve_current_storage_key
 
 logger = structlog.stdlib.get_logger(__name__)
@@ -41,11 +46,12 @@ _audited: TTLCache = TTLCache(maxsize=10_000, ttl=AUDIT_WINDOW_SECONDS)
 
 @dataclass(frozen=True, slots=True)
 class PointCloudGrant:
-    """What a granted read may serve: the live attempt's object and its size."""
+    """What a granted read may serve, and whether a shared cache may keep it."""
 
     attempt_id: uuid.UUID
     storage_key: str
     size_bytes: int
+    shared: bool = False
 
 
 def _not_found() -> HTTPException:
@@ -83,6 +89,7 @@ async def authorize_pointcloud_read(
     grant = await _live_grant(db, dataset_id)
     if grant.attempt_id != attempt_id or name != _STEM:
         raise _not_found()
+    grant = replace(grant, shared=await shared_cache_may_store(request, db, dataset))
 
     credential = read_credential(request)
     ip_address = request.client.host if request.client else None
@@ -103,6 +110,9 @@ async def authorize_pointcloud_read(
     # it, and released if the row isn't written, so a later read retries it.
     _audited[audit_key] = True
     try:
+        # The body streams once this returns, so the connection goes back now,
+        # and the row is written on a session of its own before any byte.
+        await release_for_wait(db)
         await audit_emit(
             db,
             AuditEvent(
@@ -114,7 +124,6 @@ async def authorize_pointcloud_read(
                 ip_address=ip_address,
             ),
         )
-        await db.commit()
     except BaseException:  # broad: cleanup only; the raise below keeps the failure
         _audited.pop(audit_key, None)
         raise

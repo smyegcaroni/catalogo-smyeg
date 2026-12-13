@@ -1,6 +1,6 @@
 import userEvent from '@testing-library/user-event';
 import { useParams } from 'react-router';
-import { render, screen } from '@/test/test-utils';
+import { fireEvent, render, screen } from '@/test/test-utils';
 import { MapBuilderPage } from '@/pages/MapBuilderPage';
 
 let mockIsEditorHidden = false;
@@ -95,8 +95,10 @@ vi.mock('@/components/builder/hooks/use-builder-dialogs', () => ({
 vi.mock('@/components/builder/hooks/use-builder-layers', () => ({
   useBuilderLayers: () => ({
     dashboard: { panel: 'right', widgets: [] },
+    bookmarks: [],
     localLayers: [],
     localName: 'Operations Map',
+    savedFieldsRef: { current: {} },
     setLocalName: vi.fn(),
     localDescription: 'Map description',
     setLocalDescription: vi.fn(),
@@ -161,8 +163,17 @@ vi.mock('@/components/builder/hooks/use-builder-layers', () => ({
   }),
 }));
 
+let lastSaveState: { notesEditsRef?: { current: { edits: number; saved: number } } } = {};
+/** What a successful save records: every edit made so far was sent. */
+function saveSucceeds() {
+  const counter = lastSaveState.notesEditsRef!.current;
+  counter.saved = counter.edits;
+}
+
 vi.mock('@/components/builder/hooks/use-builder-save', () => ({
-  useBuilderSave: () => ({
+  useBuilderSave: (state: typeof lastSaveState) => {
+    lastSaveState = state;
+    return {
     handleSave: vi.fn(),
     isSaving: false,
     handleExportPNG: vi.fn(),
@@ -172,7 +183,8 @@ vi.mock('@/components/builder/hooks/use-builder-save', () => ({
     isSaveRetryable: false,
     maybeAutoCaptureThumbnail: vi.fn(),
     blocker: { state: 'unblocked', reset: vi.fn(), proceed: vi.fn() },
-  }),
+    };
+  },
 }));
 
 const mockUseParams = vi.mocked(useParams);
@@ -202,7 +214,7 @@ describe('MapBuilderPage notes migration and AI rail polish', () => {
     localStorage.clear();
   });
 
-  it('does not resurrect migrated local notes when server notes are null', async () => {
+  it('shows empty notes when server notes are null, ignoring a leftover local key', async () => {
     const user = userEvent.setup();
     localStorage.setItem('geolens-map-notes-map-1', 'stale migrated note');
     mockMapData = makeMapData({ notes: null });
@@ -212,10 +224,9 @@ describe('MapBuilderPage notes migration and AI rail polish', () => {
     await user.click(document.body.querySelector('button[title="dock.notes"]') as HTMLButtonElement);
 
     expect(screen.getByPlaceholderText('dock.notesPlaceholder')).toHaveValue('');
-    expect(localStorage.getItem('geolens-map-notes-map-1')).toBeNull();
   });
 
-  it('still migrates local notes when the server response has no notes field', async () => {
+  it('ignores a local notes key when the response has no notes field', async () => {
     const user = userEvent.setup();
     localStorage.setItem('geolens-map-notes-map-1', 'legacy local note');
     const { notes: _notes, ...legacyMapData } = makeMapData();
@@ -225,7 +236,94 @@ describe('MapBuilderPage notes migration and AI rail polish', () => {
 
     await user.click(document.body.querySelector('button[title="dock.notes"]') as HTMLButtonElement);
 
-    expect(screen.getByPlaceholderText('dock.notesPlaceholder')).toHaveValue('legacy local note');
+    expect(screen.getByPlaceholderText('dock.notesPlaceholder')).toHaveValue('');
+  });
+
+  it('keeps notes typed while a save was in flight when the refetch brings the saved notes', async () => {
+    const user = userEvent.setup();
+    mockMapData = makeMapData({ notes: null });
+    const { rerender } = render(<MapBuilderPage />, { route: '/maps/map-1' });
+    await user.click(document.body.querySelector('button[title="dock.notes"]') as HTMLButtonElement);
+    const textarea = () => screen.getByPlaceholderText('dock.notesPlaceholder');
+
+    fireEvent.change(textarea(), { target: { value: 'one two' } });
+    // The save sent "one"; " two" was typed before its refetch landed.
+    mockMapData = makeMapData({ notes: 'one', updated_at: '2026-03-03T00:00:00Z' });
+    rerender(<MapBuilderPage />);
+
+    expect(textarea()).toHaveValue('one two');
+  });
+
+  it('shows notes saved elsewhere when the textarea holds no edit of its own', async () => {
+    const user = userEvent.setup();
+    mockMapData = makeMapData({ notes: 'first' });
+    const { rerender } = render(<MapBuilderPage />, { route: '/maps/map-1' });
+    await user.click(document.body.querySelector('button[title="dock.notes"]') as HTMLButtonElement);
+
+    mockMapData = makeMapData({ notes: 'second', updated_at: '2026-03-03T00:00:00Z' });
+    rerender(<MapBuilderPage />);
+
+    expect(screen.getByPlaceholderText('dock.notesPlaceholder')).toHaveValue('second');
+  });
+
+  it('takes the trimmed saved notes, and later refetches, after a save of text with a trailing space', async () => {
+    const user = userEvent.setup();
+    mockMapData = makeMapData({ notes: null });
+    const { rerender } = render(<MapBuilderPage />, { route: '/maps/map-1' });
+    await user.click(document.body.querySelector('button[title="dock.notes"]') as HTMLButtonElement);
+    const textarea = () => screen.getByPlaceholderText('dock.notesPlaceholder');
+
+    fireEvent.change(textarea(), { target: { value: 'draft ' } });
+    saveSucceeds();
+    mockMapData = makeMapData({ notes: 'draft', updated_at: '2026-03-03T00:00:00Z' });
+    rerender(<MapBuilderPage />);
+    mockMapData = makeMapData({ notes: 'written elsewhere', updated_at: '2026-03-04T00:00:00Z' });
+    rerender(<MapBuilderPage />);
+
+    expect(textarea()).toHaveValue('written elsewhere');
+  });
+
+  it('keeps text put back to the loaded notes during a save when the saved notes come back', async () => {
+    const user = userEvent.setup();
+    mockMapData = makeMapData({ notes: 'original' });
+    const { rerender } = render(<MapBuilderPage />, { route: '/maps/map-1' });
+    await user.click(document.body.querySelector('button[title="dock.notes"]') as HTMLButtonElement);
+    const textarea = () => screen.getByPlaceholderText('dock.notesPlaceholder');
+
+    fireEvent.change(textarea(), { target: { value: 'X' } });
+    const submitted = lastSaveState.notesEditsRef!.current.edits;
+    fireEvent.change(textarea(), { target: { value: 'original' } });
+    lastSaveState.notesEditsRef!.current.saved = submitted;
+    mockMapData = makeMapData({ notes: 'X', updated_at: '2026-03-03T00:00:00Z' });
+    rerender(<MapBuilderPage />);
+
+    expect(textarea()).toHaveValue('original');
+  });
+
+  it('gives each visit to a map its own notes counter', async () => {
+    const user = userEvent.setup();
+    mockMapData = makeMapData({ notes: 'saved on A' });
+    const { rerender } = render(<MapBuilderPage />, { route: '/maps/map-1' });
+    await user.click(document.body.querySelector('button[title="dock.notes"]') as HTMLButtonElement);
+    const textarea = () => screen.getByPlaceholderText('dock.notesPlaceholder');
+    fireEvent.change(textarea(), { target: { value: 'edit on A' } });
+    // A save is submitted from this visit; its PUT is still in flight.
+    const firstVisit = lastSaveState.notesEditsRef!.current;
+    const sent = firstVisit.edits;
+
+    mockUseParams.mockReturnValue({ id: 'map-2' });
+    mockMapData = makeMapData({ id: 'map-2', notes: 'B notes' });
+    rerender(<MapBuilderPage />);
+    mockUseParams.mockReturnValue({ id: 'map-1' });
+    mockMapData = makeMapData({ notes: 'saved on A' });
+    rerender(<MapBuilderPage />);
+    fireEvent.change(textarea(), { target: { value: 'new text on A' } });
+    // The old save completes on the counter it was sent from, then its refetch lands.
+    firstVisit.saved = sent;
+    mockMapData = makeMapData({ notes: 'edit on A', updated_at: '2026-03-03T00:00:00Z' });
+    rerender(<MapBuilderPage />);
+
+    expect(textarea()).toHaveValue('new text on A');
   });
 
   it('opens the AI unavailable message from the mobile rail button', async () => {
@@ -243,5 +341,17 @@ describe('MapBuilderPage notes migration and AI rail polish', () => {
     // AIDisabledState renders reason-specific titles.
     // With reason='env_disabled' the title key is 'rail.aiDisabledTitle'.
     expect(screen.getByText('rail.aiDisabledTitle')).toBeInTheDocument();
+  });
+
+  it('stops the mobile rail above the attribution corner and lets it scroll', () => {
+    mockIsEditorHidden = true;
+
+    render(<MapBuilderPage />, { route: '/maps/map-1' });
+
+    const rail = (document.body.querySelector('button[title="dock.notes"]') as HTMLButtonElement).parentElement!;
+    expect(rail.className).toContain('max-h-[calc(100%-4rem-var(--map-attribution-height');
+    expect(rail.className).toContain('overflow-y-auto');
+    // A capped column scrolls rather than squeezing its buttons.
+    for (const button of rail.querySelectorAll('button')) expect(button).toHaveClass('shrink-0');
   });
 });

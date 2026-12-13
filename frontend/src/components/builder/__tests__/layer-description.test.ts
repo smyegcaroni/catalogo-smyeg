@@ -1,7 +1,8 @@
 import type { FilterSpecification } from 'maplibre-gl';
 import type { MapLayerResponse } from '@/types/api';
 import { SAVED_LAYERS, savedLayer, toSharedLayer } from '@/test/fixtures/saved-layers';
-import { RENDER_CONTEXTS } from '@/test/fixtures/render-contexts';
+import type { TileToken } from '@/api/tiles';
+import { RENDER_CONTEXTS, fixtureToken } from '@/test/fixtures/render-contexts';
 import { sanitizeNullableNumericFilter } from '@/lib/maplibre-filter-utils';
 import { toViewerSyncInput } from '@/components/viewer/ViewerMap';
 import { toSyncInput } from '../map-sync';
@@ -43,6 +44,7 @@ const DRAWS_AS = {
   raster: ['raster', 'own'],
   hillshadeDem: ['hillshade', 'own'],
   terrainDem: null,
+  table: null,
   folderRow: null,
 } satisfies Record<SavedLayerKey, [LayerAdapter['type'], SourceKind] | null>;
 
@@ -211,7 +213,75 @@ describe('clusterTileFilter', () => {
   });
 
   it('leaves a filter off when the columns the URL also carries push it past a request line', () => {
-    const cols = Array.from({ length: 100 }, (_, i) => `a_rather_long_attribute_column_name_${i}`);
+    const cols = Array.from({ length: 350 }, (_, i) => `a_rather_long_attribute_column_name_${i}`);
     expect(clusterTileFilter(layer, base, cols)).toEqual({ omitted: 'too-large' });
+  });
+});
+
+describe('server cluster with a filter that cannot be sent', () => {
+  const draw = (filter: FilterSpecification | null) => {
+    const layer = toSyncInput(savedLayer({ ...SAVED_LAYERS.serverCluster, filter } as Partial<MapLayerResponse>));
+    return describeLayers([layer], RENDER_CONTEXTS.builder).layers[0].drawsAs;
+  };
+
+  it('draws points, not bubbles, when the filter has no CQL2 form', () => {
+    expect(draw(['any'] as FilterSpecification)).toBe('circle');
+  });
+
+  it('keeps server bubbles for a filter the tile URL carries', () => {
+    expect(draw(NUMERIC_FILTER)).toBe('cluster');
+    expect(draw(null)).toBe('cluster');
+  });
+});
+
+describe('server cluster tile URL against the request line', () => {
+  const columns = Array.from({ length: 40 }, (_, i) => `a_rather_long_attribute_column_name_${i}_xxxxxxxxxxxxxxxxxxxx`);
+  const urlFor = (valueLength: number) => {
+    const layer = toSyncInput(savedLayer({
+      ...SAVED_LAYERS.serverCluster,
+      // Multi-byte characters keep the JSON under the route's cap while the encoded URL grows.
+      filter: ['in', ['get', 'kind'], ['literal', ['水'.repeat(valueLength)]]],
+      paint: { 'circle-color': ['coalesce', ...columns.map((c) => ['get', c])], 'circle-radius': 6 },
+    } as Partial<MapLayerResponse>));
+    const { sources, layers } = describeLayers([layer], RENDER_CONTEXTS.builder);
+    const source = sources.values().next().value as { tiles: string[] };
+    return { drawsAs: layers[0].drawsAs, url: source.tiles[0] };
+  };
+
+  it('never draws bubbles from a URL that lost the filter', () => {
+    const results = Array.from({ length: 30 }, (_, i) => urlFor(1400 + i * 15));
+    for (const { drawsAs, url } of results) {
+      if (drawsAs === 'cluster') expect(url).toContain('filter=');
+    }
+    expect(results.some((r) => r.drawsAs === 'cluster')).toBe(true);
+    expect(results.some((r) => r.drawsAs === 'circle')).toBe(true);
+  });
+});
+
+describe('raster source minzoom', () => {
+  const rasterContext = (layer: MapLayerResponse, minzoom: number): RenderContext => ({
+    ...RENDER_CONTEXTS.builder,
+    tokens: new Map([[layer.dataset_id, { ...fixtureToken(layer), minzoom } as TileToken]]),
+  });
+  const sourceMinzoom = (layer: MapLayerResponse, minzoom: number) => {
+    const sources = describeLayers([toSyncInput(layer)], rasterContext(layer, minzoom)).sources;
+    return (sources.values().next().value as { minzoom?: number }).minzoom;
+  };
+
+  it('floors a raster source two zooms below the token minzoom', () => {
+    expect(sourceMinzoom(SAVED_LAYERS.raster, 8)).toBe(6);
+  });
+
+  it('never goes below zero', () => {
+    expect(sourceMinzoom(SAVED_LAYERS.raster, 1)).toBe(0);
+  });
+
+  it('gives a layer with a saved zoom range no source floor', () => {
+    const layer = savedLayer({ ...SAVED_LAYERS.raster, layout: { _minzoom: 5 } });
+    expect(sourceMinzoom(layer, 8)).toBe(0);
+  });
+
+  it('floors a hillshade source the same way', () => {
+    expect(sourceMinzoom(SAVED_LAYERS.hillshadeDem, 8)).toBe(6);
   });
 });

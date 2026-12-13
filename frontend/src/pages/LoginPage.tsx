@@ -15,14 +15,14 @@ import { OAuthButtons } from '@/components/auth/OAuthButtons';
 import { Button } from '@/components/ui/button';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { useBranding } from '@/hooks/use-settings';
-import { useEdition } from '@/hooks/use-edition';
 import { isSafeHttpUrl } from '@/lib/safe-http-url';
 import { postSignInPath } from '@/lib/post-sign-in-path';
 import { writeSessionStorage } from '@/lib/storage';
+import type { Translator } from '@/i18n/translator';
 import catalogBackground from '@/assets/fondo-catalogo.jpg';
 import catalogVideo from '@/assets/video-login.mp4';
 
-function getOAuthErrorMessage(error: string, t: (key: string, opts?: Record<string, string>) => string): string {
+function getOAuthErrorMessage(error: string, t: Translator): string {
   if (error.includes('invalid_grant')) {
     return t('oauthErrors.invalidGrant');
   }
@@ -40,10 +40,13 @@ function getOAuthErrorMessage(error: string, t: (key: string, opts?: Record<stri
   if (error.includes('account_not_linkable')) {
     return t('oauthErrors.accountNotLinkable');
   }
+  if (error.includes('email_not_verified')) {
+    return t('oauthErrors.emailNotVerified');
+  }
   if (error.includes('account_inactive')) {
     return t('oauthErrors.accountInactive');
   }
-  return t('oauthErrors.generic', { error });
+  return t('oauthErrors.generic');
 }
 
 /** Session-scoped key that suppresses the landing-first redirect.
@@ -55,10 +58,6 @@ export function LoginPage() {
   useDocumentTitle(t('common:pageTitle.login'));
   const { data: branding } = useBranding();
   const privacyUrl = branding?.privacy_url;
-  // Login renders outside AppLayout, so it owns the footer visibility rule.
-  // Wait for edition resolution to avoid briefly showing disabled enterprise branding.
-  const { isEnterprise, isResolved: editionResolved } = useEdition();
-  const showFooterBranding = editionResolved && (!isEnterprise || branding?.show_badge !== false);
   const token = useAuthStore((s) => s.token);
   const location = useLocation();
   const navigate = useNavigate();
@@ -72,7 +71,8 @@ export function LoginPage() {
   useEffect(() => {
     if (oauthError) {
       toast.error(getOAuthErrorMessage(oauthError, t));
-      window.history.replaceState({}, '', '/login');
+      // Drop the consumed error from the entry, keeping the router's idx and key.
+      window.history.replaceState({ ...window.history.state, usr: null }, '', '/login');
     }
   }, [oauthError, t]);
 
@@ -92,15 +92,6 @@ export function LoginPage() {
   if (token) {
     const from = (location.state as { from?: string } | null)?.from;
     return <Navigate to={postSignInPath(from)} replace />;
-  }
-
-  if (configLoading) {
-    return (
-      <div className="flex min-h-screen items-center justify-center">
-        {/* LoadingState announces progress through role="status" and aria-live. */}
-        <LoadingState />
-      </div>
-    );
   }
 
   // In SSO-only mode, treat absent password_login_enabled (older
@@ -167,7 +158,7 @@ export function LoginPage() {
               {t('loginHeroSub')}
             </p>
 
-            <div className="mt-8 flex flex-col gap-3.5">
+            <div className="mt-5 flex flex-col gap-3 lg:mt-8 lg:gap-3.5">
               {features.map(({ Icon, title, desc }) => (
                 <div key={title} className="flex items-start gap-3">
                   <span className="flex size-[30px] shrink-0 items-center justify-center rounded-lg bg-white/15 text-white">
@@ -185,7 +176,6 @@ export function LoginPage() {
           {/* Bottom — instance footer */}
           <div className="flex items-center justify-between font-mono text-2xs tracking-[0.04em] text-white/70">
             <span>{instanceHost}</span>
-            <span>40.7128°N · 74.0060°W</span>
           </div>
         </div>
       </section>
@@ -216,73 +206,89 @@ export function LoginPage() {
             <h2 className="text-xl font-semibold tracking-[-0.01em] text-foreground">
               {t('signIn')}
             </h2>
-            <p className="mt-1 text-sm text-muted-foreground">{t('welcomeBack')}</p>
+            {!configLoading && showPasswordForm && (
+              <p className="mt-1 text-sm text-muted-foreground">{t('signInHint')}</p>
+            )}
           </div>
 
-          {configError && (
-            <p role="alert" className="mb-4 text-sm text-destructive">{t('authConfig.loadFailed')}</p>
-          )}
-
-          {/* Config is resolved here, so the SSO-only password form hides
-              without a flash when password_login_enabled is explicitly false. */}
-          {showPasswordForm ? (
-            <>
-              <LoginForm signupOpen={showSignup} />
-              {!passwordLoginEnabled && (
-                <Button
-                  variant="link"
-                  className="mt-2 h-auto p-0 text-xs text-muted-foreground"
-                  onClick={() => setShowBreakGlass(false)}
-                >
-                  {t('ssoOnly.hidePasswordSignIn')}
-                </Button>
-              )}
-            </>
+          {/* Only the form waits for the sign-in settings. The rest of the page
+              is the same either way, so it shows at once. */}
+          {configLoading ? (
+            <LoadingState className="py-10" message={t('common:loading')} />
           ) : (
-            <div className="flex flex-col items-center gap-1 text-center">
-              <p className="text-sm text-muted-foreground">{t('ssoOnly.signInWithProvider')}</p>
+            <>
+              {configError && (
+                <p role="alert" className="mb-4 text-sm text-destructive">{t('authConfig.loadFailed')}</p>
+              )}
+
+              {/* Config is resolved here, so the SSO-only password form hides
+                  without a flash when password_login_enabled is explicitly false. */}
+              {showPasswordForm ? (
+                <>
+                  <LoginForm signupOpen={showSignup} />
+                  {!passwordLoginEnabled && (
+                    <Button
+                      variant="link"
+                      className="mt-2 h-auto p-0 text-xs text-muted-foreground"
+                      onClick={() => setShowBreakGlass(false)}
+                    >
+                      {t('ssoOnly.hidePasswordSignIn')}
+                    </Button>
+                  )}
+                </>
+              ) : (
+                <p className="text-center text-sm text-muted-foreground">
+                  {t(config?.registration_enabled === true ? 'ssoOnly.signInOrCreate' : 'ssoOnly.signInWithProvider')}
+                </p>
+              )}
+
+              {/* Adaptive OAuth: 0 → nothing; 1 → labeled; 2-3 → icon row only
+                  when a password form sits above, otherwise labeled. */}
+              <div className="mt-5">
+                <OAuthButtons belowPasswordForm={showPasswordForm} />
+              </div>
+
+              {/* Legal */}
+              {isSafeHttpUrl(privacyUrl) && (
+                <p className="mt-5 text-center text-mini leading-relaxed text-muted-foreground">
+                  {t('consentNote')}{' '}
+                  <a
+                    href={privacyUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline decoration-border underline-offset-2 hover:text-foreground"
+                  >
+                    {t('privacyPolicy')}
+                  </a>
+                  {t('consentNoteSuffix')}
+                </p>
+              )}
+
               {/* Admin break-glass: reveal the password form so a manage_settings
                   admin can sign in if SSO is unavailable (server enforces the gate). */}
-              <Button
-                variant="link"
-                className="h-auto p-0 text-xs text-muted-foreground"
-                onClick={() => setShowBreakGlass(true)}
-              >
-                {t('ssoOnly.adminPasswordSignIn')}
-              </Button>
-            </div>
-          )}
+              {!showPasswordForm && (
+                <div className="mt-4 text-center">
+                  <Button
+                    variant="link"
+                    className="h-auto p-0 text-xs text-muted-foreground"
+                    onClick={() => setShowBreakGlass(true)}
+                  >
+                    {t('ssoOnly.adminPasswordSignIn')}
+                  </Button>
+                </div>
+              )}
 
-          {/* Adaptive OAuth: 0 → nothing; 1 → labeled; 2-3 → icon row. The
-              divider shows only when a password form sits above. */}
-          <div className="mt-5">
-            <OAuthButtons showDivider={showPasswordForm} />
-          </div>
+              {/* showSignup falls back to registration_enabled on older servers. */}
+              {showSignup && (
+                <p className="mt-3 text-center text-sm text-muted-foreground">
+                  {t('needAccount')}{' '}
+                  <Link to="/register" className="text-primary underline hover:text-primary/80">
+                    {t('createOne')}
+                  </Link>
+                </p>
+              )}
 
-          {/* Legal */}
-          {isSafeHttpUrl(privacyUrl) && (
-            <p className="mt-5 text-center text-mini leading-relaxed text-muted-foreground">
-              {t('consentNote')}{' '}
-              <a
-                href={privacyUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline decoration-border underline-offset-2 hover:text-foreground"
-              >
-                {t('privacyPolicy')}
-              </a>
-              {t('consentNoteSuffix')}
-            </p>
-          )}
-
-          {/* showSignup falls back to registration_enabled on older servers. */}
-          {showSignup && (
-            <p className="mt-3 text-center text-sm text-muted-foreground">
-              {t('needAccount')}{' '}
-              <Link to="/register" className="text-primary underline hover:text-primary/80">
-                {t('createOne')}
-              </Link>
-            </p>
+            </>
           )}
 
           {/* Browse block — second, deliberate browse path at the end of the form. */}
@@ -304,7 +310,7 @@ export function LoginPage() {
         </div>
       </section>
     </main>
-    <AppFooter showBranding={showFooterBranding} />
+    <AppFooter />
     </div>
   );
 }

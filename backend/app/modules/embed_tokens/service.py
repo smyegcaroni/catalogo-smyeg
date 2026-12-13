@@ -1,14 +1,19 @@
 import asyncio
 import hashlib
+import json
+import math
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 import structlog
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, SessionTransaction
+from sqlalchemy.util import await_only
 from starlette.requests import Request
 
 from app.core.edition import is_enterprise
@@ -19,14 +24,21 @@ from app.core.public_urls import (
 )
 from app.core.tenancy import is_multi_tenant
 from app.platform.cache import tenant_cache_context_available, tenant_cache_key
+from app.platform.cache.memory import InMemoryCacheProvider
 from app.platform.cache.provider import get_cache
 from app.platform.cache.revocation import (
     UNKNOWN_GENERATION,
     bump_revocation_generation,
     current_revocation_generation,
+    hold_revocation_generation,
     is_usable_generation,
 )
 from app.modules.catalog.authorization import datasets_account_can_read
+from app.modules.catalog.write_recheck import (
+    Standing,
+    recheck_after_locks,
+    system_write,
+)
 from app.modules.embed_tokens.models import EmbedToken
 from app.modules.embed_tokens.schemas import (
     ADVANCED_SHARING_ERROR,
@@ -36,6 +48,7 @@ from app.modules.catalog.maps.sharing import (
     find_map_ids_by_name,
     get_map_embed_scope,
     get_map_names,
+    map_admits_embed_token,
     map_embeds_dataset,
     map_shows_attribute_table,
 )
@@ -44,14 +57,9 @@ from app.platform.extensions import get_processing_port
 logger = structlog.stdlib.get_logger(__name__)
 
 
-# Revoking a token evicts its positive cache entry before the caller's commit,
-# so a concurrent reader can re-SELECT the still-active row and re-cache it as
-# valid for the full TTL. A revoke therefore writes a DENIAL here instead of
-# deleting the key, and readers publish positives with set_if_absent:
-# whichever write lands first wins, so the denial always survives the race.
-# TTL must cover the longest positive entry a racer could write
-# (EMBED_TOKEN_POSITIVE_TTL_SECONDS). A rolled-back revoke leaves its denial in
-# place until it expires: fail closed, the direction to be wrong in.
+# A committed revocation stamps a denial rather than deleting the key, and
+# readers publish positives with set_if_absent, so one that read the row before
+# the commit cannot put a positive back. Covers the longest positive's TTL.
 EMBED_TOKEN_REVOCATION_DENIAL_TTL_SECONDS = 300
 
 # Bounds how long a worker that took no traffic during a Redis outage can keep
@@ -59,6 +67,15 @@ EMBED_TOKEN_REVOCATION_DENIAL_TTL_SECONDS = 300
 # change, so it trusts a cached entry until this TTL expires. Lower = shorter
 # exposure, more DB reads; see platform/cache/revocation.py.
 EMBED_TOKEN_POSITIVE_TTL_SECONDS = 300
+
+# How long a tile template signed through an embed token keeps working after
+# the token stops being accepted.
+EMBED_TOKEN_LIVENESS_TTL_SECONDS = 60
+
+# Answers liveness while the shared cache is unreachable, which would otherwise
+# put a database read on every tile. Revocations never reach it; the deadline
+# each answer carries bounds it, in this store and the shared one alike.
+_liveness_fallback = InMemoryCacheProvider(max_entries=4096)
 
 
 def _embed_token_cache_key(token_hash: str) -> str:
@@ -70,33 +87,91 @@ def _embed_token_cache_key(token_hash: str) -> str:
     return tenant_cache_key(f"embed_token:{token_hash}")
 
 
-async def _deny_revoked_embed_tokens(db: AsyncSession, *token_hashes: str) -> None:
-    """Stamp a denial over each revoked token's validation-cache entry.
+# Cache denials owed by the session's open transaction, each with the
+# savepoint it was asked for under (None outside any savepoint).
+_PENDING_DENIALS = "embed_token_denials_pending"
 
-    Best-effort: a cache failure must not break the revocation (the DB row is
-    authoritative). Also bumps the cluster-wide revocation generation in the
-    SAME transaction as the caller's is_active flip -- that is what lets a
-    worker cut off from Redis during the outage still see the revocation once
-    it reads the generation. The bump is NOT wrapped in its own try/except: a
-    failure there must poison the caller's transaction, not let the revocation
-    commit without it.
+
+async def _judge_holding_generation(db: AsyncSession) -> Standing:
+    """Judge the caller again (``recheck_after_locks``) for a change to embed
+    tokens whose rows it holds, once it also holds the revocation generation
+    the change advances: the last row it waits on."""
+    await hold_revocation_generation(db)
+    return await recheck_after_locks(db)
+
+
+async def _deny_revoked_embed_tokens(db: AsyncSession, *token_hashes: str) -> None:
+    """Make the caller's revocation of these tokens reach every validator.
+
+    Advances the cluster-wide revocation generation in the SAME transaction as
+    the caller's is_active flip: a validation that reads the generation after
+    that commits trusts no entry cached before it, on any worker, whether or
+    not it can reach Redis. The bump is NOT wrapped in a try/except: a failure
+    there must fail the caller's transaction, not let the revocation commit
+    without it.
+
+    Each token's cache denial is written when the transaction commits, and
+    never if it, or the savepoint the revocation ran under, rolls back.
     """
     if not token_hashes:
         return
     await bump_revocation_generation(db)
     try:
-        cache = get_cache()
-        for token_hash in token_hashes:
-            # set_authoritative, not set: a positive entry stuck in the
-            # in-memory fallback during a Redis outage must not survive a
-            # denial written after Redis recovers.
-            await cache.set_authoritative(
-                _embed_token_cache_key(token_hash),
-                {"is_valid": False},
-                ttl=EMBED_TOKEN_REVOCATION_DENIAL_TTL_SECONDS,
-            )
-    except Exception:  # broad: cache invalidation must not break callers; redis can throw varied pool/timeout errors
+        # Read here, in the revoking request's tenant context.
+        cache_keys = [_embed_token_cache_key(h) for h in token_hashes]
+    except Exception:  # broad: a missed denial must not break the revocation
         logger.error("Cache invalidation failed for embed token", exc_info=True)
+        return
+    pending = db.info.get(_PENDING_DENIALS)
+    if pending is None:
+        pending = db.info[_PENDING_DENIALS] = []
+        event.listen(db.sync_session, "after_commit", _write_committed_denials)
+        event.listen(db.sync_session, "after_transaction_end", _drop_ended_denials)
+    pending.append((db.sync_session.get_nested_transaction(), cache_keys))
+
+
+def _write_committed_denials(session: Session) -> None:
+    """Write the denials of the transaction that just committed."""
+    pending = session.info[_PENDING_DENIALS]
+    released = session.get_nested_transaction()
+    if released is not None:
+        # A savepoint release is not a commit: the transaction around it can
+        # still roll back, so its denials pass to that one.
+        outer = released.parent
+        while outer is not None and not outer.nested:
+            outer = outer.parent
+        pending[:] = [
+            (outer if owner is released else owner, keys) for owner, keys in pending
+        ]
+        return
+    # A denial a savepoint still owns here was rolled back with it.
+    cache_keys = [key for owner, keys in pending if owner is None for key in keys]
+    pending.clear()
+    if not cache_keys:
+        return
+    try:
+        await_only(_write_embed_token_denials(cache_keys))
+    except Exception:  # broad: a committed revocation must not fail on its cache write
+        logger.error("Cache invalidation failed for embed token", exc_info=True)
+
+
+def _drop_ended_denials(session: Session, transaction: SessionTransaction) -> None:
+    """Forget every pending denial when the outermost transaction ends."""
+    if transaction.parent is None:
+        session.info[_PENDING_DENIALS].clear()
+
+
+async def _write_embed_token_denials(cache_keys: list[str]) -> None:
+    cache = get_cache()
+    for cache_key in cache_keys:
+        # set_authoritative, not set: a positive entry stuck in the in-memory
+        # fallback during a Redis outage must not survive a denial written
+        # after Redis recovers.
+        await cache.set_authoritative(
+            cache_key,
+            {"is_valid": False},
+            ttl=EMBED_TOKEN_REVOCATION_DENIAL_TTL_SECONDS,
+        )
 
 
 # Gates the localhost-Origin bypass on the TCP peer also being loopback, since
@@ -374,10 +449,15 @@ class EmbedScopeNotVisibleError(Exception):
 
 
 async def _assert_scope_visible_to_minter(
-    db: AsyncSession, dataset_ids: tuple[uuid.UUID, ...], user_id: uuid.UUID
+    db: AsyncSession,
+    dataset_ids: tuple[uuid.UUID, ...],
+    user_id: uuid.UUID,
+    standing: Standing,
 ) -> None:
-    """Refuse a mint whose scope reaches past what the minter can see."""
-    readable = await datasets_account_can_read(db, dataset_ids, user_id)
+    """Refuse a mint whose scope reaches past what the minter can see, on
+    the roles the mint was judged with."""
+    roles = standing.roles if standing.identity is not None else None
+    readable = await datasets_account_can_read(db, dataset_ids, user_id, roles=roles)
     if any(dataset_id not in readable for dataset_id in dataset_ids):
         raise EmbedScopeNotVisibleError()
 
@@ -400,30 +480,36 @@ async def create_embed_token(
     if not is_enterprise() and (expires_in_days != 30 or bool(allowed_origins)):
         raise ValueError(ADVANCED_SHARING_ERROR)
 
-    # Order is load-bearing. _deny_revoked_embed_tokens writes a cache denial
-    # that is NOT rolled back with this transaction, so scope must be checked
-    # and the mint accepted/refused BEFORE any revoke: a refusal raised after
-    # revoking would leave the caller's still-valid token dead in cache while
-    # the DB rolled the revoke back.
+    # Every refusal comes before the revoke, so a refused mint has changed
+    # nothing, whether or not its caller rolls back.
     map_scope = await get_map_embed_scope(db, map_id)
     scoped_ids = map_scope.dataset_ids if map_scope else ()
 
     if not scoped_ids:
         raise ValueError("Map has no layers to scope")
 
-    await _assert_scope_visible_to_minter(db, scoped_ids, user_id)
     dataset_ids = [str(dataset_id) for dataset_id in scoped_ids]
 
-    existing = await db.execute(
-        select(EmbedToken)
-        .where(
-            EmbedToken.map_id == map_id,
-            EmbedToken.is_active.is_(True),
+    replaced = (
+        await db.scalars(
+            select(EmbedToken)
+            .where(
+                EmbedToken.map_id == map_id,
+                EmbedToken.is_active.is_(True),
+            )
+            .with_for_update()
         )
-        .with_for_update()
-    )
+    ).all()
+    # The minter's account is waited for here, ahead of the generation, so
+    # no other revocation queues behind that wait.
+    standing = await recheck_after_locks(db)
+    if replaced:
+        standing = await _judge_holding_generation(db)
+    # The scope's datasets are not held, so the minter's sight of them is
+    # read after the last wait too.
+    await _assert_scope_visible_to_minter(db, scoped_ids, user_id, standing)
     revoked_hashes: list[str] = []
-    for old_token in existing.scalars().all():
+    for old_token in replaced:
         old_token.is_active = False
         revoked_hashes.append(old_token.token_hash)
 
@@ -476,16 +562,21 @@ async def revoke_embed_token(
     token_id: uuid.UUID,
     map_id: uuid.UUID,
 ) -> EmbedToken | None:
-    """Revoke an embed token by setting is_active=False."""
+    """Revoke an embed token by setting is_active=False. The caller is judged
+    again (``recheck_after_locks``) once the revoke holds the token's row and
+    the revocation generation."""
     result = await db.execute(
-        select(EmbedToken).where(
+        select(EmbedToken)
+        .where(
             EmbedToken.id == token_id,
             EmbedToken.map_id == map_id,
         )
+        .with_for_update()
     )
     token = result.scalar_one_or_none()
     if token is None:
         return None
+    await _judge_holding_generation(db)
 
     token.is_active = False
     await db.flush()
@@ -499,13 +590,13 @@ async def revoke_embed_tokens_by_map(
     db: AsyncSession,
     map_id: uuid.UUID,
 ) -> int:
-    """Revoke ALL active embed tokens for a map and purge their cache.
+    """Revoke ALL active embed tokens for a map.
 
     Wired into the share-revoke, public->non-public downgrade, and
     layer-change paths, so a copied embed token stops serving tiles there
-    too. Writes a denial over the positive cache entry, so the 5-minute TTL
-    cannot extend access past revocation. Returns the number of tokens
-    revoked.
+    too. Once the caller commits, no cached acceptance of a revoked token is
+    trusted, so the 5-minute TTL cannot extend access past revocation. Returns
+    the number of tokens revoked.
     """
     result = await db.execute(
         select(EmbedToken).where(
@@ -535,7 +626,7 @@ async def revoke_embed_tokens_for_dropped_datasets(
     A token is scoped to the dataset ids that were layers when it was
     minted. If any active token now references a dataset no longer a layer
     on the map, ALL of the map's embed tokens are revoked via
-    revoke_embed_tokens_by_map (also purges the positive cache). Pure
+    revoke_embed_tokens_by_map. Pure
     additions/reorders that keep every scoped dataset present revoke
     nothing. Returns the number revoked.
     """
@@ -563,20 +654,25 @@ async def get_active_embed_token(
     db: AsyncSession,
     token_id: uuid.UUID,
     map_id: uuid.UUID,
+    *,
+    lock: bool = False,
 ) -> EmbedToken | None:
     """Load the active token a write targets, or None if there is none.
 
     Shared by the router's initial 404 check and update_embed_token's
     write-time check, so "which token does this PATCH mean" cannot drift
-    between them.
+    between them. Reloads an instance the session already holds, so the
+    write-time check sees what another writer committed in between. With
+    ``lock`` the token's row is taken, which a use counter update can hold.
     """
-    result = await db.execute(
-        select(EmbedToken).where(
-            EmbedToken.id == token_id,
-            EmbedToken.map_id == map_id,
-            EmbedToken.is_active.is_(True),
-        )
+    query = select(EmbedToken).where(
+        EmbedToken.id == token_id,
+        EmbedToken.map_id == map_id,
+        EmbedToken.is_active.is_(True),
     )
+    if lock:
+        query = query.with_for_update()
+    result = await db.execute(query.execution_options(populate_existing=True))
     return result.scalar_one_or_none()
 
 
@@ -589,14 +685,17 @@ async def update_embed_token(
     """Update allowed_origins on an embed token.
 
     Advances the revocation generation with the update, so after commit no
-    worker trusts a validation entry cached under the old policy.
+    worker trusts a validation entry cached under the old policy. The caller
+    is judged again (``recheck_after_locks``) once the update holds the
+    token's row and that generation.
     """
     if not is_enterprise() and bool(allowed_origins):
         raise ValueError(ADVANCED_SHARING_ERROR)
 
-    token = await get_active_embed_token(db, token_id, map_id)
+    token = await get_active_embed_token(db, token_id, map_id, lock=True)
     if token is None:
         return None
+    await _judge_holding_generation(db)
 
     token.allowed_origins = allowed_origins or None
     await db.flush()
@@ -609,6 +708,11 @@ async def update_embed_token(
         logger.error("Cache invalidation failed for embed token", exc_info=True)
 
     return token
+
+
+def _accepting(now: datetime) -> tuple:
+    """The row conditions under which a token is accepted at ``now``."""
+    return (EmbedToken.is_active.is_(True), EmbedToken.expires_at > now)
 
 
 async def resolve_embed_scope_for_map(
@@ -637,8 +741,7 @@ async def resolve_embed_scope_for_map(
         select(EmbedToken).where(
             EmbedToken.token_hash == token_hash,
             EmbedToken.map_id == map_id,
-            EmbedToken.is_active.is_(True),
-            EmbedToken.expires_at > datetime.now(timezone.utc),
+            *_accepting(datetime.now(timezone.utc)),
         )
     )
     token = result.scalar_one_or_none()
@@ -648,6 +751,8 @@ async def resolve_embed_scope_for_map(
     # Domain-locking check: one policy reader shared with
     # validate_embed_token_access, so the two cannot drift.
     if not await _request_origin_is_allowed(db, request, token.allowed_origins):
+        return set()
+    if not await map_admits_embed_token(db, map_id, minter_id=token.created_by):
         return set()
 
     scoped: set[uuid.UUID] = set()
@@ -659,13 +764,67 @@ async def resolve_embed_scope_for_map(
     return await datasets_account_can_read(db, scoped, token.created_by)
 
 
-async def validate_embed_token_access(
+def _optional_uuid(raw: object) -> uuid.UUID | None:
+    return uuid.UUID(str(raw)) if raw else None
+
+
+async def _grant_admits_dataset(
+    db: AsyncSession,
+    dataset_id: uuid.UUID,
+    *,
+    map_id: uuid.UUID | None,
+    minter_id: uuid.UUID | None,
+    tenant_id: uuid.UUID | str | None,
+    scoped_dataset_ids: list,
+) -> bool:
+    """Whether an accepted token's grant still covers ``dataset_id``.
+
+    ``scoped_dataset_ids`` is a mint-time snapshot, so the map's audience, the
+    public-visibility setting and the minter's own access are re-read live.
+    """
+    if str(dataset_id) not in scoped_dataset_ids:
+        return False
+
+    # Fail-closed tenant-equality check, inert in single_tenant.
+    if is_multi_tenant():
+        # The dataset's tenant from a fresh query (no re-mint, no cache).
+        dataset = await get_processing_port().get_dataset(db, dataset_id)
+        dataset_tenant = getattr(dataset, "tenant_id", None) if dataset else None
+
+        # Explicit NULL guard. `None != None` is False, so without this a
+        # legacy NULL-tenant token would pass the equality check against any
+        # NULL-tenant dataset.
+        token_tenant = _optional_uuid(tenant_id)
+        if token_tenant is None or dataset_tenant is None:
+            return False
+        if token_tenant != dataset_tenant:
+            return False
+
+    if map_id is None:
+        return False
+    if not await map_embeds_dataset(db, map_id, dataset_id, minter_id=minter_id):
+        return False
+    return dataset_id in await datasets_account_can_read(db, [dataset_id], minter_id)
+
+
+def origin_policy_fingerprint(allowed_origins: list[str] | None) -> str:
+    """A short digest of a token's origin policy; no list and an empty one match."""
+    canonical = json.dumps(sorted(set(allowed_origins or [])))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+class AcceptedEmbedToken(NamedTuple):
+    token_id: uuid.UUID
+    origin_policy: str
+
+
+async def accepted_embed_token(
     raw_token: str,
     dataset_id: uuid.UUID,
     db: AsyncSession,
     request: Request | None = None,
-) -> bool:
-    """Validate an embed token grants access to a specific dataset.
+) -> AcceptedEmbedToken | None:
+    """The embed token and its origin policy if it grants ``dataset_id``, else None.
 
     Uses cache with 5-min TTL, falling back to DB lookup.
     Checks allowed_origins when domain-locking is enabled.
@@ -674,7 +833,7 @@ async def validate_embed_token_access(
     # Hosted validation needs a verified tenant context; deny generically
     # rather than let cache-key construction raise and become an error oracle.
     if is_multi_tenant() and not tenant_cache_context_available():
-        return False
+        return None
 
     token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
     cache_key = _embed_token_cache_key(token_hash)
@@ -697,7 +856,7 @@ async def validate_embed_token_access(
     # private data, so it may only come from the store every worker shares.
     cached = await cache.get(cache_key, security=True)
     if cached is not None and not cached.get("is_valid", False):
-        return False
+        return None
 
     # An entry stamped with an older generation than the DB's current one is
     # not evidence about the token now: this is what makes a revoke performed
@@ -715,17 +874,21 @@ async def validate_embed_token_access(
     if cached is not None:
         # Re-check expiry on every cache hit so a token can't stay valid past
         # its real expires_at for up to the positive-TTL window. An entry
-        # without expires_at or the minter is treated as a miss.
+        # without expires_at, the minter or the token id is treated as a miss.
         now = datetime.now(timezone.utc)
         cached_expires_at_str = cached.get("expires_at")
-        if cached_expires_at_str is None or "created_by" not in cached:
+        if (
+            cached_expires_at_str is None
+            or "created_by" not in cached
+            or not cached.get("token_id")
+        ):
             await cache.delete(cache_key)
             cached = None
         else:
             cached_expires_at = datetime.fromisoformat(cached_expires_at_str)
             if now >= cached_expires_at:
                 await cache.delete(cache_key)
-                return False
+                return None
             allowed_origins = cached.get("allowed_origins")
             scoped_dataset_ids = cached.get("scoped_dataset_ids", [])
 
@@ -733,9 +896,7 @@ async def validate_embed_token_access(
         now = datetime.now(timezone.utc)
         result = await db.execute(
             select(EmbedToken).where(
-                EmbedToken.token_hash == token_hash,
-                EmbedToken.is_active.is_(True),
-                EmbedToken.expires_at > now,
+                EmbedToken.token_hash == token_hash, *_accepting(now)
             )
         )
         token = result.scalar_one_or_none()
@@ -744,7 +905,7 @@ async def validate_embed_token_access(
             # security=True keeps the negative out of the process-local
             # fallback too, for symmetry with the positive path.
             await cache.set(cache_key, {"is_valid": False}, ttl=300, security=True)
-            return False
+            return None
 
         allowed_origins = token.allowed_origins
         scoped_dataset_ids = token.scoped_dataset_ids
@@ -768,6 +929,7 @@ async def validate_embed_token_access(
                 cache_key,
                 {
                     "is_valid": True,
+                    "token_id": str(token.id),
                     "scoped_dataset_ids": scoped_dataset_ids,
                     "allowed_origins": allowed_origins,
                     "map_id": str(token.map_id),
@@ -784,52 +946,30 @@ async def validate_embed_token_access(
     # Domain-locking check, before dataset scope. Shares ONE reader with
     # resolve_embed_scope_for_map so the two cannot drift.
     if not await _request_origin_is_allowed(db, request, allowed_origins):
-        return False
+        return None
 
-    if str(dataset_id) not in scoped_dataset_ids:
-        return False
-
-    # Fail-closed tenant-equality check, inert in single_tenant.
-    if is_multi_tenant():
-        if token is not None:
-            token_tenant = token.tenant_id
-        else:
-            raw_tid = cached.get("tenant_id") if cached else None  # type: ignore[union-attr]
-            token_tenant = uuid.UUID(raw_tid) if raw_tid else None
-
-        # The dataset's tenant from a fresh query (no re-mint, no cache).
-        dataset = await get_processing_port().get_dataset(db, dataset_id)
-        dataset_tenant = getattr(dataset, "tenant_id", None) if dataset else None
-
-        # Explicit NULL guard. `None != None` is False, so without this a
-        # legacy NULL-tenant token would pass the equality check against any
-        # NULL-tenant dataset.
-        if token_tenant is None or dataset_tenant is None:
-            return False
-        if token_tenant != dataset_tenant:
-            return False
-
-    # Fail-closed live re-check on both cache paths. scoped_dataset_ids is a
-    # creation-time snapshot, so a removed layer or a deleted map must stop a
-    # cached positive here. A private or internal map still serves: embed
-    # tokens are a private-dataset capability. A restricted map does not, since
-    # its audience is its groups; sharing with groups also revokes its tokens.
     if token is not None:
-        live_map_id: uuid.UUID | None = token.map_id
+        token_id: uuid.UUID = token.id
+        admits = await _grant_admits_dataset(
+            db,
+            dataset_id,
+            map_id=token.map_id,
+            minter_id=token.created_by,
+            tenant_id=token.tenant_id,
+            scoped_dataset_ids=scoped_dataset_ids,
+        )
     else:
-        raw_map_id = cached.get("map_id") if cached else None  # type: ignore[union-attr]
-        live_map_id = uuid.UUID(raw_map_id) if raw_map_id else None
-    if live_map_id is None:
-        return False
-    if not await map_embeds_dataset(db, live_map_id, dataset_id):
-        return False
-    if token is not None:
-        minter_id = token.created_by
-    else:
-        raw_minter = cached.get("created_by") if cached else None  # type: ignore[union-attr]
-        minter_id = uuid.UUID(raw_minter) if raw_minter else None
-    if dataset_id not in await datasets_account_can_read(db, [dataset_id], minter_id):
-        return False
+        token_id = uuid.UUID(cached["token_id"])  # type: ignore[index]
+        admits = await _grant_admits_dataset(
+            db,
+            dataset_id,
+            map_id=_optional_uuid(cached.get("map_id")),  # type: ignore[union-attr]
+            minter_id=_optional_uuid(cached.get("created_by")),  # type: ignore[union-attr]
+            tenant_id=cached.get("tenant_id"),  # type: ignore[union-attr]
+            scoped_dataset_ids=scoped_dataset_ids,
+        )
+    if not admits:
+        return None
 
     if token is not None:
         # Separate session: this authorization helper must not commit the
@@ -846,7 +986,92 @@ async def validate_embed_token_access(
         _usage_bump_tasks.add(task)
         task.add_done_callback(_usage_bump_tasks.discard)
 
-    return True
+    return AcceptedEmbedToken(token_id, origin_policy_fingerprint(allowed_origins))
+
+
+async def validate_embed_token_access(
+    raw_token: str,
+    dataset_id: uuid.UUID,
+    db: AsyncSession,
+    request: Request | None = None,
+) -> bool:
+    """Validate an embed token grants access to a specific dataset.
+
+    See :func:`accepted_embed_token`, which decides it.
+    """
+    return await accepted_embed_token(raw_token, dataset_id, db, request) is not None
+
+
+def _seconds_left(until: float) -> int:
+    return max(0, math.ceil(until - datetime.now(timezone.utc).timestamp()))
+
+
+async def embed_token_still_admits(
+    db: AsyncSession, token_id: uuid.UUID, origin_policy: str, dataset_id: uuid.UUID
+) -> bool:
+    """Whether the embed token ``token_id`` is still accepted for ``dataset_id``.
+
+    For a tile template signed through the token under ``origin_policy``: the
+    rule of :func:`accepted_embed_token`, with the request origin replaced by
+    the policy the template was minted under, since a tile request carries no
+    reliable origin. An answer is trusted until a deadline at most
+    ``EMBED_TOKEN_LIVENESS_TTL_SECONDS`` after its database read began.
+    """
+    if is_multi_tenant() and not tenant_cache_context_available():
+        return False
+    cache = get_cache()
+    cache_key = tenant_cache_key(
+        f"embed_token_liveness:{token_id}:{origin_policy}:{dataset_id}"
+    )
+    for cached in (
+        await cache.get(cache_key, security=True),
+        await _liveness_fallback.get(cache_key),
+    ):
+        if (
+            isinstance(cached, dict)
+            and isinstance(cached.get("admits"), bool)
+            and isinstance(cached.get("until"), (int, float))
+            and datetime.now(timezone.utc).timestamp() < cached["until"]
+        ):
+            return cached["admits"]
+
+    read_at = datetime.now(timezone.utc)
+    until = read_at.timestamp() + EMBED_TOKEN_LIVENESS_TTL_SECONDS
+    token = (
+        await db.execute(
+            select(EmbedToken).where(EmbedToken.id == token_id, *_accepting(read_at))
+        )
+    ).scalar_one_or_none()
+    admits = (
+        token is not None
+        and origin_policy_fingerprint(token.allowed_origins) == origin_policy
+        and await _grant_admits_dataset(
+            db,
+            dataset_id,
+            map_id=token.map_id,
+            minter_id=token.created_by,
+            tenant_id=token.tenant_id,
+            scoped_dataset_ids=token.scoped_dataset_ids or [],
+        )
+    )
+    if token is not None and admits:
+        until = min(until, token.expires_at.timestamp())
+    answer = {"admits": admits, "until": until}
+    # A positive never replaces a live entry, which may be a denial read after
+    # this answer's own read began; a denial may replace anything. Each store
+    # gets only the lifetime left when it is written.
+    if ttl := _seconds_left(until):
+        if admits:
+            await cache.set_if_absent(cache_key, answer, ttl=ttl, security=True)
+        else:
+            await cache.set(cache_key, answer, ttl=ttl, security=True)
+    if ttl := _seconds_left(until):
+        if admits:
+            await _liveness_fallback.set_if_absent(cache_key, answer, ttl=ttl)
+        else:
+            await _liveness_fallback.set(cache_key, answer, ttl=ttl)
+    # The reads or the writes above can outlast the deadline themselves.
+    return admits and _seconds_left(until) > 0
 
 
 async def embed_token_map_shows_attribute_table(
@@ -863,8 +1088,7 @@ async def embed_token_map_shows_attribute_table(
         await db.execute(
             select(EmbedToken.map_id).where(
                 EmbedToken.token_hash == token_hash,
-                EmbedToken.is_active.is_(True),
-                EmbedToken.expires_at > datetime.now(timezone.utc),
+                *_accepting(datetime.now(timezone.utc)),
             )
         )
     ).scalar_one_or_none()
@@ -894,15 +1118,16 @@ async def _bump_embed_token_usage(token_id: uuid.UUID) -> None:
     from app.core.db import async_session
 
     async with async_session() as side_session:
-        await side_session.execute(
-            sa_update(EmbedToken)
-            .where(EmbedToken.id == token_id)
-            .values(
-                use_count=EmbedToken.use_count + 1,
-                last_used_at=datetime.now(timezone.utc),
+        with system_write(side_session, "an embed token's use counter"):
+            await side_session.execute(
+                sa_update(EmbedToken)
+                .where(EmbedToken.id == token_id)
+                .values(
+                    use_count=EmbedToken.use_count + 1,
+                    last_used_at=datetime.now(timezone.utc),
+                )
             )
-        )
-        await side_session.commit()
+            await side_session.commit()
 
 
 async def list_admin_embed_tokens(
@@ -988,7 +1213,8 @@ async def bulk_revoke_embed_tokens(
 
     When tenant_id is supplied, only that tenant's tokens are revoked, so a
     tenant-A admin cannot revoke tenant-B tokens by UUID. Inert in
-    single_tenant.
+    single_tenant. The caller is judged again (``recheck_after_locks``) once
+    the revoke holds the tokens' rows and the revocation generation.
     """
     filters = [
         EmbedToken.id.in_(token_ids),
@@ -996,8 +1222,12 @@ async def bulk_revoke_embed_tokens(
     ]
     if tenant_id is not None:
         filters.append(EmbedToken.tenant_id == tenant_id)
-    result = await db.execute(select(EmbedToken).where(*filters))
+    result = await db.execute(
+        select(EmbedToken).where(*filters).order_by(EmbedToken.id).with_for_update()
+    )
     tokens = list(result.scalars().all())
+    if tokens:
+        await _judge_holding_generation(db)
 
     for token in tokens:
         token.is_active = False

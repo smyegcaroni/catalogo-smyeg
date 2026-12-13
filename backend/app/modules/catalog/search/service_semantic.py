@@ -10,15 +10,20 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from sqlalchemy import func, select
+from sqlalchemy import Uuid, any_, bindparam, func, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 from sqlalchemy.sql.elements import ColumnElement, Label
 from sqlalchemy.sql.selectable import Select
 
 from app.core.db import release_connection
+from app.core.db.read_snapshot import release_for_wait, side_session
+from app.core.db.pg_ranges import INT8_MAX
+from app.core.db.sqlstate import is_query_canceled
+from app.core.identity import Identity
 from app.core.persistent_config import SEMANTIC_SEARCH_ENABLED
 from app.modules.auth.models import User
+from app.modules.auth.permissions import refresh_caller
 from app.modules.catalog.datasets.domain.models import Dataset, Record
 from app.modules.catalog.search.service_filters import SearchFilters
 from app.platform.cache import tenant_cache_context_available, tenant_cache_key
@@ -42,6 +47,10 @@ _EXACT_SEMANTIC_COUNT_MAX_ROWS = 5000
 # Above the row gate results and facets take the same window, so
 # a first page of any size agrees with the facet counts.
 _APPROXIMATE_CANDIDATE_WINDOW = 200
+
+# How many full-text matches the fusion ranks, whatever the page, so every page
+# slices one order.
+_FTS_CANDIDATE_DEPTH = 1000
 
 # Search-as-you-type would spend one paid embedding call per keystroke prefix
 # ("u", "us", "usa"), each missing the 0.7 cutoff and falling back to FTS
@@ -311,7 +320,11 @@ class SemanticArm:
 
     def clause(self) -> ColumnElement[bool]:
         """Record.id predicate for the vector arm; the caller applies vetting."""
-        return Record.id.in_([uuid_mod.UUID(rid) for rid in self.ordered_ids])
+        # One array bind; a per-id IN list exceeds asyncpg's 32,767 limit.
+        ids = [uuid_mod.UUID(rid) for rid in self.ordered_ids]
+        return Record.id == any_(
+            bindparam("semantic_ids", ids, type_=ARRAY(Uuid), unique=True)
+        )
 
 
 @dataclass(frozen=True)
@@ -327,6 +340,60 @@ class QueryEmbedding:
 UNRESOLVED: Any = object()
 
 
+async def _query_config(session: AsyncSession, query_text: str):
+    """The embedding configuration a query runs under, or None for any
+    disqualifier short of the provider call."""
+    if len(query_text) < _MIN_SEMANTIC_QUERY_LEN:
+        return None
+    if not await SEMANTIC_SEARCH_ENABLED.get(session):
+        return None
+    if not await get_catalog_port().has_embeddings(session):
+        return None
+    try:
+        # The query vector and the row filter come from ONE reading
+        # of the configuration, resolved under the fallback guard.
+        config = await get_catalog_port().resolve_embedding_config(session)
+    except Exception as exc:  # broad: a config read failure falls back to FTS
+        if is_query_canceled(exc):
+            raise
+        logger.warning(
+            "Failed to generate query embedding, falling back to FTS", exc_info=True
+        )
+        return None
+    if config is None:
+        logger.warning(
+            "Embedding configuration unresolved for semantic search, "
+            "falling back to FTS"
+        )
+    return config
+
+
+async def _query_vector(
+    session: AsyncSession, query_text: str, config
+) -> list[float] | None:
+    try:
+        return await generate_embedding(query_text, session, config=config)
+    except EmbeddingUnavailableError:
+        logger.warning("Embedding unavailable for semantic search, falling back to FTS")
+        return None
+    except Exception as exc:  # broad: third-party embedding SDK can throw provider-specific errors; fall back to FTS
+        if is_query_canceled(exc):
+            raise
+        logger.warning(
+            "Failed to generate query embedding, falling back to FTS", exc_info=True
+        )
+        return None
+
+
+def _cached_query_vector(query_text: str, config) -> list[float] | None:
+    """The vector :func:`generate_embedding` would answer from its cache."""
+    normalized = query_text.strip().lower()
+    if not normalized:
+        return None
+    model_name, _dimensions, _base_url, fingerprint = config
+    return _embedding_cache_get((tenant_cache_key(normalized), model_name, fingerprint))
+
+
 async def resolve_query_embedding(
     session: AsyncSession, filters: SearchFilters
 ) -> QueryEmbedding | None:
@@ -338,33 +405,41 @@ async def resolve_query_embedding(
     provider is waited on once.
     """
     query_text = (filters.q or "").strip()
-    if len(query_text) < _MIN_SEMANTIC_QUERY_LEN:
+    config = await _query_config(session, query_text)
+    if config is None:
         return None
-    if not await SEMANTIC_SEARCH_ENABLED.get(session):
-        return None
-    if not await get_catalog_port().has_embeddings(session):
-        return None
+    vector = await _query_vector(session, query_text, config)
+    return None if vector is None else QueryEmbedding(config=config, vector=vector)
 
-    try:
-        # The query vector and the row filter come from ONE reading
-        # of the configuration, resolved under the fallback guard.
-        config = await get_catalog_port().resolve_embedding_config(session)
-        if config is None:
-            logger.warning(
-                "Embedding configuration unresolved for semantic search, "
-                "falling back to FTS"
-            )
-            return None
-        query_vector = await generate_embedding(query_text, session, config=config)
-    except EmbeddingUnavailableError:
-        logger.warning("Embedding unavailable for semantic search, falling back to FTS")
-        return None
-    except Exception:  # broad: third-party embedding SDK can throw provider-specific errors; fall back to FTS
-        logger.warning(
-            "Failed to generate query embedding, falling back to FTS", exc_info=True
-        )
-        return None
-    return QueryEmbedding(config=config, vector=query_vector)
+
+async def resolve_query_embedding_released(
+    session: AsyncSession, user: Identity | None, filters: SearchFilters
+) -> tuple[QueryEmbedding | None, set[str] | None]:
+    """Resolve the query embedding without holding ``session``'s connection
+    while the provider works, then re-read the caller in its next snapshot.
+
+    Returns the embedding and the caller's roles as re-read, or None for the
+    roles when no provider call was needed and ``session`` was kept.
+    Everything the caller reads after a re-read belongs to the new snapshot.
+    """
+    query_text = (filters.q or "").strip()
+    config = await _query_config(session, query_text)
+    if config is None:
+        return None, None
+    cached = _cached_query_vector(query_text, config)
+    if cached is not None:
+        return QueryEmbedding(config=config, vector=cached), None
+    await release_for_wait(session)
+    # The provider call runs on a session of its own, which lets go of its
+    # connection before the call.
+    async with side_session() as side:
+        vector = await _query_vector(side, query_text, config)
+    roles = await refresh_caller(session, user)
+    # The search runs in the new snapshot, so the embedding is kept only when
+    # that snapshot still asks for the same one.
+    if vector is None or await _query_config(session, query_text) != config:
+        return None, roles
+    return QueryEmbedding(config=config, vector=vector), roles
 
 
 async def resolve_semantic_arm(
@@ -408,21 +483,27 @@ async def resolve_semantic_arm(
                 )
             ).scalar_one()
             exact = emb_rows <= _EXACT_SEMANTIC_COUNT_MAX_ROWS
-            window = depth if exact else max(depth, _APPROXIMATE_CANDIDATE_WINDOW)
+            # Above the gate the window ignores the page, so every page ranks
+            # the same candidates.
+            window = min(depth, INT8_MAX) if exact else _APPROXIMATE_CANDIDATE_WINDOW
             await get_catalog_port().set_hnsw_recall(session)
             distance = RecordEmbedding.embedding.cosine_distance(query_vector)
             # Restricting to the vetted set BEFORE the top-k cut keeps a nearer
             # private or filtered-out row from displacing a valid match.
-            vector_stmt = (
-                select(RecordEmbedding.record_id)
-                .where(usable, distance <= 0.7, RecordEmbedding.record_id.in_(vet_stmt))
-                .order_by(distance)
+            vector_stmt = select(RecordEmbedding.record_id).where(
+                usable, distance <= 0.7, RecordEmbedding.record_id.in_(vet_stmt)
             )
             # Exact: every match, bounded by the row gate. The one scan per request.
-            if not exact:
-                vector_stmt = vector_stmt.limit(window)
+            # The id tiebreak would keep the HNSW index from ordering the
+            # approximate scan, so only the exact scan carries it.
+            if exact:
+                vector_stmt = vector_stmt.order_by(distance, RecordEmbedding.record_id)
+            else:
+                vector_stmt = vector_stmt.order_by(distance).limit(window)
             rows = (await session.execute(vector_stmt)).all()
-    except Exception:  # broad: pgvector/HNSW failures are diverse; degrade to FTS rather than 500 the search
+    except Exception as exc:  # broad: pgvector/HNSW failures are diverse; degrade to FTS rather than 500 the search
+        if is_query_canceled(exc):
+            raise
         logger.warning(
             "Vector similarity query failed, falling back to FTS", exc_info=True
         )
@@ -450,7 +531,8 @@ def _compute_rrf_scores(
 ) -> list[str]:
     """Merge FTS and vector results using Reciprocal Rank Fusion.
 
-    Returns record IDs sorted by RRF score descending.
+    Returns record IDs sorted by RRF score descending, ties broken by id so
+    every page slices the same order.
     """
     scores: dict[str, float] = {}
 
@@ -460,49 +542,57 @@ def _compute_rrf_scores(
     for record_id, v_rank in vector_ranks.items():
         scores[record_id] = scores.get(record_id, 0.0) + 1.0 / (k + v_rank)
 
-    return sorted(scores.keys(), key=lambda rid: scores[rid], reverse=True)
+    return sorted(scores.keys(), key=lambda rid: (-scores[rid], rid))
 
 
 async def _run_rrf_merge(
     session: AsyncSession,
     filters: SearchFilters,
     stmt: Select,
+    page_stmt: Select,
     rank_col: Label[float],
     total: int,
     semantic: SemanticArm,
 ) -> tuple[list[Dataset], int]:
     """Merge FTS ranks with the vector arm through RRF and return one page.
 
-    ``stmt`` is the vetted FTS statement (text clause only) and ``total`` the
-    count over the shared candidate set.
+    ``stmt`` is the vetted FTS statement (text clause only), ``page_stmt`` the
+    vetted Dataset statement the page loads through, and ``total`` the count
+    over the shared candidate set. A ranked id that no longer passes vetting
+    is left off the page.
     """
     page_end = filters.skip + filters.limit
-    vector_ranks = semantic.ranks(page_end)
+    # The whole arm, not the page's depth, so every page ranks the same set.
+    vector_ranks = semantic.ranks(len(semantic.ordered_ids))
 
-    # FTS-ranked ids, deep enough to cover the requested page plus RRF headroom.
-    fts_cap = max(page_end * 3, 100)
     fts_stmt = (
         stmt.with_only_columns(Dataset.record_id)
-        .order_by(rank_col.desc())
-        .limit(fts_cap)
+        .order_by(rank_col.desc(), Dataset.record_id)
+        .limit(_FTS_CANDIDATE_DEPTH)
     )
     fts_result = await session.execute(fts_stmt)
     fts_ids = [str(row[0]) for row in fts_result.all()]
 
     rrf_ordered = _compute_rrf_scores(fts_ids, vector_ranks)
     page_ids = rrf_ordered[filters.skip : page_end]
+    if len(fts_ids) == _FTS_CANDIDATE_DEPTH and page_end > len(rrf_ordered):
+        # Text matches below the fused depth follow it in (rank, id) order, so
+        # every row the count includes is on some page.
+        tail_skip = max(filters.skip - len(rrf_ordered), 0)
+        tail_limit = page_end - max(filters.skip, len(rrf_ordered))
+        tail_stmt = (
+            stmt.with_only_columns(Dataset.record_id)
+            .where(Dataset.record_id.not_in([uuid_mod.UUID(r) for r in rrf_ordered]))
+            .order_by(rank_col.desc(), Dataset.record_id)
+            .offset(tail_skip)
+            .limit(tail_limit)
+        )
+        tail = await session.execute(tail_stmt)
+        page_ids = page_ids + [str(row[0]) for row in tail.all()]
 
     if page_ids:
-        fetch_stmt = (
-            select(Dataset)
-            .join(Record, Dataset.record_id == Record.id)
-            .options(
-                selectinload(Dataset.record).selectinload(Record.keywords),
-                selectinload(Dataset.record).selectinload(Record.contacts),
-                selectinload(Dataset.record).selectinload(Record.distributions),
-                selectinload(Dataset.record).selectinload(Record.translations),
-            )
-            .where(Record.id.in_([uuid_mod.UUID(rid) for rid in page_ids]))
+        fetch_stmt = page_stmt.where(
+            Record.id.in_([uuid_mod.UUID(rid) for rid in page_ids])
         )
         fetch_result = await session.execute(fetch_stmt)
         datasets_by_id = {

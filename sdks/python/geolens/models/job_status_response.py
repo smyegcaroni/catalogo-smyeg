@@ -26,8 +26,18 @@ if TYPE_CHECKING:
     from ..models.job_status_response_temporal_parse_errors import (
         JobStatusResponseTemporalParseErrors,
     )
+    from ..models.manifest_attribute_unmatched_warning import (
+        ManifestAttributeUnmatchedWarning,
+    )
+    from ..models.manifest_collection_refused_warning import (
+        ManifestCollectionRefusedWarning,
+    )
+    from ..models.manifest_groups_left_off_warning import ManifestGroupsLeftOffWarning
+    from ..models.manifest_public_fallback_warning import ManifestPublicFallbackWarning
+    from ..models.manifest_widening_kept_warning import ManifestWideningKeptWarning
     from ..models.mercator_clip_warning import MercatorClipWarning
     from ..models.reserved_rename_warning import ReservedRenameWarning
+    from ..models.zm_dropped_warning import ZmDroppedWarning
 
 
 T = TypeVar("T", bound="JobStatusResponse")
@@ -50,7 +60,9 @@ class JobStatusResponse:
         error_code (None | str | Unset): Stable code for a fixed failure reason, so a client can show it in the reader's
             language; `error_message` keeps its English text. Null when the reason is free text.
         warning_message (None | str | Unset):
-        warnings (list[DbfTruncationCollisionWarning | MercatorClipWarning | ReservedRenameWarning] | Unset):
+        warnings (list[DbfTruncationCollisionWarning | ManifestAttributeUnmatchedWarning |
+            ManifestCollectionRefusedWarning | ManifestGroupsLeftOffWarning | ManifestPublicFallbackWarning |
+            ManifestWideningKeptWarning | MercatorClipWarning | ReservedRenameWarning | ZmDroppedWarning] | Unset):
         progress (float | None | Unset):
         current_step (JobStatusResponseCurrentStepType0 | None | Unset):
         rows_processed (int | None | Unset):
@@ -59,6 +71,8 @@ class JobStatusResponse:
         quicklook_pending (bool | Unset): True while the dataset's quicklook image is still owed after publication, so a
             client showing the thumbnail can poll again until the image has been replaced. Default: False.
         temporal_parse_errors (JobStatusResponseTemporalParseErrors | Unset):
+        accepted_by_job_id (None | Unset | UUID): For a replacement held for review and since accepted: the job the
+            accept queued, which publishes it. Poll that id from here on. Null otherwise.
     """
 
     id: UUID
@@ -75,7 +89,15 @@ class JobStatusResponse:
     warning_message: None | str | Unset = UNSET
     warnings: (
         list[
-            DbfTruncationCollisionWarning | MercatorClipWarning | ReservedRenameWarning
+            DbfTruncationCollisionWarning
+            | ManifestAttributeUnmatchedWarning
+            | ManifestCollectionRefusedWarning
+            | ManifestGroupsLeftOffWarning
+            | ManifestPublicFallbackWarning
+            | ManifestWideningKeptWarning
+            | MercatorClipWarning
+            | ReservedRenameWarning
+            | ZmDroppedWarning
         ]
         | Unset
     ) = UNSET
@@ -86,13 +108,28 @@ class JobStatusResponse:
     archive_failed: bool | Unset = False
     quicklook_pending: bool | Unset = False
     temporal_parse_errors: JobStatusResponseTemporalParseErrors | Unset = UNSET
+    accepted_by_job_id: None | Unset | UUID = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.dbf_truncation_collision_warning import (
             DbfTruncationCollisionWarning,
         )
+        from ..models.manifest_attribute_unmatched_warning import (
+            ManifestAttributeUnmatchedWarning,
+        )
+        from ..models.manifest_collection_refused_warning import (
+            ManifestCollectionRefusedWarning,
+        )
+        from ..models.manifest_groups_left_off_warning import (
+            ManifestGroupsLeftOffWarning,
+        )
+        from ..models.manifest_public_fallback_warning import (
+            ManifestPublicFallbackWarning,
+        )
+        from ..models.mercator_clip_warning import MercatorClipWarning
         from ..models.reserved_rename_warning import ReservedRenameWarning
+        from ..models.zm_dropped_warning import ZmDroppedWarning
 
         id = str(self.id)
 
@@ -150,6 +187,18 @@ class JobStatusResponse:
                     warnings_item = warnings_item_data.to_dict()
                 elif isinstance(warnings_item_data, DbfTruncationCollisionWarning):
                     warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, MercatorClipWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ZmDroppedWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ManifestCollectionRefusedWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ManifestAttributeUnmatchedWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ManifestPublicFallbackWarning):
+                    warnings_item = warnings_item_data.to_dict()
+                elif isinstance(warnings_item_data, ManifestGroupsLeftOffWarning):
+                    warnings_item = warnings_item_data.to_dict()
                 else:
                     warnings_item = warnings_item_data.to_dict()
 
@@ -189,6 +238,14 @@ class JobStatusResponse:
         if not isinstance(self.temporal_parse_errors, Unset):
             temporal_parse_errors = self.temporal_parse_errors.to_dict()
 
+        accepted_by_job_id: None | str | Unset
+        if isinstance(self.accepted_by_job_id, Unset):
+            accepted_by_job_id = UNSET
+        elif isinstance(self.accepted_by_job_id, UUID):
+            accepted_by_job_id = str(self.accepted_by_job_id)
+        else:
+            accepted_by_job_id = self.accepted_by_job_id
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -225,6 +282,8 @@ class JobStatusResponse:
             field_dict["quicklook_pending"] = quicklook_pending
         if temporal_parse_errors is not UNSET:
             field_dict["temporal_parse_errors"] = temporal_parse_errors
+        if accepted_by_job_id is not UNSET:
+            field_dict["accepted_by_job_id"] = accepted_by_job_id
 
         return field_dict
 
@@ -236,8 +295,22 @@ class JobStatusResponse:
         from ..models.job_status_response_temporal_parse_errors import (
             JobStatusResponseTemporalParseErrors,
         )
+        from ..models.manifest_attribute_unmatched_warning import (
+            ManifestAttributeUnmatchedWarning,
+        )
+        from ..models.manifest_collection_refused_warning import (
+            ManifestCollectionRefusedWarning,
+        )
+        from ..models.manifest_groups_left_off_warning import (
+            ManifestGroupsLeftOffWarning,
+        )
+        from ..models.manifest_public_fallback_warning import (
+            ManifestPublicFallbackWarning,
+        )
+        from ..models.manifest_widening_kept_warning import ManifestWideningKeptWarning
         from ..models.mercator_clip_warning import MercatorClipWarning
         from ..models.reserved_rename_warning import ReservedRenameWarning
+        from ..models.zm_dropped_warning import ZmDroppedWarning
 
         d = dict(src_dict)
         id = UUID(d.pop("id"))
@@ -336,8 +409,14 @@ class JobStatusResponse:
         warnings: (
             list[
                 DbfTruncationCollisionWarning
+                | ManifestAttributeUnmatchedWarning
+                | ManifestCollectionRefusedWarning
+                | ManifestGroupsLeftOffWarning
+                | ManifestPublicFallbackWarning
+                | ManifestWideningKeptWarning
                 | MercatorClipWarning
                 | ReservedRenameWarning
+                | ZmDroppedWarning
             ]
             | Unset
         ) = UNSET
@@ -349,8 +428,14 @@ class JobStatusResponse:
                     data: object,
                 ) -> (
                     DbfTruncationCollisionWarning
+                    | ManifestAttributeUnmatchedWarning
+                    | ManifestCollectionRefusedWarning
+                    | ManifestGroupsLeftOffWarning
+                    | ManifestPublicFallbackWarning
+                    | ManifestWideningKeptWarning
                     | MercatorClipWarning
                     | ReservedRenameWarning
+                    | ZmDroppedWarning
                 ):
                     try:
                         if not isinstance(data, dict):
@@ -370,11 +455,67 @@ class JobStatusResponse:
                         return warnings_item_type_1
                     except (TypeError, ValueError, AttributeError, KeyError):
                         pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_2 = MercatorClipWarning.from_dict(data)
+
+                        return warnings_item_type_2
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_3 = ZmDroppedWarning.from_dict(data)
+
+                        return warnings_item_type_3
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_4 = (
+                            ManifestCollectionRefusedWarning.from_dict(data)
+                        )
+
+                        return warnings_item_type_4
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_5 = (
+                            ManifestAttributeUnmatchedWarning.from_dict(data)
+                        )
+
+                        return warnings_item_type_5
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_6 = ManifestPublicFallbackWarning.from_dict(
+                            data
+                        )
+
+                        return warnings_item_type_6
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        warnings_item_type_7 = ManifestGroupsLeftOffWarning.from_dict(
+                            data
+                        )
+
+                        return warnings_item_type_7
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
                     if not isinstance(data, dict):
                         raise TypeError()
-                    warnings_item_type_2 = MercatorClipWarning.from_dict(data)
+                    warnings_item_type_8 = ManifestWideningKeptWarning.from_dict(data)
 
-                    return warnings_item_type_2
+                    return warnings_item_type_8
 
                 warnings_item = _parse_warnings_item(warnings_item_data)
 
@@ -441,6 +582,25 @@ class JobStatusResponse:
                 _temporal_parse_errors
             )
 
+        def _parse_accepted_by_job_id(data: object) -> None | Unset | UUID:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, str):
+                    raise TypeError()
+                accepted_by_job_id_type_0 = UUID(data)
+
+                return accepted_by_job_id_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(None | Unset | UUID, data)
+
+        accepted_by_job_id = _parse_accepted_by_job_id(
+            d.pop("accepted_by_job_id", UNSET)
+        )
+
         job_status_response = cls(
             id=id,
             status=status,
@@ -462,6 +622,7 @@ class JobStatusResponse:
             archive_failed=archive_failed,
             quicklook_pending=quicklook_pending,
             temporal_parse_errors=temporal_parse_errors,
+            accepted_by_job_id=accepted_by_job_id,
         )
 
         job_status_response.additional_properties = d

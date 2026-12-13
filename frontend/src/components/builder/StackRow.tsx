@@ -35,7 +35,7 @@ import {
 import { LayerTypeIcon } from '@/components/map/layer-icons';
 import { legendFacts } from '@/components/map/legend-facts';
 import { isAnalysableLayer } from '@/components/builder/analysis-eligibility';
-import { canOpenAttributeTable, getLayerCapabilities } from '@/lib/layer-capabilities';
+import { canOpenAttributeTable, getLayerCapabilities, isTableLayer } from '@/lib/layer-capabilities';
 import { cn } from '@/lib/utils';
 import { semanticBadgeColors } from '@/lib/status-colors';
 import {
@@ -124,6 +124,7 @@ interface StackRowProps {
 }
 
 function TypeIcon({ layer }: { layer: MapLayerResponse }) {
+  if (isTableLayer(layer)) return <Table2 className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />;
   return <LayerTypeIcon layer={layer} iconId={layer.id} />;
 }
 
@@ -198,9 +199,12 @@ export const StackRow = memo(function StackRow({
 
   // Name the styled column: the icon's category bands alone can't say what the colours mean.
   const categories = legendFacts(layer)?.classes?.find((entry) => entry.mode === 'categorical');
-  const categoricalSummary = categories
+  // A size classification stores its own column, which doesn't name the colours.
+  const sizeTarget = layer.style_config?.target === 'radius' || layer.style_config?.target === 'width';
+  const summaryColumn = (!sizeTarget && layer.style_config?.column) || categories?.title;
+  const categoricalSummary = categories && summaryColumn
     ? t('stackRow.categoricalSummary', {
-        column: layer.style_config?.column || categories.title,
+        column: summaryColumn,
         count: categories.items.filter((item) => !item.other).length,
         defaultValue: '{{column}} · {{count}} categories',
       })

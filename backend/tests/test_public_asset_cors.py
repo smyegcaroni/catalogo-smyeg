@@ -229,19 +229,23 @@ async def test_a_throttled_copc_read_is_readable_and_the_same_for_any_id(
     assert len(answers) == 1
 
 
-async def test_the_preflight_offers_head_only_where_the_route_serves_it(
-    client: AsyncClient, publish
+@pytest.mark.parametrize("target", _TARGETS)
+async def test_a_foreign_page_may_head_a_public_file(
+    client: AsyncClient, publish, target
 ) -> None:
-    copc = await client.options(
-        await publish("copc"), headers=_preflight_headers("HEAD")
-    )
-    tileset = await client.options(
-        await publish("tileset"), headers=_preflight_headers("HEAD")
-    )
+    url = await publish(target)
 
-    assert copc.status_code == 200
-    assert copc.headers["access-control-allow-origin"] == "*"
-    assert "access-control-allow-origin" not in tileset.headers
+    preflight = await client.options(url, headers=_preflight_headers("HEAD"))
+    head = await client.head(url, headers={"Origin": _FOREIGN_ORIGIN})
+
+    assert preflight.status_code == head.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == "*"
+    assert _listed(preflight.headers["access-control-allow-methods"]) == {
+        "get",
+        "head",
+        "options",
+    }
+    _assert_public_answer(head)
 
 
 @pytest.mark.parametrize("target", _TARGETS)
@@ -277,7 +281,7 @@ async def test_a_bearer_read_keeps_the_allowlist_policy(
 
 @pytest.mark.parametrize("credential", ["api_key", "cookie"])
 @pytest.mark.parametrize("target", _TARGETS)
-async def test_other_credentials_get_no_wildcard(
+async def test_a_cookie_gets_no_wildcard_and_a_url_key_the_keyed_answer(
     client: AsyncClient,
     admin_auth_header: dict,
     test_db_session,
@@ -285,7 +289,7 @@ async def test_other_credentials_get_no_wildcard(
     target,
     credential,
 ) -> None:
-    """A read the route still serves gets no wildcard once it carries a credential."""
+    """A cookie gets no wildcard; a URL key the route resolved gets the keyed answer."""
     url = await publish(target)
     headers = {"Origin": _FOREIGN_ORIGIN}
     params = {}
@@ -306,7 +310,12 @@ async def test_other_credentials_get_no_wildcard(
     resp = await client.get(url, headers=headers, params=params)
 
     assert resp.status_code == 200
-    assert "access-control-allow-origin" not in resp.headers
+    if credential == "cookie":
+        assert "access-control-allow-origin" not in resp.headers
+    else:
+        assert resp.headers["access-control-allow-origin"] == "*"
+        assert "access-control-allow-credentials" not in resp.headers
+        assert "x-api-key" in resp.headers["vary"].lower()
 
 
 @pytest.mark.parametrize("target", _TARGETS)

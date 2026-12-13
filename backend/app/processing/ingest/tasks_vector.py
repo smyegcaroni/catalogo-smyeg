@@ -14,6 +14,8 @@ from app.core.failure_reason import FixedReason
 from app.core.url_redaction import scrub_secret_from_exception
 from app.platform.dataset_origin import portal_link_fields, service_layer_identity
 from app.platform.jobs import ledger
+from app.platform.source_copies import refuse_second_copy
+from app.platform.source_geometry_columns import GeometrySelection, geometry_selection
 from app.platform.jobs.heartbeat import (
     JOB_ERROR_WRITE_TIMEOUT_MS,
     attempt_scoped_staging_table,
@@ -345,6 +347,7 @@ async def _fetch_arcgis_import_page_info(
     )
     from app.core.url_redaction import redact_exception_text
     from app.platform.security import CredentialRedirectError, make_safe_client
+    from app.processing.ingest.tasks_arcgis import refuse_oversized_arcgis_count
 
     # A failed count must not discard what the layer metadata already said.
     max_record_count, supports_pagination = None, False
@@ -365,7 +368,6 @@ async def _fetch_arcgis_import_page_info(
             feature_count = await fetch_arcgis_feature_count(
                 source_url, layer_id, client, token=token
             )
-            return feature_count, max_record_count, supports_pagination, order_field
     except (ArcGISTokenError, CredentialRedirectError):
         # GDAL would follow the same redirect with the token in its URL.
         raise
@@ -377,6 +379,9 @@ async def _fetch_arcgis_import_page_info(
             error=redact_exception_text(exc),
         )
         return None, max_record_count, supports_pagination, order_field
+    # Before an import or refresh picks how to fetch, so every way is held to it.
+    refuse_oversized_arcgis_count(feature_count)
+    return feature_count, max_record_count, supports_pagination, order_field
 
 
 async def _fetch_arcgis_field_labels(
@@ -547,16 +552,19 @@ async def ingest_file(
             geometry_type = info.get("geometry_type")
             has_geometry = geometry_type is not None
 
-            # CSV and GeoJSON default to EPSG:4326; non-spatial files need no
-            # CRS.
-            from app.processing.ingest.tasks_common import ASSUMES_4326_SUFFIXES
+            # CSV and GeoJSON default to EPSG:4326, unless the file declares a
+            # CRS that could not be read; non-spatial files need no CRS.
+            from app.core.missing_crs import assumes_4326
 
-            assumes_4326 = file_path.lower().endswith(ASSUMES_4326_SUFFIXES)
             if (
                 has_geometry
                 and srid is None
-                and not assumes_4326
                 and srid_override is None
+                and not assumes_4326(
+                    file_path,
+                    driver=info.get("driver"),
+                    crs_unresolved=bool(info.get("crs_unresolved")),
+                )
             ):
                 await ledger.fail(
                     session,
@@ -593,10 +601,8 @@ async def ingest_file(
 
         # User-specified geometry columns. ``_detect_and_override_geometry``
         # re-derives the column values from ``um``; only the flag is needed.
-        user_wants_geom = bool(
-            ((um.get("x_column") or "") and (um.get("y_column") or ""))
-            or (um.get("geom_column") or "")
-        )
+        chosen = geometry_selection(um)
+        user_wants_geom = chosen is not None
 
         # With an override, import as non-spatial and construct geometry
         # afterwards, so it holds even where GDAL would auto-detect geometry.
@@ -738,6 +744,11 @@ async def ingest_file(
                     origin_ref={
                         "filename": source_filename,
                         **portal_link_fields(um),
+                        **(
+                            GeometrySelection(chosen.columns, effective_srid).fields()
+                            if chosen is not None
+                            else {}
+                        ),
                     },
                     archive_from=file_path,
                     source_columns=source_columns_for(info, layer_name),
@@ -844,6 +855,21 @@ async def ingest_file(
                 await run_publish_followups(job_uuid, attempt_id=attempt_uuid)
 
 
+# A manifest version 2 create is queued under its own name for rolling
+# upgrades: an earlier worker would publish it without judging its visibility
+# again and without its collection and attribute text, and the entry, its
+# fingerprint recorded, would then answer skip. A kwarg can't fence that
+# worker off (the signature ends in **kwargs), but the name can: it raises
+# TaskNotFound and nothing runs. The stale sweep then fails the job, and the
+# caller applies again once the roll finishes.
+ingest_manifest_v2_file = task_app.task(
+    ingest_file.func,
+    queue="ingest",
+    retry=0,
+    name="app.ingest.tasks.ingest_manifest_v2_file",
+)
+
+
 @task_app.task(
     queue="ingest",
     retry=0,
@@ -888,16 +914,6 @@ async def ingest_service(
     from app.processing.ingest.ogr import build_pg_conn_str, run_ogr2ogr_service
     from app.processing.ingest.service import generate_table_name
     from app.platform.refresh.credentials import resolve_worker_credential
-
-    # Revalidated at fetch time: the commit route's check covers the
-    # preview-to-commit TOCTOU, but manifest jobs skip that route, and every
-    # service fetch should see fresh DNS.
-    try:
-        await validate_url_for_ssrf(source_url)
-    except SSRFError as exc:
-        raise SourceURLRefused(
-            f"source_url failed safety check at worker fetch time: {exc}"
-        ) from exc
 
     port = get_processing_port()
     resolved = await resolve_ingest_attempt_or_skip(
@@ -951,6 +967,16 @@ async def ingest_service(
                     "collision_warning": collision_warning,
                 }
                 await session.commit()
+
+        # Revalidated after the claim, so a refusal fails the job, and before the
+        # credential is redeemed. The commit route's check misses manifest jobs,
+        # and every service fetch should see fresh DNS.
+        try:
+            await validate_url_for_ssrf(source_url)
+        except SSRFError as exc:
+            raise SourceURLRefused(
+                f"source_url failed safety check at worker fetch time: {exc}"
+            ) from exc
 
         # Redeemed after phase 1: a single-use secret is spent only on an
         # attempt that will run (the claim returns None for a superseded one),
@@ -1020,7 +1046,7 @@ async def ingest_service(
                         feature_count=total,
                     )
 
-                from app.processing.ingest.tasks_common import (
+                from app.processing.ingest.tasks_arcgis import (
                     run_paged_arcgis_service_fetch,
                 )
 
@@ -1091,7 +1117,9 @@ async def ingest_service(
             attempt_id=attempt_uuid,
             require_status="running",
         ) as (session, job):
-            if job is None:
+            if job is None or await refuse_second_copy(
+                session, job, attempt_uuid, uuid.UUID(user_id)
+            ):
                 return
 
             # Finalization owns the transaction, including this progress write.

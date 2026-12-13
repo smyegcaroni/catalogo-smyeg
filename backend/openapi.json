@@ -221,11 +221,12 @@
           },
           "scope": {
             "default": "full",
-            "description": "Privilege scope. 'full' impersonates the owner completely. 'read_only' authenticates GET, HEAD and OPTIONS requests only; any other method is refused with 403. A service-account key minted for an application is the usual case for 'read_only'. 'publish' also allows uploads, manifest apply, dataset metadata edits and new maps, but no map update, delete, feature write, public visibility, admin or key route.",
+            "description": "Privilege scope. 'full' impersonates the owner completely. 'read_only' authenticates GET, HEAD and OPTIONS requests only; any other method is refused with 403. A service-account key minted for an application is the usual case for 'read_only'. 'publish' also allows uploads, manifest apply, dataset metadata edits and new maps, but no map update, delete, feature write, public visibility, admin or key route. 'map_author' reads, creates private maps and sets the camera, basemap, layers' style and popups on the maps it created.",
             "enum": [
               "full",
               "read_only",
-              "publish"
+              "publish",
+              "map_author"
             ],
             "title": "Scope",
             "type": "string"
@@ -288,7 +289,7 @@
             "title": "Expires At"
           },
           "scope": {
-            "description": "Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset).",
+            "description": "Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'map_author' (reads, creates maps and styles the maps it created), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset).",
             "title": "Scope",
             "type": "string"
           },
@@ -1389,11 +1390,12 @@
           },
           "scope": {
             "default": "full",
-            "description": "Privilege scope. 'full' impersonates the owner completely. 'read_only' authenticates GET, HEAD and OPTIONS requests only; any other method is refused with 403. 'publish' also allows uploads, manifest apply, dataset metadata edits and new maps, but no map update, delete, feature write, public visibility, admin or key route.",
+            "description": "Privilege scope. 'full' impersonates the owner completely. 'read_only' authenticates GET, HEAD and OPTIONS requests only; any other method is refused with 403. 'publish' also allows uploads, manifest apply, dataset metadata edits and new maps, but no map update, delete, feature write, public visibility, admin or key route. 'map_author' reads, creates private maps and sets the camera, basemap, layers' style and popups on the maps it created.",
             "enum": [
               "full",
               "read_only",
-              "publish"
+              "publish",
+              "map_author"
             ],
             "title": "Scope",
             "type": "string"
@@ -1440,7 +1442,7 @@
             "title": "Expires At"
           },
           "scope": {
-            "description": "Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)",
+            "description": "Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'map_author' (reads, creates maps and styles the maps it created), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)",
             "title": "Scope",
             "type": "string"
           },
@@ -1515,7 +1517,7 @@
             "title": "Expires At"
           },
           "scope": {
-            "description": "Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)",
+            "description": "Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'map_author' (reads, creates maps and styles the maps it created), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)",
             "title": "Scope",
             "type": "string"
           },
@@ -1737,6 +1739,162 @@
         "title": "ArcgisLossReport",
         "type": "object"
       },
+      "ArcgisTranslatedLayer": {
+        "description": "A translated layer as the import returns it: its draw order is always set.",
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Existing layer id to update in place (full-save reconcile)",
+            "title": "Id"
+          },
+          "dataset_id": {
+            "format": "uuid",
+            "title": "Dataset Id",
+            "type": "string"
+          },
+          "sort_order": {
+            "description": "Draw order; 0 draws on top",
+            "minimum": 0.0,
+            "title": "Sort Order",
+            "type": "integer"
+          },
+          "visible": {
+            "default": true,
+            "title": "Visible",
+            "type": "boolean"
+          },
+          "opacity": {
+            "default": 1.0,
+            "description": "Layer opacity 0.0-1.0",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Opacity",
+            "type": "number"
+          },
+          "paint": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "MapLibre paint properties override",
+            "title": "Paint"
+          },
+          "layout": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "MapLibre layout properties override. `_minzoom` and `_maxzoom` set the zoom range where the layer is visible; the exported style writes them as `minzoom` and `maxzoom`.",
+            "title": "Layout"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Label shown in the layer list",
+            "title": "Display Name"
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "MapLibre filter expression",
+            "title": "Filter"
+          },
+          "label_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Text label configuration. Accepted keys: allowOverlap, column, fontSize, haloColor, haloWidth, maxZoom, minZoom, placement, textAnchor, textColor, textOffset, textOpacity. Unknown keys are dropped when the map is exported as a MapLibre style. See https://docs.getgeolens.com/guides/api/publishing-from-desktop-gis/",
+            "title": "Label Config"
+          },
+          "popup_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PopupConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Popup configuration: {enabled, expression, visible_fields}"
+          },
+          "style_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Data-driven and builder UI style configuration. Accepted top-level keys: breaks, builder, categories, classCount, colorLabel, colors, column, heatmapPaint, legendLabel, method, mode, nullColor, ramp, render_mode, reversed, savedCirclePaint, sizeLabel, sizeRange, sizes, symbol, target; other top-level keys are dropped when the map is exported as a MapLibre style. Builder-only state lives under builder, whose interpreted keys are arrow_color, arrow_size, arrow_spacing, cluster_color, cluster_color_ramp, cluster_max_zoom, cluster_radius, cluster_show_counts, cluster_text_color, cluster_text_size, colormap, extrusion_min_zoom, extrusion_opacity, fill_color_saved, fill_disabled, fill_opacity_saved, folder_group_expanded, folder_group_id, folder_group_name, heatmap_ramp, heatmap_reversed, heatmap_weight_column, height_column, height_scale, hypso_enabled, hypso_ramp, hypso_reversed, lineGradient, outline_color, outline_width, outline_width_saved, pmax, pmin, sigma, stretch, stroke_disabled, symbol. Other builder keys are stored and exported unchanged but have no effect. legendLabel replaces the layer's name in the legend and layer list; colorLabel and sizeLabel replace the column name in the title of the color and size legend sections. See https://docs.getgeolens.com/guides/api/publishing-from-desktop-gis/",
+            "title": "Style Config"
+          },
+          "layer_type": {
+            "anyOf": [
+              {
+                "pattern": "^(vector_geolens|raster_geolens|geojson)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Auto-detected from record_type if omitted",
+            "title": "Layer Type"
+          },
+          "show_in_legend": {
+            "default": true,
+            "description": "Whether to include in the map legend",
+            "title": "Show In Legend",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dataset_id",
+          "sort_order"
+        ],
+        "title": "ArcgisTranslatedLayer",
+        "type": "object"
+      },
       "ArcgisTranslatedView": {
         "properties": {
           "basemap_style": {
@@ -1798,6 +1956,14 @@
             ],
             "description": "Initial rotation in degrees.",
             "title": "Bearing"
+          },
+          "bookmarks": {
+            "description": "The bookmarks the map gets.",
+            "items": {
+              "$ref": "#/components/schemas/MapBookmark"
+            },
+            "title": "Bookmarks",
+            "type": "array"
           }
         },
         "required": [
@@ -1904,6 +2070,19 @@
             "description": "Return the translation without creating a map.",
             "title": "Dry Run",
             "type": "boolean"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Description of the new map.",
+            "title": "Description"
           }
         },
         "required": [
@@ -1928,7 +2107,7 @@
           "layers": {
             "description": "The translated layers, in draw order.",
             "items": {
-              "$ref": "#/components/schemas/MapLayerInput"
+              "$ref": "#/components/schemas/ArcgisTranslatedLayer"
             },
             "title": "Layers",
             "type": "array"
@@ -2826,6 +3005,19 @@
             "title": "Scope",
             "type": "string"
           },
+          "filter": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.",
+            "title": "Filter"
+          },
           "type": {
             "const": "bar_chart",
             "title": "Type",
@@ -2834,7 +3026,8 @@
           "v": {
             "enum": [
               1,
-              2
+              2,
+              3
             ],
             "title": "V",
             "type": "integer"
@@ -3253,6 +3446,19 @@
             "minItems": 1,
             "title": "Layer Ids",
             "type": "array"
+          },
+          "expected_updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.",
+            "title": "Expected Updated At"
           }
         },
         "required": [
@@ -3277,6 +3483,19 @@
             },
             "title": "Failed",
             "type": "array"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The map's `updated_at` after the request, to send as `expected_updated_at` with the next write.",
+            "title": "Updated At"
           }
         },
         "required": [
@@ -3363,6 +3582,24 @@
               }
             ],
             "title": "Code"
+          },
+          "shared_maps": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The owner's shared maps that refused this item, as `{\"id\", \"name\"}` pairs, on a `dataset_in_shared_maps` error. Null otherwise.",
+            "title": "Shared Maps"
           }
         },
         "required": [
@@ -3502,6 +3739,18 @@
             ],
             "description": "Error message on failure.",
             "title": "Error"
+          },
+          "refusal_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stable code for a known refusal, beside its English message: one of source_geom_4326_curved, source_geometry_misnamed, source_gid_repeated, source_gid_unusable, source_matview_unpopulated, source_prepare_failed, source_srid_undeclared, source_table_analysis_output, source_table_missing, source_table_name_invalid, source_table_name_retired, source_table_previous_version, source_table_registered, source_table_staging, source_view_geom_4326_missing, source_view_gid_missing, source_view_gid_unusable, source_view_srid_undeclared. Null for any other outcome.",
+            "title": "Refusal Code"
           }
         },
         "required": [
@@ -3659,6 +3908,26 @@
         "title": "CapabilitiesBasemap",
         "type": "object"
       },
+      "CapabilitiesDatabaseConnection": {
+        "properties": {
+          "name": {
+            "description": "Connection name to list and import tables from.",
+            "title": "Name",
+            "type": "string"
+          },
+          "database": {
+            "description": "Database the connection reads.",
+            "title": "Database",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "database"
+        ],
+        "title": "CapabilitiesDatabaseConnection",
+        "type": "object"
+      },
       "CapabilitiesKey": {
         "properties": {
           "scope": {
@@ -3695,7 +3964,7 @@
             "type": "string"
           },
           "permissions": {
-            "description": "Capabilities the account holds.",
+            "description": "Capabilities the account holds. An API key's `key.scope` can narrow what a request may do, so check it as well before offering an action.",
             "items": {
               "type": "string"
             },
@@ -3724,6 +3993,22 @@
             ],
             "description": "Datasets the account can still create, or null when uncapped.",
             "title": "Remaining Dataset Quota"
+          },
+          "database_connections": {
+            "description": "Database connections the deployment configures, listed only for an account that can create datasets.",
+            "items": {
+              "$ref": "#/components/schemas/CapabilitiesDatabaseConnection"
+            },
+            "title": "Database Connections",
+            "type": "array"
+          },
+          "groups": {
+            "description": "The sharing groups the account may share with, by name: the ones it belongs to, or every group for an admin. A publish key shares as its owner without the admin role. The ids go in a publish manifest's `groups`.",
+            "items": {
+              "$ref": "#/components/schemas/GroupRef"
+            },
+            "title": "Groups",
+            "type": "array"
           }
         },
         "required": [
@@ -4050,13 +4335,29 @@
             "title": "Scope",
             "type": "string"
           },
+          "filter": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.",
+            "title": "Filter"
+          },
           "type": {
             "const": "category_selector",
             "title": "Type",
             "type": "string"
           },
           "v": {
-            "const": 1,
+            "enum": [
+              1,
+              2
+            ],
             "title": "V",
             "type": "integer"
           },
@@ -6591,6 +6892,218 @@
         "title": "DashboardConfigInput",
         "type": "object"
       },
+      "DatabaseImportRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "schema_name": {
+            "description": "Schema of the table, as listed.",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Schema Name",
+            "type": "string"
+          },
+          "table_name": {
+            "description": "Table or view name, as listed.",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Table Name",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Dataset title. Defaults to the table name.",
+            "title": "Title"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "maxLength": 5000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional dataset description shown in the catalog.",
+            "title": "Summary"
+          },
+          "visibility": {
+            "default": "private",
+            "description": "Dataset visibility: private, restricted, internal or public.",
+            "enum": [
+              "private",
+              "restricted",
+              "internal",
+              "public"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          },
+          "srid_override": {
+            "anyOf": [
+              {
+                "maximum": 998999.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "EPSG code the table's coordinates are read under when the table has no SRID of its own: its geometries have SRID 0 or it has no rows. A table with an SRID is always read under that SRID.",
+            "title": "Srid Override"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name"
+        ],
+        "title": "DatabaseImportRequest",
+        "type": "object"
+      },
+      "DatabaseImportResponse": {
+        "properties": {
+          "job_id": {
+            "description": "Ingest job that copies the table.",
+            "format": "uuid",
+            "title": "Job Id",
+            "type": "string"
+          },
+          "status": {
+            "const": "pending",
+            "description": "Status of the new job.",
+            "title": "Status",
+            "type": "string"
+          },
+          "message": {
+            "description": "What happened.",
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "status",
+          "message"
+        ],
+        "title": "DatabaseImportResponse",
+        "type": "object"
+      },
+      "DatabaseTable": {
+        "properties": {
+          "schema_name": {
+            "description": "Schema that holds the table or view.",
+            "title": "Schema Name",
+            "type": "string"
+          },
+          "table_name": {
+            "description": "Table or view name.",
+            "title": "Table Name",
+            "type": "string"
+          },
+          "object_type": {
+            "description": "Table or view.",
+            "enum": [
+              "table",
+              "view"
+            ],
+            "title": "Object Type",
+            "type": "string"
+          },
+          "geometry_column": {
+            "description": "Spatial column.",
+            "title": "Geometry Column",
+            "type": "string"
+          },
+          "column_type": {
+            "description": "SQL Server spatial type of the column.",
+            "enum": [
+              "geometry",
+              "geography"
+            ],
+            "title": "Column Type",
+            "type": "string"
+          },
+          "srid": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "SRID of the column's first non-null value, or null when it is 0, the table has no rows, or it couldn't be read.",
+            "title": "Srid"
+          },
+          "importable": {
+            "description": "False when the schema or table name has characters an import refuses; such an entry is listed but can't be imported.",
+            "title": "Importable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "object_type",
+          "geometry_column",
+          "column_type",
+          "srid",
+          "importable"
+        ],
+        "title": "DatabaseTable",
+        "type": "object"
+      },
+      "DatabaseTableListResponse": {
+        "properties": {
+          "connection": {
+            "description": "Connection name from the deployment.",
+            "title": "Connection",
+            "type": "string"
+          },
+          "database": {
+            "description": "Database the connection reads.",
+            "title": "Database",
+            "type": "string"
+          },
+          "tables": {
+            "description": "One entry per table or view, ordered by schema and name, with the spatial column an import reads: the first by column order.",
+            "items": {
+              "$ref": "#/components/schemas/DatabaseTable"
+            },
+            "title": "Tables",
+            "type": "array"
+          },
+          "limit": {
+            "description": "Most entries one listing returns.",
+            "title": "Limit",
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "True when the connection has more tables than `limit`.",
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection",
+          "database",
+          "tables",
+          "limit",
+          "truncated"
+        ],
+        "title": "DatabaseTableListResponse",
+        "type": "object"
+      },
       "DatasetApiKeyCreateRequest": {
         "properties": {
           "name": {
@@ -6665,7 +7178,7 @@
             "title": "Expires At"
           },
           "scope": {
-            "description": "Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)",
+            "description": "Privilege scope: 'full', 'read_only', 'publish' (reads, uploads, manifest apply, dataset metadata edits and new maps, but no map updates, deletes, feature writes or public visibility), 'map_author' (reads, creates maps and styles the maps it created), 'dataset_write' (reads and writes the features of the dataset in dataset_id, and nothing else), or 'dataset_append' (only creates features in that dataset)",
             "title": "Scope",
             "type": "string"
           },
@@ -8069,6 +8582,18 @@
             "title": "Schema Drift Status",
             "type": "string"
           },
+          "feature_id_issue": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "feature_ids_repeat when rows of this dataset's view, materialized view or foreign table share a gid or have none, so reads by feature id can return the wrong row, and feature writes are refused with 409 until a refresh clears it; feature_ids_unverified when the check could not finish. Null when no issue is recorded: a table, a view checked and found unique, or a view not checked since this field was added.",
+            "title": "Feature Id Issue"
+          },
           "source_freshness": {
             "default": "unknown",
             "description": "fresh, due, overdue, or unknown, computed from last_refreshed_at against the declared update_frequency: due past one declared period, overdue past two. 'unknown' when the origin cannot be refreshed at all (created), when no cadence is declared (asNeeded, irregular, notPlanned, unknown), or when nothing has been refreshed yet. Advisory only; never blocks an operation. Distinct from the quality score's own freshness, which measures quality_detail.computed_at rather than the source.",
@@ -8948,8 +9473,20 @@
                 "type": "null"
               }
             ],
-            "description": "PostgreSQL row count estimate from `pg_class.reltuples`.",
+            "description": "PostgreSQL row count estimate from `pg_class.reltuples`; null for a view.",
             "title": "Estimated Rows"
+          },
+          "kind": {
+            "default": "table",
+            "description": "Whether the relation is a table, a view, a materialized view or a foreign table.",
+            "enum": [
+              "table",
+              "view",
+              "materialized_view",
+              "foreign_table"
+            ],
+            "title": "Kind",
+            "type": "string"
           },
           "refusal_reason": {
             "anyOf": [
@@ -8960,7 +9497,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why registration would refuse this table, as one of a fixed set of GeoLens codes: source_srid_undeclared, source_gid_unusable. Null when discovery finds none, though registration can still refuse a table for a reason discovery does not check.",
+            "description": "Why registration would refuse this table, as one of a fixed set of GeoLens codes: source_srid_undeclared, source_gid_unusable, source_view_srid_undeclared, source_view_geom_4326_missing, source_view_gid_missing, source_view_gid_unusable, source_matview_unpopulated, source_table_name_retired, source_geometry_misnamed. Null when discovery finds none, though registration can still refuse a table for a reason discovery does not check.",
             "title": "Refusal Reason"
           }
         },
@@ -9454,6 +9991,13 @@
               }
             ]
           },
+          "bookmarks": {
+            "items": {
+              "$ref": "#/components/schemas/MapBookmark"
+            },
+            "title": "Bookmarks",
+            "type": "array"
+          },
           "visibility": {
             "$ref": "#/components/schemas/MapVisibility"
           },
@@ -9930,7 +10474,7 @@
                 "type": "null"
               }
             ],
-            "description": "Updated list of allowed embedding origins. Null clears restrictions; non-empty origin restrictions require advanced sharing controls.",
+            "description": "Updated list of allowed embedding origins. Null or an empty list clears restrictions; omitting the field leaves them unchanged. Non-empty origin restrictions require advanced sharing controls.",
             "title": "Allowed Origins"
           }
         },
@@ -10075,7 +10619,9 @@
           "csv",
           "parquet",
           "fgb",
-          "pmtiles"
+          "pmtiles",
+          "kml",
+          "kmz"
         ],
         "title": "ExportFormat",
         "type": "string"
@@ -10548,13 +11094,29 @@
             "title": "Scope",
             "type": "string"
           },
+          "filter": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.",
+            "title": "Filter"
+          },
           "type": {
             "const": "feature_list",
             "title": "Type",
             "type": "string"
           },
           "v": {
-            "const": 1,
+            "enum": [
+              1,
+              2
+            ],
             "title": "V",
             "type": "integer"
           },
@@ -11034,6 +11596,12 @@
             "minimum": 1.0,
             "title": "Limit",
             "type": "integer"
+          },
+          "blank_text_as_null": {
+            "default": false,
+            "description": "Count a text column's empty strings with its NULLs, as one `null` key, before the groups are limited. Whitespace-only text keeps its own key.",
+            "title": "Blank Text As Null",
+            "type": "boolean"
           }
         },
         "required": [
@@ -11608,13 +12176,29 @@
             "title": "Scope",
             "type": "string"
           },
+          "filter": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.",
+            "title": "Filter"
+          },
           "type": {
             "const": "histogram",
             "title": "Type",
             "type": "string"
           },
           "v": {
-            "const": 1,
+            "enum": [
+              1,
+              2
+            ],
             "title": "V",
             "type": "integer"
           },
@@ -11908,16 +12492,30 @@
             "title": "Scope",
             "type": "string"
           },
+          "filter": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.",
+            "title": "Filter"
+          },
           "type": {
             "const": "indicator",
             "title": "Type",
             "type": "string"
           },
           "v": {
-            "description": "`2` when the config sets any reference option, else `1`. A `1` that sets one is refused.",
+            "description": "`3` with a `filter`, else `2` when the config sets any reference option, else `1`. An older `v` that sets one is refused.",
             "enum": [
               1,
-              2
+              2,
+              3
             ],
             "title": "V",
             "type": "integer"
@@ -12176,8 +12774,14 @@
               "discriminator": {
                 "mapping": {
                   "dbf_truncation_collision": "#/components/schemas/DbfTruncationCollisionWarning",
+                  "manifest_attribute_unmatched": "#/components/schemas/ManifestAttributeUnmatchedWarning",
+                  "manifest_collection_refused": "#/components/schemas/ManifestCollectionRefusedWarning",
+                  "manifest_groups_left_off": "#/components/schemas/ManifestGroupsLeftOffWarning",
+                  "manifest_public_fallback": "#/components/schemas/ManifestPublicFallbackWarning",
+                  "manifest_widening_kept": "#/components/schemas/ManifestWideningKeptWarning",
                   "mercator_clip": "#/components/schemas/MercatorClipWarning",
-                  "reserved_rename": "#/components/schemas/ReservedRenameWarning"
+                  "reserved_rename": "#/components/schemas/ReservedRenameWarning",
+                  "zm_dropped": "#/components/schemas/ZmDroppedWarning"
                 },
                 "propertyName": "kind"
               },
@@ -12190,6 +12794,24 @@
                 },
                 {
                   "$ref": "#/components/schemas/MercatorClipWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ZmDroppedWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestCollectionRefusedWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestAttributeUnmatchedWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestPublicFallbackWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestGroupsLeftOffWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestWideningKeptWarning"
                 }
               ]
             },
@@ -12211,6 +12833,19 @@
               }
             ],
             "description": "The refresh run bound to a reupload or manifest update job."
+          },
+          "accepted_by_job_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a replacement held for review and since accepted: the job the accept queued, which publishes it. Poll that id from here on. Null otherwise.",
+            "title": "Accepted By Job Id"
           }
         },
         "required": [
@@ -12352,8 +12987,14 @@
               "discriminator": {
                 "mapping": {
                   "dbf_truncation_collision": "#/components/schemas/DbfTruncationCollisionWarning",
+                  "manifest_attribute_unmatched": "#/components/schemas/ManifestAttributeUnmatchedWarning",
+                  "manifest_collection_refused": "#/components/schemas/ManifestCollectionRefusedWarning",
+                  "manifest_groups_left_off": "#/components/schemas/ManifestGroupsLeftOffWarning",
+                  "manifest_public_fallback": "#/components/schemas/ManifestPublicFallbackWarning",
+                  "manifest_widening_kept": "#/components/schemas/ManifestWideningKeptWarning",
                   "mercator_clip": "#/components/schemas/MercatorClipWarning",
-                  "reserved_rename": "#/components/schemas/ReservedRenameWarning"
+                  "reserved_rename": "#/components/schemas/ReservedRenameWarning",
+                  "zm_dropped": "#/components/schemas/ZmDroppedWarning"
                 },
                 "propertyName": "kind"
               },
@@ -12366,6 +13007,24 @@
                 },
                 {
                   "$ref": "#/components/schemas/MercatorClipWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ZmDroppedWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestCollectionRefusedWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestAttributeUnmatchedWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestPublicFallbackWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestGroupsLeftOffWarning"
+                },
+                {
+                  "$ref": "#/components/schemas/ManifestWideningKeptWarning"
                 }
               ]
             },
@@ -12484,6 +13143,19 @@
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "accepted_by_job_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a replacement held for review and since accepted: the job the accept queued, which publishes it. Poll that id from here on. Null otherwise.",
+            "title": "Accepted By Job Id"
           }
         },
         "required": [
@@ -12777,6 +13449,73 @@
             "title": "Relationships",
             "type": "array"
           },
+          "time_fields": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Start and end fields of the ArcGIS layer's time settings (timeInfo), which an import does not carry; empty when the settings name none. Null when the layer has no time settings or the service does not say, and for other service types.",
+            "title": "Time Fields"
+          },
+          "subtype_field": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Field the ArcGIS layer's subtypes are keyed on, set only when the layer declares subtypes. An import keeps the field as a plain column without the subtype names. Null otherwise and for other service types.",
+            "title": "Subtype Field"
+          },
+          "has_m": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the ArcGIS layer's geometries carry M values, which an import drops. Null when the service does not say, and for other service types.",
+            "title": "Has M"
+          },
+          "time_only_fields": {
+            "description": "ArcGIS time-only fields (esriFieldTypeTimeOnly) of the layer, which an import usually stores as text. Empty when there are none or the service does not say.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Time Only Fields",
+            "type": "array"
+          },
+          "timestamp_offset_fields": {
+            "description": "ArcGIS timestamp-offset fields (esriFieldTypeTimestampOffset) of the layer, which an import stores as the instant without its UTC offset. Empty when there are none or the service does not say.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Timestamp Offset Fields",
+            "type": "array"
+          },
+          "properties_read": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the ArcGIS layer's own definition was read, so that the time, subtype, M-value and time-field properties above are the layer's. False when that read failed or left the layer out. Null for other service types.",
+            "title": "Properties Read"
+          },
           "layer_id": {
             "anyOf": [
               {
@@ -12969,6 +13708,7 @@
                 "type": "null"
               }
             ],
+            "description": "The entry's job: the one apply queued, or the earlier apply's job it matched. An `error` names a job only when it waits for an earlier apply's job of the same key that is still queued or running (`A099`, `dataset_busy`).",
             "title": "Job Id"
           },
           "dataset_id": {
@@ -13014,6 +13754,71 @@
             },
             "title": "Errors",
             "type": "array"
+          },
+          "messages": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ManifestMessage"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Coded messages for the entry. Left out in manifest version 1.",
+            "title": "Messages"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who can see the dataset once the entry's job finishes: the level the entry writes, or the stored one when it writes none. Null when the entry failed or the dataset can't be read. Left out in manifest version 1.",
+            "title": "Visibility"
+          },
+          "links": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManifestDatasetLinks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Links to the dataset. Null when there is no dataset yet or the caller can't read it. Left out in manifest version 1."
+          },
+          "groups": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Names of the groups the dataset is shared with once the entry's job finishes. Empty for a private dataset, whose earlier grants admit nobody until it is shared again. Null when the entry failed or the caller can't see the dataset's groups. Left out in manifest version 1.",
+            "title": "Groups"
+          },
+          "job_pending": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "True when the entry matched an earlier apply's job that is still queued or running, so `job_id` is not finished. False otherwise: a `create` or `update` queues a new job, which a client polls by `job_id` all the same, and a `blocked` entry's job has ended, so accept its `run_id` instead. Left out in manifest version 1.",
+            "title": "Job Pending"
           }
         },
         "required": [
@@ -13028,7 +13833,11 @@
         "additionalProperties": false,
         "properties": {
           "manifest_version": {
-            "const": "1",
+            "description": "Manifest format. Version 2 adds `client`, which it requires, and `upload:<job_id>` sources. Version 2 is a preview and may change in any release until the desktop connectors ship; version 1 is stable.",
+            "enum": [
+              "1",
+              "2"
+            ],
             "title": "Manifest Version",
             "type": "string"
           },
@@ -13036,11 +13845,11 @@
             "$ref": "#/components/schemas/ManifestCatalog"
           },
           "datasets": {
+            "description": "Required, with at least one entry, in version 1. In version 2 it may be empty, or left out, when `maps` is not.",
             "items": {
               "$ref": "#/components/schemas/ManifestDataset"
             },
             "maxItems": 100,
-            "minItems": 1,
             "title": "Datasets",
             "type": "array"
           },
@@ -13048,12 +13857,51 @@
             "default": false,
             "title": "Dry Run",
             "type": "boolean"
+          },
+          "client": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManifestClient"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The publishing client. Required in version 2, refused in 1."
+          },
+          "public_fallback": {
+            "anyOf": [
+              {
+                "const": "internal",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Version 2 only. When public visibility is refused for an entry, write it as internal with warning A020 instead of failing it.",
+            "title": "Public Fallback"
+          },
+          "maps": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ManifestMap"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Version 2 only, which is a preview. Maps built from datasets the caller can read, created or updated by key after the request's datasets. A dry run answers for the whole publish, so a layer may name a dataset the same request publishes. An apply writes a layer only once its dataset's job is complete: a layer, by dataset key or id, on a dataset the request creates, replaces or holds, or on one with a job still running, answers A052, and the map is sent again once the jobs finish.",
+            "title": "Maps"
           }
         },
         "required": [
           "manifest_version",
-          "catalog",
-          "datasets"
+          "catalog"
         ],
         "title": "ManifestApplyRequest",
         "type": "object"
@@ -13074,6 +13922,21 @@
             },
             "title": "Results",
             "type": "array"
+          },
+          "maps": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ManifestMapResult"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One result per map, in request order. Left out in version 1.",
+            "title": "Maps"
           }
         },
         "required": [
@@ -13082,6 +13945,95 @@
           "results"
         ],
         "title": "ManifestApplyResponse",
+        "type": "object"
+      },
+      "ManifestAttribute": {
+        "additionalProperties": false,
+        "description": "Per-column text for the column named ``source_name`` in the uploaded file.",
+        "properties": {
+          "source_name": {
+            "minLength": 1,
+            "title": "Source Name",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "units": {
+            "anyOf": [
+              {
+                "maxLength": 50,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Units"
+          }
+        },
+        "required": [
+          "source_name"
+        ],
+        "title": "ManifestAttribute",
+        "type": "object"
+      },
+      "ManifestAttributeUnmatchedDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "source_names": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Names",
+            "type": "array"
+          }
+        },
+        "required": [
+          "source_names"
+        ],
+        "title": "ManifestAttributeUnmatchedDetail",
+        "type": "object"
+      },
+      "ManifestAttributeUnmatchedWarning": {
+        "additionalProperties": false,
+        "description": "Publish manifest code A092: these attribute names matched no column.",
+        "properties": {
+          "kind": {
+            "const": "manifest_attribute_unmatched",
+            "title": "Kind",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/ManifestAttributeUnmatchedDetail"
+          }
+        },
+        "required": [
+          "kind",
+          "details"
+        ],
+        "title": "ManifestAttributeUnmatchedWarning",
         "type": "object"
       },
       "ManifestCatalog": {
@@ -13134,6 +14086,134 @@
           "title"
         ],
         "title": "ManifestCatalog",
+        "type": "object"
+      },
+      "ManifestClient": {
+        "additionalProperties": false,
+        "description": "The publishing client that built the manifest.",
+        "properties": {
+          "id": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "version": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Version",
+            "type": "string"
+          },
+          "app": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "title": "ManifestClient",
+        "type": "object"
+      },
+      "ManifestCollectionRef": {
+        "additionalProperties": false,
+        "description": "A collection by id, or by name, which apply creates when the caller may.",
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "title": "ManifestCollectionRef",
+        "type": "object"
+      },
+      "ManifestCollectionRefusedDetail": {
+        "additionalProperties": false,
+        "description": "The collection a manifest asked for that the dataset was not added to.",
+        "properties": {
+          "collection_id": {
+            "title": "Collection Id",
+            "type": "string"
+          },
+          "reason": {
+            "default": "refused",
+            "description": "refused: the submitter can't add datasets to the collection. busy: another change held the collection too long; publishing again may add the dataset.",
+            "enum": [
+              "refused",
+              "busy"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection_id"
+        ],
+        "title": "ManifestCollectionRefusedDetail",
+        "type": "object"
+      },
+      "ManifestCollectionRefusedWarning": {
+        "additionalProperties": false,
+        "description": "Publish manifest code A033: the dataset was published without its collection.",
+        "properties": {
+          "kind": {
+            "const": "manifest_collection_refused",
+            "title": "Kind",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/ManifestCollectionRefusedDetail"
+          }
+        },
+        "required": [
+          "kind",
+          "details"
+        ],
+        "title": "ManifestCollectionRefusedWarning",
         "type": "object"
       },
       "ManifestContact": {
@@ -13199,6 +14279,17 @@
             "title": "Title",
             "type": "string"
           },
+          "publication": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManifestPublication"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The workflow status to set. Required in version 1 and on a version 2 create, which is refused with error A021 without it. Omitted on a version 2 update, the dataset keeps its current status, with info A022."
+          },
           "description": {
             "anyOf": [
               {
@@ -13231,17 +14322,792 @@
               }
             ]
           },
-          "publication": {
-            "$ref": "#/components/schemas/ManifestPublication"
+          "visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "private",
+                  "internal",
+                  "public"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who can see the dataset. Version 2 only. Omitted on create the dataset is private; omitted on update the current level is kept.",
+            "title": "Visibility"
+          },
+          "collection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManifestCollectionRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Collection to add the dataset to. Version 2 only. Adding needs the manage_collections permission and ownership of the collection; otherwise the entry carries warning A033."
+          },
+          "attributes": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ManifestAttribute"
+                },
+                "maxItems": 500,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-column title, description and units, by column name in the uploaded file. Version 2 only. A null field keeps the stored text; a name matching no column is warning A092.",
+            "title": "Attributes"
+          },
+          "groups": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Version 2 only. Share with exactly these groups, by id from `capabilities.me.groups`; omitted keeps the current groups, and an empty list removes them all. A dataset's new data is never published while a group outside the list still has it shared: if such a group can't be removed, the entry or its job fails and the dataset keeps its data and groups. A private item with groups is restricted: its owner, admins and the groups' members read it. A group that doesn't exist, or that the caller isn't a member of (an admin may use any), is left off with warning A058 and the publish goes ahead. A publish key can't add groups to an existing private or restricted item, which is warning A056 and keeps the item's groups; an item that would then keep a group the list leaves out is refused with error A056.",
+            "title": "Groups"
           }
         },
         "required": [
           "key",
           "title",
-          "sources",
-          "publication"
+          "sources"
         ],
         "title": "ManifestDataset",
+        "type": "object"
+      },
+      "ManifestDatasetLinks": {
+        "description": "Absolute links to a dataset, each one a route the server serves.",
+        "properties": {
+          "page": {
+            "description": "The dataset's page in the web app.",
+            "title": "Page",
+            "type": "string"
+          },
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The OGC API Features items. Null for a dataset with no items.",
+            "title": "Items"
+          },
+          "tiles": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The vector tile URL template, with {z}, {x} and {y}. Null for a dataset with no vector tiles, and while a job is still writing the dataset (queued, running or held): read the template again once it completes. A private dataset's tiles need the caller's API key header.",
+            "title": "Tiles"
+          }
+        },
+        "required": [
+          "page"
+        ],
+        "title": "ManifestDatasetLinks",
+        "type": "object"
+      },
+      "ManifestGroupsLeftOffDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "group_ids": {
+            "description": "The groups the dataset wasn't shared with.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Group Ids",
+            "type": "array"
+          },
+          "reason": {
+            "description": "left_off: the groups no longer exist, or the submitter may not share with them. held_back: sharing with them would let more people read the dataset than before this publish, by a publish key or after the dataset was narrowed since the apply, so it kept the groups it had. refused: the share was refused or held up, and the dataset kept the groups it had.",
+            "enum": [
+              "left_off",
+              "held_back",
+              "refused"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "group_ids",
+          "reason"
+        ],
+        "title": "ManifestGroupsLeftOffDetail",
+        "type": "object"
+      },
+      "ManifestGroupsLeftOffWarning": {
+        "additionalProperties": false,
+        "description": "Publish manifest code A058: the dataset wasn't shared with some groups.",
+        "properties": {
+          "kind": {
+            "const": "manifest_groups_left_off",
+            "title": "Kind",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/ManifestGroupsLeftOffDetail"
+          }
+        },
+        "required": [
+          "kind",
+          "details"
+        ],
+        "title": "ManifestGroupsLeftOffWarning",
+        "type": "object"
+      },
+      "ManifestLossItem": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "kind": {
+            "minLength": 1,
+            "title": "Kind",
+            "type": "string"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "required": [
+          "path",
+          "kind"
+        ],
+        "title": "ManifestLossItem",
+        "type": "object"
+      },
+      "ManifestLossReport": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ManifestLossItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "summary": {
+            "additionalProperties": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "title": "Summary",
+            "type": "object"
+          }
+        },
+        "title": "ManifestLossReport",
+        "type": "object"
+      },
+      "ManifestMap": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "description": "Stable map identity key, unique across the server. A key on a map the caller can't edit answers A050.",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
+            "title": "Key",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "view": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManifestMapView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "basemap_style": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A basemap id from GET /capabilities.",
+            "title": "Basemap Style"
+          },
+          "styling": {
+            "default": "replace_if_unedited",
+            "description": "Whether a republish replaces the map's styling: its view, basemap, bookmarks and its keyed layers' paint, layout, style, labels, popup, filter, opacity, visible flag and name. `replace` always does. `keep` never does, and keeps keyed layers the manifest no longer lists. `replace_if_unedited` does unless styling it would write was edited in GeoLens since the last publish that replaced it, and answers info A070 when it keeps it. A view or basemap edit counts only when the manifest sends a `view` or `basemap_style` that would overwrite it, and a bookmarks edit only when it sends `bookmarks`. A kept layer the manifest points at another dataset moves to it and keeps its styling when that fits there: by the datasets' sharing rules, everyone who can read the new dataset can read the old one, the same geometry type (for a raster, the same DEM kind and one band under a colormap), and every column its styling and dashboard widgets read, in the type family it had and of the type each use needs. A move clears the map's thumbnail and social card image. Otherwise it takes the manifest's styling, with warning A073 naming what didn't fit. Name, description, notes, visibility and new layers are applied in every mode, and a new map takes the manifest's styling.",
+            "enum": [
+              "replace_if_unedited",
+              "replace",
+              "keep"
+            ],
+            "title": "Styling",
+            "type": "string"
+          },
+          "thumbnail": {
+            "anyOf": [
+              {
+                "maxLength": 100000,
+                "minLength": 22,
+                "pattern": "^data:image/(?:png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A PNG or JPEG data URI, stored as the map's thumbnail once the map is written, with the thumbnail upload's checks, when the manifest's styling is applied. A publish that keeps the styling leaves the map's thumbnail as it is unless it moves a layer to another dataset, which clears it. One the storage step refuses or can't store is warning A072, and the map stays published.",
+            "title": "Thumbnail"
+          },
+          "loss_report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManifestLossReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Written, one line per item, in a block at the top of the map's notes, above a `---` line. A republish replaces the leading block only when it is exactly a block some publish of this map wrote; all other text is kept whole. Left out when the styling is kept, and cut to what fits the notes limit. When the notes leave no room for the block, none is written, and an earlier publish's block is removed if the notes start with one; the rest of the notes is untouched (info A071)."
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "private",
+                  "internal",
+                  "public"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who can see the map. Omitted on create the map is private; omitted on update the current level is kept.",
+            "title": "Visibility"
+          },
+          "layers": {
+            "items": {
+              "$ref": "#/components/schemas/ManifestMapLayer"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Layers",
+            "type": "array"
+          },
+          "bookmarks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MapBookmark"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Named areas, in display order (max 100). Part of the map's styling: a republish that applies styling replaces the map's bookmarks with these, and an empty list removes them. Left out, the map's bookmarks are kept.",
+            "title": "Bookmarks"
+          },
+          "groups": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Version 2 only. Share with exactly these groups, by id from `capabilities.me.groups`; omitted keeps the current groups, and an empty list removes them all. A dataset's new data is never published while a group outside the list still has it shared: if such a group can't be removed, the entry or its job fails and the dataset keeps its data and groups. A private item with groups is restricted: its owner, admins and the groups' members read it. A group that doesn't exist, or that the caller isn't a member of (an admin may use any), is left off with warning A058 and the publish goes ahead. A publish key can't add groups to an existing private or restricted item, which is warning A056 and keeps the item's groups; an item that would then keep a group the list leaves out is refused with error A056.",
+            "title": "Groups"
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "layers"
+        ],
+        "title": "ManifestMap",
+        "type": "object"
+      },
+      "ManifestMapLayer": {
+        "additionalProperties": false,
+        "description": "One map layer. Column names in its styling are the uploaded file's.",
+        "properties": {
+          "key": {
+            "description": "Stable layer identity key, unique within its map.",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
+            "title": "Key",
+            "type": "string"
+          },
+          "dataset_key": {
+            "anyOf": [
+              {
+                "description": "Stable dataset identity key used for idempotent apply operations.",
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A dataset the caller published under this key. Exactly one of dataset_key and dataset_id.",
+            "title": "Dataset Key"
+          },
+          "dataset_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A dataset already in GeoLens that the caller can read.",
+            "title": "Dataset Id"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "visible": {
+            "default": true,
+            "title": "Visible",
+            "type": "boolean"
+          },
+          "opacity": {
+            "default": 1.0,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Opacity",
+            "type": "number"
+          },
+          "min_zoom": {
+            "anyOf": [
+              {
+                "maximum": 24.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Zoom"
+          },
+          "max_zoom": {
+            "anyOf": [
+              {
+                "maximum": 24.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Zoom"
+          },
+          "style_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The builder's style description. Unknown top-level keys are dropped with info A062. A symbol's icon and its categories' icons are icon names; any other value is refused with A099.",
+            "title": "Style Config"
+          },
+          "paint": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paint"
+          },
+          "layout": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layout"
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filter"
+          },
+          "label_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Text labels. Unknown keys are dropped with info A062.",
+            "title": "Label Config"
+          },
+          "popup_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Popup Config"
+          },
+          "show_in_legend": {
+            "default": true,
+            "title": "Show In Legend",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ManifestMapLayer",
+        "type": "object"
+      },
+      "ManifestMapLinks": {
+        "description": "Absolute links to a map.",
+        "properties": {
+          "viewer": {
+            "description": "The map in the web app.",
+            "title": "Viewer",
+            "type": "string"
+          },
+          "share": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The public map's share link, sent once, by the publish that created it. Share links are stored hashed and can't be read back, so keep it: later publishes send null, as does a publish of a map that isn't public, a dry run and a map in error. When no web app address is configured (PUBLIC_APP_URL, or a hosted tenant's own origin), no link is created, this is null, and the map answers info A074.",
+            "title": "Share"
+          },
+          "embed": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An iframe snippet that embeds the share link, sent with `share` and null whenever it is.",
+            "title": "Embed"
+          }
+        },
+        "required": [
+          "viewer"
+        ],
+        "title": "ManifestMapLinks",
+        "type": "object"
+      },
+      "ManifestMapResult": {
+        "properties": {
+          "map_key": {
+            "title": "Map Key",
+            "type": "string"
+          },
+          "action": {
+            "description": "What apply did, or in a dry run would do, with the map. A map with an error message is `error`, and nothing was written for it.",
+            "enum": [
+              "create",
+              "update",
+              "skip",
+              "error"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "map_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The map the key names, when the caller may edit it, or the map an apply created.",
+            "title": "Map Id"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ManifestMessage"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who can see the map after the apply, or in a dry run would. Null for a map in error.",
+            "title": "Visibility"
+          },
+          "styling": {
+            "anyOf": [
+              {
+                "enum": [
+                  "applied",
+                  "kept"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`applied` when the manifest's styling replaced the map's, `kept` when the map kept its own. Null for a map in error.",
+            "title": "Styling"
+          },
+          "groups": {
+            "description": "Names of the groups the map is shared with.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "links": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ManifestMapLinks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Links to the map. Null while the map doesn't exist yet."
+          },
+          "removed_layers": {
+            "description": "Keyed layers the manifest no longer lists and the caller can read, removed from the map (info A059). Their datasets stay. One on a dataset the caller can't read stays on the map.",
+            "items": {
+              "$ref": "#/components/schemas/ManifestRemovedLayer"
+            },
+            "title": "Removed Layers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "map_key",
+          "action"
+        ],
+        "title": "ManifestMapResult",
+        "type": "object"
+      },
+      "ManifestMapView": {
+        "additionalProperties": false,
+        "properties": {
+          "center": {
+            "description": "Longitude and latitude, WGS84.",
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "maximum": 180.0,
+                "minimum": -180.0,
+                "type": "number"
+              },
+              {
+                "maximum": 90.0,
+                "minimum": -90.0,
+                "type": "number"
+              }
+            ],
+            "title": "Center",
+            "type": "array"
+          },
+          "zoom": {
+            "maximum": 24.0,
+            "minimum": 0.0,
+            "title": "Zoom",
+            "type": "number"
+          },
+          "bearing": {
+            "default": 0,
+            "maximum": 180.0,
+            "minimum": -180.0,
+            "title": "Bearing",
+            "type": "number"
+          },
+          "pitch": {
+            "default": 0,
+            "maximum": 85.0,
+            "minimum": 0.0,
+            "title": "Pitch",
+            "type": "number"
+          }
+        },
+        "required": [
+          "center",
+          "zoom"
+        ],
+        "title": "ManifestMapView",
+        "type": "object"
+      },
+      "ManifestMessage": {
+        "properties": {
+          "code": {
+            "description": "Stable code, for example `A020`.",
+            "title": "Code",
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "error",
+              "warning",
+              "info"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "fix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fix"
+          },
+          "layer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The map layer key the message is about. Left out otherwise.",
+            "title": "Layer"
+          }
+        },
+        "required": [
+          "code",
+          "severity",
+          "message"
+        ],
+        "title": "ManifestMessage",
         "type": "object"
       },
       "ManifestMetadata": {
@@ -13337,6 +15203,45 @@
         "title": "ManifestMetadata",
         "type": "object"
       },
+      "ManifestPublicFallbackDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "description": "key: a publish key can't make anything public. restriction: public visibility is restricted to admins on this server.",
+            "enum": [
+              "key",
+              "restriction"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "ManifestPublicFallbackDetail",
+        "type": "object"
+      },
+      "ManifestPublicFallbackWarning": {
+        "additionalProperties": false,
+        "description": "Publish manifest code A020: public was refused when the job ran, so\nthe dataset was shared with the organization instead.",
+        "properties": {
+          "kind": {
+            "const": "manifest_public_fallback",
+            "title": "Kind",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/ManifestPublicFallbackDetail"
+          }
+        },
+        "required": [
+          "kind",
+          "details"
+        ],
+        "title": "ManifestPublicFallbackWarning",
+        "type": "object"
+      },
       "ManifestPublication": {
         "additionalProperties": false,
         "properties": {
@@ -13354,6 +15259,52 @@
         "title": "ManifestPublication",
         "type": "object"
       },
+      "ManifestRemovedLayer": {
+        "properties": {
+          "key": {
+            "description": "The removed layer's key.",
+            "title": "Key",
+            "type": "string"
+          },
+          "dataset_id": {
+            "description": "Its dataset, which stays on the server.",
+            "format": "uuid",
+            "title": "Dataset Id",
+            "type": "string"
+          },
+          "layer_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The removed layer's id, which no longer names a layer.",
+            "title": "Layer Id"
+          },
+          "link": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The dataset's page in the web app, to delete it there.",
+            "title": "Link"
+          }
+        },
+        "required": [
+          "key",
+          "dataset_id"
+        ],
+        "title": "ManifestRemovedLayer",
+        "type": "object"
+      },
       "ManifestSource": {
         "additionalProperties": false,
         "properties": {
@@ -13367,10 +15318,10 @@
             "type": "string"
           },
           "uri": {
-            "description": "Relative path (no `..` traversal), HTTP(S) URL, or s3:// storage URI.",
+            "description": "Relative path (no `..` traversal), HTTP(S) URL, s3:// storage URI, or, in manifest_version 2, `upload:<job_id>` naming a pending upload the caller made.",
             "maxLength": 2000,
             "minLength": 1,
-            "pattern": "^(?:(?:\\./)?[^\\s:/][^\\s:]*|https?://[^\\s]+|s3://[^\\s]+)$",
+            "pattern": "^(?:(?:\\./)?[^\\s:/][^\\s:]*|https?://[^\\s]+|s3://[^\\s]+|upload:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
             "title": "Uri",
             "type": "string"
           },
@@ -13429,7 +15380,7 @@
           "checksum": {
             "anyOf": [
               {
-                "description": "Declared SHA-256 digest of the source bytes, as 'sha256:<64 lowercase hex characters>'. Apply uses this only as a change-detection input alongside the rest of the entry; it is not verified against the fetched bytes. For a vector source, bump it when the file under a stable URI changes, to force apply to reclassify the entry as an update instead of skipping it. Manifest raster updates are not supported: do not set or change checksum on a raster_cog source, because a changed value there makes apply report that entry as an error ('Manifest raster updates are not supported; create a new raster dataset instead.'), not a skip. An unchanged raster entry, checksum included, still skips normally.",
+                "description": "Declared SHA-256 digest of the source bytes, as 'sha256:<64 lowercase hex characters>'. Required on an `upload:` source, where apply checks it against the uploaded file and refuses the entry when they differ. On any other source apply uses it only as a change-detection input alongside the rest of the entry; it is not verified against the fetched bytes. Bump it when the file under a stable URI changes, to force apply to reclassify the entry as an update instead of skipping it. An update of a raster_cog entry replaces the raster's data on the same dataset. A publish key can't replace a raster, because a replaced raster can't be restored: apply reports that entry as an error (A054 in version 2) and queues nothing.",
                 "maxLength": 71,
                 "minLength": 71,
                 "pattern": "^sha256:[0-9a-f]{64}$",
@@ -13447,6 +15398,41 @@
           "uri"
         ],
         "title": "ManifestSource",
+        "type": "object"
+      },
+      "ManifestWideningKeptDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "visibility": {
+            "description": "The wider level the entry asked for.",
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "visibility"
+        ],
+        "title": "ManifestWideningKeptDetail",
+        "type": "object"
+      },
+      "ManifestWideningKeptWarning": {
+        "additionalProperties": false,
+        "description": "Publish manifest code A056: a publish key can't widen the dataset, so\nit kept its level.",
+        "properties": {
+          "kind": {
+            "const": "manifest_widening_kept",
+            "title": "Kind",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/ManifestWideningKeptDetail"
+          }
+        },
+        "required": [
+          "kind",
+          "details"
+        ],
+        "title": "ManifestWideningKeptWarning",
         "type": "object"
       },
       "MapAccessResponse": {
@@ -13467,6 +15453,62 @@
           "can_edit"
         ],
         "title": "MapAccessResponse",
+        "type": "object"
+      },
+      "MapBookmark": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Bookmark name",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "extent": {
+            "description": "[west, south, east, north] in EPSG:4326. A west greater than east means the area crosses the antimeridian.",
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Extent",
+            "type": "array"
+          },
+          "bearing": {
+            "anyOf": [
+              {
+                "maximum": 180.0,
+                "minimum": -180.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Map rotation in degrees",
+            "title": "Bearing"
+          },
+          "pitch": {
+            "anyOf": [
+              {
+                "maximum": 85.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Map tilt in degrees (0-85)",
+            "title": "Pitch"
+          }
+        },
+        "required": [
+          "name",
+          "extent"
+        ],
+        "title": "MapBookmark",
         "type": "object"
       },
       "MapCreate": {
@@ -13527,6 +15569,22 @@
               }
             ],
             "description": "Curated map-level basemap appearance preferences"
+          },
+          "bookmarks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MapBookmark"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Named areas, in display order (max 100)",
+            "title": "Bookmarks"
           }
         },
         "required": [
@@ -14010,6 +16068,19 @@
             "description": "Client hint only; PATCH never performs full replacement",
             "title": "Fallback Full Replace",
             "type": "boolean"
+          },
+          "expected_updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.",
+            "title": "Expected Updated At"
           }
         },
         "title": "MapLayerDiffRequest",
@@ -14036,12 +16107,18 @@
             "type": "string"
           },
           "sort_order": {
-            "default": 0,
-            "description": "Draw order (lower draws first)",
-            "maximum": 32767.0,
-            "minimum": 0.0,
-            "title": "Sort Order",
-            "type": "integer"
+            "anyOf": [
+              {
+                "maximum": 32767.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Draw order; 0 draws on top. When omitted, a new layer is added after the map's other layers and a full save uses the layer's position in the submitted list.",
+            "title": "Sort Order"
           },
           "visible": {
             "default": true,
@@ -14142,7 +16219,7 @@
                 "type": "null"
               }
             ],
-            "description": "Data-driven and builder UI style configuration. Accepted top-level keys: breaks, builder, categories, classCount, colorLabel, colors, column, heatmapPaint, legendLabel, method, mode, ramp, render_mode, reversed, savedCirclePaint, sizeLabel, sizeRange, sizes, symbol, target; other top-level keys are dropped when the map is exported as a MapLibre style. Builder-only state lives under builder, whose interpreted keys are arrow_color, arrow_size, arrow_spacing, cluster_color, cluster_color_ramp, cluster_max_zoom, cluster_radius, cluster_show_counts, cluster_text_color, cluster_text_size, colormap, extrusion_min_zoom, extrusion_opacity, fill_color_saved, fill_disabled, fill_opacity_saved, folder_group_expanded, folder_group_id, folder_group_name, heatmap_ramp, heatmap_reversed, heatmap_weight_column, height_column, height_scale, hypso_enabled, hypso_ramp, hypso_reversed, lineGradient, outline_color, outline_width, outline_width_saved, pmax, pmin, sigma, stretch, stroke_disabled, symbol. Other builder keys are stored and exported unchanged but have no effect. legendLabel replaces the layer's name in the legend and layer list; colorLabel and sizeLabel replace the column name in the title of the color and size legend sections. See https://docs.getgeolens.com/guides/api/publishing-from-desktop-gis/",
+            "description": "Data-driven and builder UI style configuration. Accepted top-level keys: breaks, builder, categories, classCount, colorLabel, colors, column, heatmapPaint, legendLabel, method, mode, nullColor, ramp, render_mode, reversed, savedCirclePaint, sizeLabel, sizeRange, sizes, symbol, target; other top-level keys are dropped when the map is exported as a MapLibre style. Builder-only state lives under builder, whose interpreted keys are arrow_color, arrow_size, arrow_spacing, cluster_color, cluster_color_ramp, cluster_max_zoom, cluster_radius, cluster_show_counts, cluster_text_color, cluster_text_size, colormap, extrusion_min_zoom, extrusion_opacity, fill_color_saved, fill_disabled, fill_opacity_saved, folder_group_expanded, folder_group_id, folder_group_name, heatmap_ramp, heatmap_reversed, heatmap_weight_column, height_column, height_scale, hypso_enabled, hypso_ramp, hypso_reversed, lineGradient, outline_color, outline_width, outline_width_saved, pmax, pmin, sigma, stretch, stroke_disabled, symbol. Other builder keys are stored and exported unchanged but have no effect. legendLabel replaces the layer's name in the legend and layer list; colorLabel and sizeLabel replace the column name in the title of the color and size legend sections. See https://docs.getgeolens.com/guides/api/publishing-from-desktop-gis/",
             "title": "Style Config"
           },
           "layer_type": {
@@ -14814,6 +16891,13 @@
                 "type": "null"
               }
             ]
+          },
+          "bookmarks": {
+            "items": {
+              "$ref": "#/components/schemas/MapBookmark"
+            },
+            "title": "Bookmarks",
+            "type": "array"
           },
           "visibility": {
             "$ref": "#/components/schemas/MapVisibility"
@@ -15591,6 +17675,22 @@
             ],
             "description": "The dashboard. Omit to keep it; null removes the widgets you see."
           },
+          "bookmarks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MapBookmark"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Named areas, in display order (max 100). Omit to keep them; null or an empty list removes them.",
+            "title": "Bookmarks"
+          },
           "visibility": {
             "anyOf": [
               {
@@ -15615,7 +17715,7 @@
                 "type": "null"
               }
             ],
-            "description": "Full replacement layer list (max 200 layers)",
+            "description": "Full replacement layer list (max 200 layers, counting the hidden layers the save keeps). Every stored layer the caller can read when the update runs and doesn't name is deleted, including one that became readable after the caller last read the map; layers hidden from the caller are kept. PATCH /maps/{map_id}/layers changes only the layers it names and deletes only the ids in `removed`.",
             "title": "Layers"
           },
           "plugins": {
@@ -17596,6 +19696,19 @@
             "minLength": 22,
             "title": "Data Uri",
             "type": "string"
+          },
+          "expected_updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.",
+            "title": "Expected Updated At"
           }
         },
         "required": [
@@ -17714,13 +19827,29 @@
             "title": "Scope",
             "type": "string"
           },
+          "filter": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.",
+            "title": "Filter"
+          },
           "type": {
             "const": "pie_chart",
             "title": "Type",
             "type": "string"
           },
           "v": {
-            "const": 1,
+            "enum": [
+              1,
+              2
+            ],
             "title": "V",
             "type": "integer"
           },
@@ -18118,6 +20247,12 @@
             "description": "Detected coordinate reference system EPSG code, or null if undetermined.",
             "title": "Crs"
           },
+          "crs_unresolved": {
+            "default": false,
+            "description": "True when the file declares a CRS that could not be resolved to an EPSG code, such as a link that was not followed or a name that is not known. crs is then null, and the import needs srid_override.",
+            "title": "Crs Unresolved",
+            "type": "boolean"
+          },
           "geometry_type": {
             "anyOf": [
               {
@@ -18371,6 +20506,27 @@
               }
             ],
             "title": "Detail"
+          },
+          "code": {
+            "description": "A machine-readable code for the problem, on the errors that carry one, such as `catalog_lock_conflict` on a 409 for a row another request holds. Absent otherwise.",
+            "title": "Code",
+            "type": "string"
+          },
+          "action": {
+            "description": "The refused change, on a `dataset_in_shared_maps` 422: `unpublish`, `restrict_visibility` or `delete`. Absent otherwise.",
+            "title": "Action",
+            "type": "string"
+          },
+          "shared_maps": {
+            "description": "The shared maps behind a `dataset_in_shared_maps` 422, as `{\"id\", \"name\"}` pairs. Absent otherwise.",
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "title": "Shared Maps",
+            "type": "array"
           }
         },
         "required": [
@@ -19633,7 +21789,8 @@
                   "postgis",
                   "service",
                   "stac",
-                  "created"
+                  "created",
+                  "database"
                 ],
                 "type": "string"
               },
@@ -19895,6 +22052,18 @@
             ],
             "description": "Fingerprint of the reviewed changes. Send it as the commit's `review_fingerprint` once a person has seen them; null when nothing needs review.",
             "title": "Review Fingerprint"
+          },
+          "crs_unresolved": {
+            "default": false,
+            "description": "True when the file declares a CRS that could not be resolved to an EPSG code, such as a link that was not followed or a name that is not known. crs is then null, and the commit needs srid_override.",
+            "title": "Crs Unresolved",
+            "type": "boolean"
+          },
+          "crs_required": {
+            "default": false,
+            "description": "True when the commit is refused as missing_crs_reupload unless it sends srid_override: the file has geometry, no CRS GeoLens could read, and a format that does not default to EPSG:4326.",
+            "title": "Crs Required",
+            "type": "boolean"
           }
         },
         "required": [
@@ -21623,6 +23792,13 @@
               }
             ]
           },
+          "bookmarks": {
+            "items": {
+              "$ref": "#/components/schemas/MapBookmark"
+            },
+            "title": "Bookmarks",
+            "type": "array"
+          },
           "has_non_public_layers": {
             "default": false,
             "title": "Has Non Public Layers",
@@ -23207,6 +25383,19 @@
             ],
             "description": "HTTP method to use (defaults to GET).",
             "title": "Method"
+          },
+          "body": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "JSON request body to send when following a POST link.",
+            "title": "Body"
           }
         },
         "required": [
@@ -23330,6 +25519,7 @@
           "offset": {
             "default": 0,
             "description": "Number of items to skip for pagination.",
+            "maximum": 9.223372036854776e+18,
             "minimum": 0.0,
             "title": "Offset",
             "type": "integer"
@@ -25123,13 +27313,29 @@
             "title": "Scope",
             "type": "string"
           },
+          "filter": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Count only the features this MapLibre filter expression keeps, on top of the layer's own filter. It takes the conditions the filter editor writes: comparisons, value lists, contains, `has` and is-empty tests on columns named with `get`, joined by `all` or `any`, or the legacy forms of those. Each column must be one of the layer's. Needs the type's filter version; left out, the widget covers what its layer shows.",
+            "title": "Filter"
+          },
           "type": {
             "const": "table",
             "title": "Type",
             "type": "string"
           },
           "v": {
-            "const": 1,
+            "enum": [
+              1,
+              2
+            ],
             "title": "V",
             "type": "integer"
           },
@@ -25186,6 +27392,19 @@
             "minLength": 22,
             "title": "Data Uri",
             "type": "string"
+          },
+          "expected_updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.",
+            "title": "Expected Updated At"
           }
         },
         "required": [
@@ -25675,7 +27894,7 @@
                 "type": "null"
               }
             ],
-            "description": "Datasets the caller may still create before hitting the per-user count cap, or null when no count cap is configured (unlimited). Advisory UX hint only \u2014 the cap is enforced server-side at upload.",
+            "description": "Datasets the caller may still create before hitting the per-user count cap, or null when no count cap is configured (unlimited). Advisory UX hint only \u2014 the cap is enforced server-side when a dataset is created.",
             "title": "Remaining Dataset Quota"
           }
         },
@@ -25939,6 +28158,12 @@
             "title": "Can Reset Password",
             "type": "boolean"
           },
+          "must_change_password": {
+            "default": false,
+            "description": "Whether the user must change their password before anything else. Until they do, every other authenticated request answers 403 with code password_change_required.",
+            "title": "Must Change Password",
+            "type": "boolean"
+          },
           "quota_usage": {
             "anyOf": [
               {
@@ -26179,6 +28404,12 @@
             "minimum": 1.0,
             "title": "Limit",
             "type": "integer"
+          },
+          "blank_text_as_null": {
+            "default": false,
+            "description": "Count a text column's empty strings with its NULLs, as one `null` key, before the groups are limited. Whitespace-only text keeps its own key.",
+            "title": "Blank Text As Null",
+            "type": "boolean"
           }
         },
         "required": [
@@ -26833,6 +29064,41 @@
         ],
         "title": "VrtStatusResponse",
         "type": "object"
+      },
+      "ZmDroppedDetail": {
+        "additionalProperties": false,
+        "description": "How many source features had Z or M values that the copy doesn't keep.\n\nZ and M are dropped when the source mixes dimensions or holds curves that\nlose them when linearized, and M alone when measured features cross the\nWeb Mercator latitude limit; X and Y are unchanged. The count is taken on\nthe source just before and after the copy, so a row written during the\ncopy can be counted.",
+        "properties": {
+          "features": {
+            "minimum": 1.0,
+            "title": "Features",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "features"
+        ],
+        "title": "ZmDroppedDetail",
+        "type": "object"
+      },
+      "ZmDroppedWarning": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "zm_dropped",
+            "title": "Kind",
+            "type": "string"
+          },
+          "details": {
+            "$ref": "#/components/schemas/ZmDroppedDetail"
+          }
+        },
+        "required": [
+          "kind",
+          "details"
+        ],
+        "title": "ZmDroppedWarning",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -26864,7 +29130,7 @@
       "name": "GeoLens",
       "url": "https://github.com/geolens-io/geolens"
     },
-    "description": "## Overview\n\nGeoLens is a self-hosted spatial data catalog that ingests vector files\n(GeoPackage, Shapefile, GeoJSON, CSV), stores them in PostGIS, and exposes\nthem through OGC API endpoints.\n\n## OGC Conformance Classes\n\n`GET /api/conformance` is the machine-readable list and the one a client\nshould read. This is the same set in prose:\n\n* OGC API Common 1.0 -- Core, Landing Page, JSON\n* OGC API Features Part 1 -- Core, GeoJSON\n* OGC API Features Part 3 -- Queryables, Filter, Features Filter\n* CQL2 1.0 -- CQL2-Text, CQL2-JSON, Basic CQL2, advanced comparison\n  operators, basic spatial functions\n* OGC API Records Part 1 -- Record Core, core query parameters, sorting, JSON\n\nThe OAS 3.0 classes of Common and Features Part 1 are NOT claimed: this\nserver publishes its API document as OpenAPI 3.1.\n\n## QGIS Quick-start\n\n1. **Layer > Add Layer > WFS / OGC API Features**\n2. URL: `{your-server}/api/`\n3. GeoLens advertises collections automatically.\n\n## GDAL / ogr2ogr Quick-start\n\n```bash\n# List collections\nogrinfo OAPIF:{your-server}/api/\n\n# Download a collection to GeoPackage\nogr2ogr -f GPKG output.gpkg OAPIF:{your-server}/api/ {collection-id}\n```\n\n## Authentication\n\nGeoLens supports four authentication methods. Public datasets are accessible\nwithout credentials; private/restricted datasets require one of:\n\n| Method | Usage |\n|--------|-------|\n| **API Key header** | `X-Api-Key: <key>` |\n| **JWT Bearer token** | `Authorization: Bearer <token>` |\n| **API Key as a Basic password** | `Authorization: Basic base64(<any username>:<key>)` |\n| **API Key query param** (deprecated) | `?api_key=<key>` |\n\nPriority: header API key > Basic API key > query param API key > JWT > anonymous.\n\n**HTTP Basic carries an API key, never an account password**, and like the\nquery parameter it authenticates `GET`, `HEAD` and `OPTIONS` only, since a\nbrowser that saved the login replays it on cross-site requests. On any other\nmethod, or when the header is malformed, the login is a credential that cannot\nbe resolved (see below). It is meant for desktop GIS clients that send a saved\nlogin only after a Basic challenge: point them at `{your-server}/api/desktop`,\nwhich answers `401` with `WWW-Authenticate: Basic` until the key is sent and\nthen redirects to the OGC API landing page at `/api/`.\n\n**The `?api_key=` query parameter is deprecated, and it authenticates reads\nonly.** A key sent in the URL is recorded by server access logs and by any\nproxy or CDN that terminates TLS in front of GeoLens, so it authenticates\n`GET`, `HEAD` and `OPTIONS` and nothing else. On any other method the key is\nignored and the request is answered as if no credential had been sent. Prefer the `X-Api-Key` header, which carries reads\nand writes alike; keep the query parameter only for clients that cannot send\nheaders (e.g. XYZ tile URLs in desktop GIS tools).\n\nAPI keys may carry an optional expiry (`expires_at` at mint time). Expired\nkeys stop authenticating, and keys are also invalidated by security events\non the owner's account (password change or role change). Logging out of the\nweb UI does not affect API keys.\n\n### What a rejected credential looks like\n\nSend no credential and you are served anonymously: public datasets come\nback, private ones do not.\n\nSend a credential that cannot be resolved (expired, revoked, or mistyped)\nand every endpoint that reads credentials answers `401`, including the ones\nthat also serve anonymous callers. It is never quietly ignored. A `200`\ncarrying only the public subset would look exactly like a catalog holding\nnothing more, so a client whose key died overnight would go on working\nagainst a smaller view of the data and never be told. The `401` is also the\nsignal a client needs to refresh and retry.\n\nThree cases sit outside that rule.\n\n`POST /auth/logout` accepts a dead access token so a stale session can still\nbe cleared, and falls back to the refresh credential. It still answers `401`\nwhen nothing you present resolves.\n\nA request that something other than your identity already authorized is\nserved, and the dead credential is ignored: a valid `X-Embed-Token`, or a\nvalid signed tile template (`sig`, `exp`, `scope`). Each authorizes one\nspecific resource on its own, so an embed viewer carrying a stale browser\nsession still renders. An invalid or absent capability puts the request back\nunder the rule above, so a junk `X-Embed-Token` cannot be used to suppress\nthe `401`.\n\n`GET /maps/shared/{token}` answers `404` for an unknown share link and `410`\nfor a revoked one whatever you send. No credential could have made that link\nwork, and reporting the credential instead would hide the answer you can act\non.\n\nA few endpoints read no credential at all, such as the landing page and the\nconformance declaration, and answer `200` either way.\n\n### GDAL / ogr2ogr with API Key\n\n```bash\n# List collections (including private ones accessible to your key)\nogrinfo --config GDAL_HTTP_HEADERS \"X-Api-Key: YOUR_KEY\" \"OAPIF:{your-server}/api/\"\n\n# Download a private collection\nogr2ogr -f GPKG out.gpkg --config GDAL_HTTP_HEADERS \"X-Api-Key: YOUR_KEY\" \"OAPIF:{your-server}/api/\" {collection-id}\n```\n\n### QGIS with API Key\n\nIn the WFS / OGC API Features connection dialog, append `?api_key=YOUR_KEY`\nto the server URL (the connection dialog cannot send custom headers; this is\nthe main remaining use of the deprecated query parameter).\n",
+    "description": "## Overview\n\nGeoLens is a self-hosted spatial data catalog that ingests vector files\n(GeoPackage, Shapefile, GeoJSON, CSV), stores them in PostGIS, and exposes\nthem through OGC API endpoints.\n\n## OGC Conformance Classes\n\n`GET /api/conformance` is the machine-readable list and the one a client\nshould read. This is the same set in prose:\n\n* OGC API Common 1.0 -- Core, Landing Page, JSON\n* OGC API Features Part 1 -- Core, GeoJSON\n* OGC API Features Part 3 -- Queryables, Filter, Features Filter\n* CQL2 1.0 -- CQL2-Text, CQL2-JSON, Basic CQL2, advanced comparison\n  operators, basic spatial functions\n* OGC API Records Part 1 -- Record Core, core query parameters, sorting, JSON\n\nThe OAS 3.0 classes of Common and Features Part 1 are NOT claimed: this\nserver publishes its API document as OpenAPI 3.1.\n\n## QGIS Quick-start\n\n1. **Layer > Add Layer > WFS / OGC API Features**\n2. URL: `{your-server}/api/`\n3. GeoLens advertises collections automatically.\n\n## GDAL / ogr2ogr Quick-start\n\n```bash\n# List collections\nogrinfo OAPIF:{your-server}/api/\n\n# Download a collection to GeoPackage\nogr2ogr -f GPKG output.gpkg OAPIF:{your-server}/api/ {collection-id}\n```\n\n## Authentication\n\nGeoLens supports four authentication methods. Public datasets are accessible\nwithout credentials; private/restricted datasets require one of:\n\n| Method | Usage |\n|--------|-------|\n| **API Key header** | `X-Api-Key: <key>` |\n| **JWT Bearer token** | `Authorization: Bearer <token>` |\n| **API Key as a Basic password** | `Authorization: Basic base64(<any username>:<key>)` |\n| **API Key query param** (deprecated) | `?api_key=<key>` |\n\nPriority: header API key > Basic API key > query param API key > JWT > anonymous.\n\n**HTTP Basic carries an API key, never an account password**, and like the\nquery parameter it authenticates `GET`, `HEAD` and `OPTIONS` only, since a\nbrowser that saved the login replays it on cross-site requests. On any other\nmethod, or when the header is malformed, the login is a credential that cannot\nbe resolved (see below). It is meant for desktop GIS clients that send a saved\nlogin only after a Basic challenge: point them at `{your-server}/api/desktop`.\nIt serves the OGC API again (the landing page, conformance, the collections\nand their items, and an OpenAPI document of those routes) to signed-in callers\nonly, answering `401` with `WWW-Authenticate: Basic` to any request without a\nworking credential, public collections included. Its links stay under\n`/api/desktop`, so a client that saves the address keeps being challenged.\n\n**The `?api_key=` query parameter is deprecated, and it authenticates reads\nonly.** A key sent in the URL is recorded by server access logs and by any\nproxy or CDN that terminates TLS in front of GeoLens, so it authenticates\n`GET`, `HEAD` and `OPTIONS` and nothing else. On any other method the key is\nignored and the request is answered as if no credential had been sent. Prefer the `X-Api-Key` header, which carries reads\nand writes alike; keep the query parameter only for clients that cannot send\nheaders (e.g. XYZ tile URLs in desktop GIS tools).\n\nAPI keys may carry an optional expiry (`expires_at` at mint time). Expired\nkeys stop authenticating, and keys are also invalidated by security events\non the owner's account (password change or role change). Logging out of the\nweb UI does not affect API keys.\n\n### What a rejected credential looks like\n\nSend no credential and you are served anonymously: public datasets come\nback, private ones do not.\n\nSend a credential that cannot be resolved (expired, revoked, or mistyped)\nand every endpoint that reads credentials answers `401`, including the ones\nthat also serve anonymous callers. It is never quietly ignored. A `200`\ncarrying only the public subset would look exactly like a catalog holding\nnothing more, so a client whose key died overnight would go on working\nagainst a smaller view of the data and never be told. The `401` is also the\nsignal a client needs to refresh and retry.\n\nThree cases sit outside that rule.\n\n`POST /auth/logout` accepts a dead access token so a stale session can still\nbe cleared, and falls back to the refresh credential. It still answers `401`\nwhen nothing you present resolves.\n\nA request that something other than your identity already authorized is\nserved, and the dead credential is ignored: a valid `X-Embed-Token`, or a\nvalid signed tile template (`sig`, `exp`, `scope`). Each authorizes one\nspecific resource on its own, so an embed viewer carrying a stale browser\nsession still renders. An invalid or absent capability puts the request back\nunder the rule above, so a junk `X-Embed-Token` cannot be used to suppress\nthe `401`.\n\n`GET /maps/shared/{token}` answers `404` for an unknown share link and `410`\nfor a revoked one whatever you send. No credential could have made that link\nwork, and reporting the credential instead would hide the answer you can act\non.\n\nA few endpoints read no credential at all, such as the landing page and the\nconformance declaration, and answer `200` either way.\n\n### GDAL / ogr2ogr with API Key\n\n```bash\n# List collections (including private ones accessible to your key)\nogrinfo --config GDAL_HTTP_HEADERS \"X-Api-Key: YOUR_KEY\" \"OAPIF:{your-server}/api/\"\n\n# Download a private collection\nogr2ogr -f GPKG out.gpkg --config GDAL_HTTP_HEADERS \"X-Api-Key: YOUR_KEY\" \"OAPIF:{your-server}/api/\" {collection-id}\n```\n\n### QGIS with API Key\n\nIn the WFS / OGC API Features connection dialog, append `?api_key=YOUR_KEY`\nto the server URL (the connection dialog cannot send custom headers; this is\nthe main remaining use of the deprecated query parameter).\n",
     "license": {
       "name": "Apache 2.0",
       "url": "https://www.apache.org/licenses/LICENSE-2.0"
@@ -26872,7 +29138,7 @@
     "summary": "PostGIS-native geospatial data catalog with OGC API Features and Records support",
     "termsOfService": "https://github.com/geolens-io/geolens/blob/main/LICENSE",
     "title": "GeoLens API",
-    "version": "1.30.0"
+    "version": "1.37.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -34428,7 +36694,7 @@
     },
     "/auth/change-password/": {
       "post": {
-        "description": "Change the current user's password (requires current password).",
+        "description": "Change the current user's password (requires current password).\n\nThe new password must differ from the current one. A successful change\nlifts the first-sign-in password change requirement.",
         "operationId": "change_password_auth_change_password__post",
         "requestBody": {
           "content": {
@@ -36411,7 +38677,7 @@
     },
     "/auth/resend-verification/": {
       "post": {
-        "description": "Re-issue and re-send a verification email.\n\nSends nothing unless self-registration is on and requires email\nverification, since only then can the link activate an account.\n\nEnumeration-safe: ALWAYS returns the same 200 body\nregardless of whether the email exists, is unknown, or is already verified.\nSend errors are logged server-side only and never branch the HTTP response.",
+        "description": "Re-issue and re-send a verification email.\n\nSends nothing unless self-registration is on and requires email\nverification, since only then can the link activate an account. A\npending account that signed up under admin approval gets no link.\n\nEnumeration-safe: ALWAYS returns the same 200 body\nregardless of whether the email exists, is unknown, or is already verified.\nSend errors are logged server-side only and never branch the HTTP response.",
         "operationId": "resend_verification_auth_resend_verification__post",
         "requestBody": {
           "content": {
@@ -37954,6 +40220,7 @@
             "schema": {
               "default": 0,
               "description": "Pagination offset for per-dataset collections",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -38178,17 +40445,17 @@
     },
     "/collections/datasets/items": {
       "get": {
-        "description": "OGC API Records items endpoint -- mirrors /search/datasets.",
+        "description": "OGC API Records items endpoint -- mirrors /search/datasets.\n\nPaging is best effort when a query ranks by meaning (hybrid or semantic\nsearch). Pages are not a snapshot: a record removed, made private or newly\nembedded between two page requests can repeat or drop a result.\n``numberMatched`` is exact until the catalog holds more than 5000 usable\nembeddings (those for the current model and configuration); past that it\ncounts only the 200 nearest vector matches plus the text matches, so treat\nit as an estimate. A last page with no ``next`` link does not mean every\nsemantic match was returned.",
         "operationId": "collection_items_collections_datasets_items_get",
         "parameters": [
           {
-            "description": "Public OGC resource types as repeated or comma-separated values (for example, type=dataset,collection)",
+            "description": "Public OGC resource types as repeated or comma-separated values. Only type=dataset is listed; other types return no records.",
             "explode": false,
             "in": "query",
             "name": "type",
             "required": false,
             "schema": {
-              "description": "Public OGC resource types as repeated or comma-separated values (for example, type=dataset,collection)",
+              "description": "Public OGC resource types as repeated or comma-separated values. Only type=dataset is listed; other types return no records.",
               "items": {
                 "type": "string"
               },
@@ -38464,6 +40731,7 @@
             "required": false,
             "schema": {
               "default": 0,
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -39195,7 +41463,7 @@
     },
     "/collections/{dataset_id}/items": {
       "get": {
-        "description": "OGC API Features items endpoint -- returns GeoJSON FeatureCollection for a dataset.\n\nNote: ``datetime`` is accepted per OGC API Features Core but acts as a\nno-op for per-dataset feature queries.  Per-dataset feature tables contain\nuser-uploaded data with no standard temporal column, so the spec provision\n\"if the collection does not include temporal information, the datetime\nparameter SHALL be ignored\" applies (OGC 17-069r4 \u00a77.15.5).",
+        "description": "OGC API Features items endpoint -- returns GeoJSON FeatureCollection for a dataset.\n\nNote: a well-formed ``datetime`` is accepted per OGC API Features Core but\nacts as a no-op for per-dataset feature queries.  Per-dataset feature\ntables contain user-uploaded data with no standard temporal column, so the\nspec provision \"if the collection does not include temporal information,\nthe datetime parameter SHALL be ignored\" applies (OGC 17-069r4 \u00a77.15.5).\nA malformed ``datetime`` is refused with 400.",
         "operationId": "get_collection_items_collections__dataset_id__items_get",
         "parameters": [
           {
@@ -39209,13 +41477,13 @@
             }
           },
           {
-            "description": "Page size for bulk GeoJSON export. The maximum is an admin-configurable ceiling (default 1000; Network settings tab, `ogc_items_max_page_size`) rather than the 200 used by offset-paged list endpoints, because this route pages via the constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-response-1(C) a value above the ceiling is clamped to it, not rejected.",
+            "description": "Page size for bulk GeoJSON export. The maximum is an admin-configurable ceiling (default 5000; Network settings tab, `ogc_items_max_page_size`) rather than the 200 used by offset-paged list endpoints, because this route pages via the constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-response-1(C) a value above the ceiling is clamped to it, not rejected.",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
               "default": 10,
-              "description": "Page size for bulk GeoJSON export. The maximum is an admin-configurable ceiling (default 1000; Network settings tab, `ogc_items_max_page_size`) rather than the 200 used by offset-paged list endpoints, because this route pages via the constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-response-1(C) a value above the ceiling is clamped to it, not rejected.",
+              "description": "Page size for bulk GeoJSON export. The maximum is an admin-configurable ceiling (default 5000; Network settings tab, `ogc_items_max_page_size`) rather than the 200 used by offset-paged list endpoints, because this route pages via the constant-time `after_gid` keyset cursor. Per OGC API Features Core /req/core/fc-limit-response-1(C) a value above the ceiling is clamped to it, not rejected.",
               "minimum": 1,
               "title": "Limit",
               "type": "integer"
@@ -39235,9 +41503,9 @@
             }
           },
           {
-            "description": "Keyset cursor: returns features with gid > after_gid. The preferred pagination path; use the rel=next link for follow-up pages.",
+            "description": "Alias of `offset`, the name ArcGIS clients send. When both are given, a non-zero `offset` must equal it.",
             "in": "query",
-            "name": "after_gid",
+            "name": "startindex",
             "required": false,
             "schema": {
               "anyOf": [
@@ -39249,8 +41517,44 @@
                   "type": "null"
                 }
               ],
-              "description": "Keyset cursor: returns features with gid > after_gid. The preferred pagination path; use the rel=next link for follow-up pages.",
+              "description": "Alias of `offset`, the name ArcGIS clients send. When both are given, a non-zero `offset` must equal it.",
+              "title": "Startindex"
+            }
+          },
+          {
+            "description": "Keyset cursor: returns features with gid > after_gid. The preferred pagination path; use the rel=next link for follow-up pages. Not accepted with `sortby`, whose pages use `offset`.",
+            "in": "query",
+            "name": "after_gid",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Keyset cursor: returns features with gid > after_gid. The preferred pagination path; use the rel=next link for follow-up pages. Not accepted with `sortby`, whose pages use `offset`.",
               "title": "After Gid"
+            }
+          },
+          {
+            "description": "Comma-separated properties to order the features by, each ascending or prefixed with `-` for descending. A leading `+` or space reads as ascending, so an unencoded `+` works. The sortable properties are `id`, the feature id, and the collection's queryables other than geometry; a queryable named `id` takes its place, while an `id` property that isn't queryable, such as a JSON column, leaves `id` sorting by the feature id. Any other name is refused with 400. Features with equal keys are ordered by id, NULLs sort last in both directions, and pages link by `offset`. A collection whose source isn't a table with a unique feature id, such as a registered view or materialized view, refuses `sortby` with 400. Deprecated: until 2027-03-05, on a collection whose table has a column named `sortby` this parameter still filters that column for equality and doesn't sort. Filter it with CQL2 instead: `filter=sortby = 'value'` for text, `filter=sortby = 42` for a number.",
+            "in": "query",
+            "name": "sortby",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Comma-separated properties to order the features by, each ascending or prefixed with `-` for descending. A leading `+` or space reads as ascending, so an unencoded `+` works. The sortable properties are `id`, the feature id, and the collection's queryables other than geometry; a queryable named `id` takes its place, while an `id` property that isn't queryable, such as a JSON column, leaves `id` sorting by the feature id. Any other name is refused with 400. Features with equal keys are ordered by id, NULLs sort last in both directions, and pages link by `offset`. A collection whose source isn't a table with a unique feature id, such as a registered view or materialized view, refuses `sortby` with 400. Deprecated: until 2027-03-05, on a collection whose table has a column named `sortby` this parameter still filters that column for equality and doesn't sort. Filter it with CQL2 instead: `filter=sortby = 'value'` for text, `filter=sortby = 42` for a number.",
+              "title": "Sortby"
             }
           },
           {
@@ -41193,6 +43497,7 @@
             "schema": {
               "default": 0,
               "description": "Datasets to skip \u2014 page a catalog larger than one page.",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -41424,6 +43729,7 @@
             "schema": {
               "default": 0,
               "description": "Datasets to skip \u2014 page a catalog larger than one page.",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -41655,6 +43961,7 @@
             "schema": {
               "default": 0,
               "description": "Datasets to skip \u2014 page a catalog larger than one page.",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -41998,7 +44305,7 @@
     },
     "/datasets/{dataset_id}": {
       "delete": {
-        "description": "Delete a dataset with cascade cleanup. Owner or admin only, requires confirm_title.",
+        "description": "Delete a dataset with cascade cleanup. Owner or admin only, requires confirm_title.\n\nRefused with a 422 `dataset_in_shared_maps` (action `delete`) while one of\nthe owner's shared maps shows it to an audience that would lose it.",
         "operationId": "delete_dataset_endpoint_datasets__dataset_id__delete",
         "parameters": [
           {
@@ -45170,7 +47477,7 @@
     },
     "/datasets/{dataset_id}/export": {
       "get": {
-        "description": "Export a dataset as a downloadable file.\n\nSupports GeoPackage, GeoJSON, Shapefile (zipped), CSV, GeoParquet,\nFlatGeobuf, and PMTiles formats. Optional CRS reprojection, spatial\nfiltering, and attribute filtering. GeoParquet is always emitted in\nEPSG:4326 (OGC:CRS84). PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).",
+        "description": "Export a dataset as a downloadable file.\n\nSupports GeoPackage, GeoJSON, Shapefile (zipped), CSV, GeoParquet,\nFlatGeobuf, PMTiles, KML, and KMZ formats. Optional CRS reprojection,\nspatial filtering, and attribute filtering. GeoParquet, KML and KMZ are\nalways emitted in EPSG:4326 (OGC:CRS84), and GeoJSON is unless\n``target_crs`` names another CRS; KML styling is not exported. PMTiles renders zooms 0..N where N is extent-budgeted (ceiling 14).",
         "operationId": "export_dataset_endpoint_datasets__dataset_id__export_get",
         "parameters": [
           {
@@ -45247,6 +47554,18 @@
               "description": "Attribute filter expression, e.g. pop > 1000",
               "title": "Where"
             }
+          },
+          {
+            "description": "CSV only: add WGS 84 longitude and latitude columns after the geometry, filled for a point or a one-point multipoint and empty otherwise. Ignored for other formats, for layers that are not point or multipoint, and for a dataset that already has a longitude or latitude column.",
+            "in": "query",
+            "name": "xy",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "CSV only: add WGS 84 longitude and latitude columns after the geometry, filled for a point or a one-point multipoint and empty otherwise. Ignored for other formats, for layers that are not point or multipoint, and for a dataset that already has a longitude or latitude column.",
+              "title": "Xy",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -45265,6 +47584,18 @@
                 }
               },
               "application/vnd.flatgeobuf": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "application/vnd.google-earth.kml+xml": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "application/vnd.google-earth.kmz": {
                 "schema": {
                   "format": "binary",
                   "type": "string"
@@ -45306,6 +47637,18 @@
                 }
               },
               "application/vnd.flatgeobuf": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "application/vnd.google-earth.kml+xml": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "application/vnd.google-earth.kmz": {
                 "schema": {
                   "format": "binary",
                   "type": "string"
@@ -46539,7 +48882,7 @@
     },
     "/datasets/{dataset_id}/features/delete/": {
       "post": {
-        "description": "Delete up to 1,000 features by gid in one transaction (hard delete).\n\nEither every listed feature is deleted or none is. If any gid does not\nexist, the request is refused with 404, `detail.code` `feature_not_found`\nand the missing ids in `detail.gids`. A gid listed twice is deleted once.\nTakes the checks and the `table_id` a single delete takes, and writes one\n`feature.bulk_delete` audit entry.",
+        "description": "Delete up to 1,000 features by gid in one transaction (hard delete).\n\nEither every listed feature is deleted or none is. If any gid does not\nexist, the request is refused with 404, `detail.code` `feature_not_found`\nand the missing ids in `detail.gids`. Otherwise, if any gid names more\nthan one row, as a view's can, nothing is deleted and the request is\nrefused with 409, `detail.code` `feature_ids_repeat` and those ids in\n`detail.gids`. A gid listed twice is deleted once.\nTakes the checks and the `table_id` a single delete takes, and writes one\n`feature.bulk_delete` audit entry.",
         "operationId": "delete_features_batch_datasets__dataset_id__features_delete__post",
         "parameters": [
           {
@@ -49511,7 +51854,7 @@
     },
     "/datasets/{dataset_id}/previous-versions/{version_number}/restore": {
       "post": {
-        "description": "Publish one of the dataset's kept previous versions as its live data again.\n\nThe dataset detail lists the kept versions in ``previous_versions``. The\nrestore runs as a job and a refresh run with origin kind ``restore``, and\npublishes a new version that names the restored one in\n``restored_from_version``. The data it replaces, including any feature\nedits made since, becomes a kept version in turn. Scheduled refreshes of\nthe dataset are held afterwards.\n\nRefuses with 422 ``restore_not_applicable`` for a dataset without a\nfeature table, 404 ``no_previous_version`` when the dataset does not keep\n``version_number``, and 409 ``dataset_busy`` while another refresh,\nreplacement or restore is active.",
+        "description": "Publish one of the dataset's kept previous versions as its live data again.\n\nThe dataset detail lists the kept versions in ``previous_versions``. The\nrestore runs as a job and a refresh run with origin kind ``restore``, and\npublishes a new version that names the restored one in\n``restored_from_version``. The data it replaces, including any feature\nedits made since, becomes a kept version in turn. Scheduled refreshes of\nthe dataset are held afterwards.\n\nRefuses with 422 ``restore_not_applicable`` for a dataset without a\nfeature table, 404 ``no_previous_version`` when the dataset does not keep\n``version_number``, 409 ``registered_table_reupload_unsupported`` when\nits live table is one an operator registered, which the restore would\nmove off its name, and 409 ``dataset_busy`` while another refresh,\nreplacement or restore is active.",
         "operationId": "restore_kept_version_datasets__dataset_id__previous_versions__version_number__restore_post",
         "parameters": [
           {
@@ -53870,7 +56213,7 @@
     },
     "/ingest/commit-fan-out/{job_id}": {
       "post": {
-        "description": "Convert a single pending IngestJob into N independent per-layer ingest tasks.\n\nFor multi-layer sources (e.g. GeoPackage with 2+ layers), this endpoint\nfans out the original upload into one Procrastinate task per requested\nlayer, each becoming a separate dataset. The original job is marked\n'fanned_out' (a terminal state).\n\nRequired: original job must be in status='pending'. Each layer_name in\nthe request body must appear in job.user_metadata['all_layers']. Unknown\nlayer names return HTTP 422 with the list of unrecognized names.\n\nReturns HTTP 202 with per-layer outcomes. Partial success is possible:\neach layer result carries status='queued' or status='failed' with a\nuser-safe error message.\n\nPermission: same as POST /ingest/commit/{job_id} \u2014 'upload' capability.",
+        "description": "Convert a single pending IngestJob into N independent per-layer ingest tasks.\n\nFor multi-layer sources (e.g. GeoPackage with 2+ layers), this endpoint\nfans out the original upload into one Procrastinate task per requested\nlayer, each becoming a separate dataset. The original job is marked\n'fanned_out' (a terminal state).\n\nRequired: original job must be in status='pending'. Each layer_name in\nthe request body must appear in job.user_metadata['all_layers']. Unknown\nlayer names return HTTP 422 with the list of unrecognized names.\n\nReturns HTTP 202 with per-layer outcomes. Partial success is possible:\neach layer result carries status='queued' or status='failed' with a\nuser-safe error message. An account at its dataset-count cap gets a 422\nand nothing is queued.\n\nPermission: same as POST /ingest/commit/{job_id} \u2014 'upload' capability.",
         "operationId": "commit_fan_out_ingest_commit_fan_out__job_id__post",
         "parameters": [
           {
@@ -54024,7 +56367,7 @@
     },
     "/ingest/commit/{job_id}": {
       "post": {
-        "description": "Commit a staged file for ingestion with user-supplied metadata.\n\nStores user metadata on the job and queues the ingest task.\nOnly callable on jobs with status 'pending'. A 3D Tiles tileset's unpacked\nsize and a point cloud's size are checked against the storage quota again\nhere.",
+        "description": "Commit a staged file for ingestion with user-supplied metadata.\n\nStores user metadata on the job and queues the ingest task.\nOnly callable on jobs with status 'pending'. A 3D Tiles tileset's unpacked\nsize and a point cloud's size are checked against the storage quota again\nhere. The dataset-count cap is checked here, not at upload: an account at\nits cap gets a 422 and the job stays pending.",
         "operationId": "commit_import_ingest_commit__job_id__post",
         "parameters": [
           {
@@ -56434,7 +58777,7 @@
     },
     "/jobs/status/": {
       "post": {
-        "description": "Get the status of up to 100 ingestion jobs in one request.\n\nApplies the same access rule as `GET /jobs/{id}`: the job creator, or a\ncaller the effective permission policy lets read other users' jobs. An\nunknown id and a job the caller may not read both come back as\n`not_found`, so the response does not reveal which jobs exist.",
+        "description": "Get the status of up to 100 ingestion jobs in one request.\n\nApplies the same access rule as `GET /jobs/{id}`: the job creator, the\naccount that submitted the held file replacement a job accepts, or a\ncaller the effective permission policy lets read other users' jobs. An\nunknown id and a job the caller may not read both come back as\n`not_found`, so the response does not reveal which jobs exist.",
         "operationId": "get_job_statuses_jobs_status__post",
         "requestBody": {
           "content": {
@@ -56566,7 +58909,7 @@
     },
     "/jobs/{job_id}": {
       "get": {
-        "description": "Get the status of an ingestion job.\n\nOnly the job creator or an admin can view job status.",
+        "description": "Get the status of an ingestion job.\n\nThe job's creator can read it, and so can a caller the effective\npermission policy lets read other users' jobs. A job that accepts a held\nfile replacement, a held publish manifest update included, can also be\nread by the account that submitted the replacement; that does not extend\nto an accepted service or database refresh. Any other caller gets 404, as\nfor an unknown id.",
         "operationId": "get_job_status_jobs__job_id__get",
         "parameters": [
           {
@@ -56844,7 +59187,7 @@
     },
     "/jobs/{job_id}/retry": {
       "post": {
-        "description": "Retry a failed ingestion job by re-queuing.\n\nOnly callable on jobs with status 'failed'. The staging file must\nstill exist (preserved on failure for retry).",
+        "description": "Retry a failed ingestion job by re-queuing.\n\nOnly callable on jobs with status 'failed'. The staging file must\nstill exist (preserved on failure for retry). A retry imports a new\ndataset, so an account at its dataset-count cap gets a 422 and the job\nstays failed.",
         "operationId": "retry_job_jobs__job_id__retry_post",
         "parameters": [
           {
@@ -59150,6 +61493,206 @@
         ]
       }
     },
+    "/maps/sprites/geolens-prefixed.json": {
+      "get": {
+        "description": "Serve the GeoLens sprite index with each name prefixed ``geolens:``.\n\nA ``style.json?sprite=url`` export names this sprite as a plain string, so\nits image names keep the prefix the array form's sprite id gives them.",
+        "operationId": "get_prefixed_sprite_index_endpoint_maps_sprites_geolens_prefixed_json_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "boolean"
+                        }
+                      ]
+                    },
+                    "type": "object"
+                  },
+                  "title": "Response Get Prefixed Sprite Index Endpoint Maps Sprites Geolens Prefixed Json Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Bad request \u2014 invalid query parameters or payload"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Too many requests \u2014 retry after the advertised interval",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the request may be retried",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Service unavailable \u2014 the database could not serve the request"
+          }
+        },
+        "summary": "Get the GeoLens sprite index with prefixed names",
+        "tags": [
+          "Maps"
+        ]
+      }
+    },
+    "/maps/sprites/geolens-prefixed.png": {
+      "get": {
+        "description": "Serve the generated GeoLens sprite sheet for stable icon IDs.",
+        "operationId": "get_geolens_sprite_png_endpoint_maps_sprites_geolens_prefixed_png_get",
+        "responses": {
+          "200": {
+            "content": {
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The sprite sheet"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Bad request \u2014 invalid query parameters or payload"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Too many requests \u2014 retry after the advertised interval",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the request may be retried",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Service unavailable \u2014 the database could not serve the request"
+          }
+        },
+        "summary": "Get the GeoLens sprite sheet for the prefixed index",
+        "tags": [
+          "Maps"
+        ]
+      }
+    },
     "/maps/sprites/geolens.json": {
       "get": {
         "description": "Serve the stable GeoLens sprite JSON index.",
@@ -59782,7 +62325,7 @@
         ]
       },
       "put": {
-        "description": "Update a map's metadata and/or replace its layers.",
+        "description": "Update a map's metadata and/or replace its layers.\n\nA ``layers`` list replaces the map's layers: every stored layer the caller\ncan read when the update runs and doesn't name is deleted, so one that\nbecame readable after the caller's last read goes too. Layers hidden from\nthe caller are kept. ``PATCH /maps/{map_id}/layers`` with ``removed``\ndeletes only the layers it names.",
         "operationId": "update_map_endpoint_maps__map_id__put",
         "parameters": [
           {
@@ -60673,7 +63216,7 @@
         ]
       },
       "patch": {
-        "description": "Update embed token allowed_origins.\n\nNull clears restrictions. Non-empty origin restrictions require advanced sharing controls.",
+        "description": "Update embed token allowed_origins.\n\nNull or an empty list clears restrictions; omitting the field leaves them\nunchanged. Non-empty origin restrictions require advanced sharing controls.",
         "operationId": "update_embed_token_endpoint_maps__map_id__embed_tokens__token_id___patch",
         "parameters": [
           {
@@ -60837,7 +63380,7 @@
     },
     "/maps/{map_id}/groups/": {
       "put": {
-        "description": "Share a map with exactly these sharing groups (owner or admin).\n\nAn owner may add only groups they belong to (403); an admin may add any.\nA private map shared with a group becomes restricted and its members can\nread it; a restricted one left with no group becomes private. Internal\nand public maps keep their audience. Becoming restricted revokes the\nmap's share link and embed tokens. 404 for an unknown group.\n\n409 (`detail.code` `layers_hidden_from_groups`, the layers under\n`detail.layers`) when new groups can't read some layers; see `confirm`.\nA lock wait that times out also answers 409, without `detail.code`.\nWith `expected_updated_at`, a map changed since that value answers 409\nwith `detail.code` `stale_write` and nothing is written.",
+        "description": "Share a map with exactly these sharing groups (owner or admin).\n\nAn owner may add only groups they belong to (403); an admin may add any.\nA private map shared with a group becomes restricted and its members can\nread it; a restricted one left with no group becomes private. Internal\nand public maps keep their audience. Becoming restricted revokes the\nmap's share link and embed tokens. 404 for an unknown group.\n\n409 (`detail.code` `layers_hidden_from_groups`, the layers under\n`detail.layers`) when new groups can't read some layers; see `confirm`.\nA lock wait that times out also answers 409, without `detail.code` and\nwith the top-level `code` `catalog_lock_conflict`.\nWith `expected_updated_at`, a map changed since that value answers 409\nwith `detail.code` `stale_write` and nothing is written.",
         "operationId": "set_map_groups_endpoint_maps__map_id__groups__put",
         "parameters": [
           {
@@ -60920,7 +63463,7 @@
                 }
               }
             },
-            "description": "Layers some new groups can't read (`detail.code` `layers_hidden_from_groups`), or another change to the map holding its lock (no `detail.code`); branch on `detail.code`."
+            "description": "Layers some new groups can't read (`detail.code` `layers_hidden_from_groups`), or another change to the map holding its lock (no `detail.code`; top-level `code` `catalog_lock_conflict`); branch on the codes."
           },
           "422": {
             "content": {
@@ -61322,6 +63865,25 @@
               "title": "Map Id",
               "type": "string"
             }
+          },
+          {
+            "description": "The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.",
+            "in": "query",
+            "name": "expected_updated_at",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.",
+              "title": "Expected Updated At"
+            }
           }
         ],
         "requestBody": {
@@ -61343,7 +63905,16 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "X-GeoLens-Map-Updated-At": {
+                "description": "The map's `updated_at` after the add, to send as `expected_updated_at` with the next write.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -61640,11 +64211,39 @@
               "title": "Layer Id",
               "type": "string"
             }
+          },
+          {
+            "description": "The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.",
+            "in": "query",
+            "name": "expected_updated_at",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The map's `updated_at` the caller read. When set and the map has changed since, nothing is written and the answer is 409 with `detail.code` `stale_write`. Omit it to write unconditionally.",
+              "title": "Expected Updated At"
+            }
           }
         ],
         "responses": {
           "204": {
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "X-GeoLens-Map-Updated-At": {
+                "description": "The map's `updated_at` after the removal, to send as `expected_updated_at` with the next write.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -62826,6 +65425,25 @@
               "title": "Map Id",
               "type": "string"
             }
+          },
+          {
+            "description": "`url` writes `sprite` as a plain URL string naming a sprite whose entries keep the `geolens:` prefix, for clients that read only the Mapbox style spec's string form, such as Esri's vector tile layer. Omit it for the MapLibre array form.",
+            "in": "query",
+            "name": "sprite",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "const": "url",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`url` writes `sprite` as a plain URL string naming a sprite whose entries keep the `geolens:` prefix, for clients that read only the Mapbox style spec's string form, such as Esri's vector tile layer. Omit it for the MapLibre array form.",
+              "title": "Sprite"
+            }
           }
         ],
         "responses": {
@@ -62839,7 +65457,7 @@
                 }
               }
             },
-            "description": "A complete MapLibre style document for the saved map. Its shape is governed by the MapLibre Style Specification (https://maplibre.org/maplibre-style-spec/) and is not mirrored field-by-field in this contract. One guarantee beyond the spec: `sprite` is always emitted in the array form `[{id, url}]`, which POST /maps/import also accepts, so exported documents round-trip."
+            "description": "A complete MapLibre style document for the saved map. Its shape is governed by the MapLibre Style Specification (https://maplibre.org/maplibre-style-spec/) and is not mirrored field-by-field in this contract. One guarantee beyond the spec: `sprite` is emitted in the array form `[{id, url}]` and GeoLens icon names carry the `geolens:` prefix. With `sprite=url`, `sprite` is instead the URL string of /maps/sprites/geolens-prefixed, whose entries carry the same prefix, and nothing else changes. POST /maps/import accepts both, so exported documents round-trip."
           },
           "400": {
             "content": {
@@ -65769,7 +68387,7 @@
     },
     "/search/datasets/": {
       "get": {
-        "description": "Search datasets with text, spatial, and faceted filters.",
+        "description": "Search datasets with text, spatial, and faceted filters.\n\nPaging is best effort when a query ranks by meaning (hybrid or semantic\nsearch). Pages are not a snapshot: a record removed, made private or newly\nembedded between two page requests can repeat or drop a result.\n``numberMatched`` is exact until the catalog holds more than 5000 usable\nembeddings (those for the current model and configuration); past that it\ncounts only the 200 nearest vector matches plus the text matches, so treat\nit as an estimate. A last page with no ``next`` link does not mean every\nsemantic match was returned. Matching collections add at most five to\n``numberMatched``.",
         "operationId": "search_datasets_endpoint_search_datasets__get",
         "parameters": [
           {
@@ -66016,6 +68634,7 @@
             "schema": {
               "default": 0,
               "description": "Pagination offset",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -67586,6 +70205,328 @@
         ]
       }
     },
+    "/services/databases/{connection}/imports/": {
+      "post": {
+        "description": "Copy one listed table or view into a new dataset, as an ingest job.\n\nThe table must be one the connection's listing returns for this request.\nA second import of the same table by the same user answers 409\n`duplicate_source` naming the existing dataset; refresh that one instead.",
+        "operationId": "import_database_table_services_databases__connection__imports__post",
+        "parameters": [
+          {
+            "description": "Connection name.",
+            "in": "path",
+            "name": "connection",
+            "required": true,
+            "schema": {
+              "description": "Connection name.",
+              "maxLength": 64,
+              "title": "Connection",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DatabaseImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseImportResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Bad request \u2014 invalid payload"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Unauthorized \u2014 missing or invalid credentials"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Forbidden \u2014 caller lacks write access"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Conflict \u2014 resource state prevents the operation"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Too many requests \u2014 retry after the advertised interval",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the request may be retried",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Internal server error"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Bad gateway \u2014 an upstream provider failed"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Service unavailable \u2014 the database could not serve the request"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          },
+          {
+            "ApiKeyHeader": []
+          },
+          {
+            "ApiKeyQuery": []
+          }
+        ],
+        "summary": "Import a table from a database connection",
+        "tags": [
+          "Datasets"
+        ]
+      }
+    },
+    "/services/databases/{connection}/tables/": {
+      "get": {
+        "description": "List the tables and views with a geometry or geography column that the\nconnection's login can read.\n\nConnections come from the deployment's `DATABASE_SOURCES`. A 502 means the\nserver could not be reached or signed in to, or a table could not be read;\nthe detail names only the connection.",
+        "operationId": "list_database_tables_services_databases__connection__tables__get",
+        "parameters": [
+          {
+            "description": "Connection name.",
+            "in": "path",
+            "name": "connection",
+            "required": true,
+            "schema": {
+              "description": "Connection name.",
+              "maxLength": 64,
+              "title": "Connection",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseTableListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Bad request \u2014 invalid payload"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Unauthorized \u2014 missing or invalid credentials"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Forbidden \u2014 caller lacks write access"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Conflict \u2014 resource state prevents the operation"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Too many requests \u2014 retry after the advertised interval",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the request may be retried",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Internal server error"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Bad gateway \u2014 an upstream provider failed"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Service unavailable \u2014 the database could not serve the request"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          },
+          {
+            "ApiKeyHeader": []
+          },
+          {
+            "ApiKeyQuery": []
+          }
+        ],
+        "summary": "List a database connection's spatial tables",
+        "tags": [
+          "Datasets"
+        ]
+      }
+    },
     "/services/preview/": {
       "post": {
         "description": "Preview a selected remote layer via ogrinfo and create a pending IngestJob.\n\nValidates the URL against SSRF, builds the GDAL driver source string,\nruns ogrinfo to extract metadata and sample rows, then creates an IngestJob\nready for the existing commit flow.",
@@ -67699,6 +70640,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            },
+            "description": "Bad gateway \u2014 an upstream provider failed"
           },
           "503": {
             "content": {
@@ -71049,6 +74000,7 @@
             "schema": {
               "default": 0,
               "description": "Legacy offset-based pagination. The page size is capped at 200; the rel=next link advances one page at a time, and a high offset is costly to serve.",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -71571,6 +74523,7 @@
             "schema": {
               "default": 0,
               "description": "Legacy offset-based pagination. The page size is capped at 200; a high offset is costly to serve.",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -74245,7 +77198,7 @@
     },
     "/tiles/raster-proxy/{dataset_id}/{z}/{x}/{y}.{fmt}": {
       "get": {
-        "description": "Render one raster tile and return the image.\n\nReturns the image itself rather than a redirect: the dataset is\nauthorized, then the rendered tile comes back in the response body. Used by\nthe development proxy and by deployments that run without nginx in front.\n\n``colormap_name`` applies a colormap to a single-band raster. Passing\n``gray`` leaves the rendering unchanged, and a digital elevation model\nignores the parameter, because its terrain encoding cannot be recoloured.\n\n``stretch`` chooses how pixel values map to the output range. ``minmax``\nkeeps the range the dataset already implies: the recorded per-band minimum\nand maximum for a raster imported from a remote source that published\nstatistics, the data range read from band statistics for floating-point and\nsingle-band signed integer data, a range derived from the data type for\nother integer data, and no rescale parameter for 8-bit data, which needs\nnone. ``percentile`` and\n``stddev`` instead derive a range from band statistics read at request\ntime, for up to three bands. A digital elevation model ignores the\nparameter, and so does a request whose band statistics cannot be read,\nwhich falls back to ``minmax`` rather than failing.\n\n``pmin`` and ``pmax`` (2 and 98 by default) are read when ``stretch`` is\n``percentile``, and ``sigma`` (2.0 by default) when it is ``stddev``. A\nparameter that does not apply to the selected stretch is ignored, and its\ndefault is used in place of the value sent.\n\nResponds 204 when the tile falls outside the raster, 400 for an\nunsupported format, 401 when a request that no capability authorized\ncarried a credential which did not resolve, 403 when the embed token is\ninvalid or expired or a multi-tenant request arrives with no tenant\ncontext, 422 for an out-of-range stretch parameter, 429 with\n``Retry-After`` when the per-process capacity for uncached raster renders\nstays full for a short wait, and 503 when the renderer cannot be reached. A\ndifferent failure from the renderer is passed through with its own status.\n\n404 covers more than a missing dataset. A dataset that is unknown, is not a\nraster or has no image answers 404. Where no capability authorized the\nrequest, so does a dataset the caller may not read: a non-public raster\nasked for anonymously or by a caller without access, and an unpublished\nraster asked for by a caller who is neither its owner nor an admin. An\nanonymous request whose signature parameters did not authorize gets 403\ninstead, for a missing dataset as for one it cannot see. Either way a\nrefusal never discloses that the dataset exists.",
+        "description": "Render one raster tile and return the image.\n\nReturns the image itself rather than a redirect: the dataset is\nauthorized, then the rendered tile comes back in the response body. Used by\nthe development proxy and by deployments that run without nginx in front.\n\n``colormap_name`` applies a colormap to a single-band raster. Passing\n``gray`` leaves the rendering unchanged, and a digital elevation model\nignores the parameter, because its terrain encoding cannot be recoloured.\n\n``stretch`` chooses how pixel values map to the output range. ``minmax``\nkeeps the range the dataset already implies: the recorded per-band minimum\nand maximum for a raster imported from a remote source that published\nstatistics, the data range read from band statistics for floating-point and\nsingle-band signed integer data, a range derived from the data type for\nother integer data, and no rescale parameter for 8-bit data, which needs\nnone. ``percentile`` and\n``stddev`` instead derive a range from band statistics read at request\ntime, for up to three bands. A digital elevation model ignores the\nparameter, and so does a request whose band statistics cannot be read,\nwhich falls back to ``minmax`` rather than failing.\n\n``pmin`` and ``pmax`` (2 and 98 by default) are read when ``stretch`` is\n``percentile``, and ``sigma`` (2.0 by default) when it is ``stddev``. A\nparameter that does not apply to the selected stretch is ignored, and its\ndefault is used in place of the value sent.\n\nResponds 204 when the tile falls outside the raster, 400 for an\nunsupported format or an out-of-range tile coordinate, 401 when a request that no capability authorized\ncarried a credential which did not resolve, 403 when the embed token is\ninvalid or expired or a multi-tenant request arrives with no tenant\ncontext, 422 for an out-of-range stretch parameter, 429 with\n``Retry-After`` when the per-process capacity for uncached raster renders\nstays full for a short wait, and 503 when the renderer cannot be reached. A\ndifferent failure from the renderer is passed through with its own status.\n\n404 covers more than a missing dataset. A dataset that is unknown, is not a\nraster or has no image answers 404. Where no capability authorized the\nrequest, so does a dataset the caller may not read: a non-public raster\nasked for anonymously or by a caller without access, and an unpublished\nraster asked for by a caller who is neither its owner nor an admin. An\nanonymous request whose signature parameters did not authorize gets 403\ninstead, for a missing dataset as for one it cannot see. Either way a\nrefusal never discloses that the dataset exists.",
         "operationId": "raster_tile_proxy_tiles_raster_proxy__dataset_id___z___x___y___fmt__get",
         "parameters": [
           {

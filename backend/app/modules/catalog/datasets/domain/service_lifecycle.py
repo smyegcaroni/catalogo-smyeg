@@ -7,23 +7,26 @@ from typing import Any, NamedTuple
 
 import structlog
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.catalog.datasets.domain._sql_safety import (
     SAFE_TABLE_NAME_RE,
     _safe_table_ref,
 )
+from app.modules.catalog.datasets.domain.helpers import DatasetInSharedMapsError
 from app.modules.catalog.datasets.domain.models import (
     DetachedRelation,
     RetiredTableName,
 )
+from app.core.db.sqlstate import TABLE_ABSENT, sqlstate
 from app.core.db.tenant_session import current_tenant_var
 from app.core.db.tenant_schema import tenant_data_schema
 from app.core.tenancy import is_multi_tenant
 from app.core.record_types import RASTER_FAMILY_RECORD_TYPES
 from app.core.pointcloud import pointcloud_prefix
 from app.core.tiles3d import tileset_prefix
-from app.platform.dataset_origin import geolens_owns_table
+from app.platform.dataset_origin import geolens_owns_live_relation, geolens_owns_table
 from app.modules.catalog.datasets.domain.service_previous_version import (
     drop_kept_versions,
 )
@@ -67,6 +70,15 @@ class DatasetDeletion(NamedTuple):
     table_name: str
     storage_prefixes: tuple[str, ...]
     tenant_id: str | None
+    # The collections it was in, whose update time the caller moves after its
+    # commit.
+    collection_ids: tuple[uuid.UUID, ...] = ()
+    # The maps that drew it, whose version the caller moves and whose stored
+    # images it clears after its commit.
+    map_ids: tuple[uuid.UUID, ...] = ()
+    # Schema-qualified relations it left in place rather than dropping: a
+    # registered live table and kept versions a registration brought.
+    detached_relations: tuple[str, ...] = ()
 
 
 async def reap_managed_storage(prefixes: list[str], tenant_id: str | None) -> None:
@@ -113,15 +125,118 @@ async def _relation_oid(
 
 
 class DependentVrtError(Exception):
-    """Raised when attempting to delete a COG referenced by VRT datasets."""
+    """Raised when attempting to delete a COG referenced by VRT datasets.
 
-    def __init__(self, dependents: list[dict]) -> None:
+    ``hidden`` counts dependents left out of ``dependents`` because the caller
+    cannot read them; they block the delete all the same.
+    """
+
+    def __init__(self, dependents: list[dict], hidden: int = 0) -> None:
         self.dependents = dependents
+        self.hidden = hidden
         names = ", ".join(d["vrt_dataset_title"] for d in dependents)
+        if hidden and dependents:
+            others = "other" if hidden == 1 else "others"
+            names = f"{names} and {hidden} {others} you can't see"
+        elif hidden:
+            names = f"{hidden} you can't see"
         super().__init__(
             f"Cannot delete: this dataset is used as a source in "
-            f"{len(dependents)} virtual raster(s): {names}"
+            f"{len(dependents) + hidden} virtual raster(s): {names}"
         )
+
+    def seen_by(self, readable: dict[uuid.UUID, str]) -> DependentVrtError:
+        """This refusal as a caller who can read only ``readable``, the
+        dependents' current titles by id, sees it."""
+        shown = [
+            {"vrt_dataset_id": d["vrt_dataset_id"], "vrt_dataset_title": title}
+            for d in self.dependents
+            if (title := readable.get(uuid.UUID(d["vrt_dataset_id"]))) is not None
+        ]
+        return DependentVrtError(shown, self.hidden + len(self.dependents) - len(shown))
+
+
+async def _refuse_stranding_shared_maps(session: AsyncSession, dataset: Any) -> None:
+    """Raise DatasetInSharedMapsError when deleting strands the owner's shared maps.
+
+    A delete strands the maps that making the dataset private would: private
+    keeps only the owner and admins, and the owner's own view of their map is
+    not the audience the map is shared with. It also strands the owner's maps
+    with an active embed token, which serves a private dataset too. Other
+    users' maps aren't asked; their layers go with the cascade. Call it with
+    the dataset's rows locked.
+    """
+    from app.modules.catalog.maps.service import (
+        find_embedded_maps_using_dataset,
+        find_maps_broken_by_dataset_visibility,
+    )
+
+    record = dataset.record
+    # Loaded before the lock: judge the row as committed.
+    await session.refresh(record, ["visibility", "record_status", "created_by"])
+    broken_maps = await find_maps_broken_by_dataset_visibility(
+        session,
+        dataset.id,
+        old_visibility=record.visibility,
+        new_visibility="private",
+        record_status=record.record_status,
+        record_id=record.id,
+        owner_id=record.created_by,
+    )
+    seen = {entry["id"] for entry in broken_maps}
+    for entry in await find_embedded_maps_using_dataset(
+        session, dataset.id, owner_id=record.created_by
+    ):
+        if entry["id"] not in seen:
+            seen.add(entry["id"])
+            broken_maps.append(entry)
+    if broken_maps:
+        raise DatasetInSharedMapsError(action="delete", shared_maps=broken_maps)
+
+
+async def _owns_live_relation(
+    session: AsyncSession, dataset: Any, *, schema: str, record_type: str
+) -> tuple[bool, int | None]:
+    """Whether the delete drops the live relation, and that relation's oid.
+
+    Asked of the binding as committed now: the dataset was loaded before the
+    delete's waits. A yes holds only for a relation present under the lock
+    the DROP takes and owned when asked again there: a restore admitted after
+    the delete took its job rows may have renamed a registered table to this
+    name, and the lock waits for it to commit and lands on that table. A
+    vacant name gets no DDL. Raises ValueError("Dataset not found") when
+    another delete committed meanwhile.
+    """
+    relation_oid = await _relation_oid(session, dataset.table_name, schema=schema)
+    for locked in (False, True):
+        try:
+            await session.refresh(
+                dataset, ["source_format", "origin_ref", "current_version"]
+            )
+        except InvalidRequestError:
+            raise ValueError("Dataset not found") from None
+        owns = await geolens_owns_live_relation(
+            session, dataset, schema=schema, record_type=record_type
+        )
+        if not owns or relation_oid is None:
+            return False, relation_oid
+        if locked:
+            return True, relation_oid
+        try:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        f"LOCK TABLE {_safe_table_ref(dataset.table_name, schema=schema)} "
+                        "IN ACCESS EXCLUSIVE MODE"
+                    )
+                )
+        except DBAPIError as exc:
+            # Dropped since the probe: the name is vacant.
+            if sqlstate(exc) not in TABLE_ABSENT:
+                raise
+            return False, None
+        relation_oid = await _relation_oid(session, dataset.table_name, schema=schema)
+    return False, relation_oid
 
 
 async def delete_dataset(
@@ -133,7 +248,8 @@ async def delete_dataset(
     does NOT touch object storage: it returns the prefixes the caller must
     reap once the delete has COMMITTED. See `DatasetDeletion` for why that
     order. Raises ValueError if dataset not found, name mismatch, or invalid
-    table name.
+    table name, DependentVrtError if a VRT uses it, and DatasetInSharedMapsError
+    if it would strand one of its owner's shared maps.
 
     A dataset registered from an existing PostGIS table is
     DETACHED rather than dropped -- the catalog row, grants, tiles, search
@@ -176,6 +292,7 @@ async def delete_dataset(
     # its synthetic `raster_<hex>` table_name, or a detach whose table was
     # already dropped): "nothing to identify", never "no owner".
     relation_oid: int | None = None
+    detached: list[str] = []
 
     # Lock job rows before the table and the pair; a worker
     # holds its job row before either, and the record delete cascades into them.
@@ -261,11 +378,12 @@ async def delete_dataset(
         # After the DROP below the pg_class row is gone within this
         # transaction, so this is the last moment the relation can be
         # identified -- and the detach arm needs the same read anyway.
-        relation_oid = await _relation_oid(session, table_name, schema=data_schema)
+        owns_table, relation_oid = await _owns_live_relation(
+            session, dataset, schema=data_schema, record_type=record_type
+        )
         if owns_table:
-            # Deliberately does NOT feed `name_is_freed`. A missing relation
-            # here means the DROP IF EXISTS is a no-op, not that the name
-            # stays taken -- the catalog row going is what frees it.
+            # The relation is held under the delete's lock, so the DROP frees
+            # the name and `name_is_freed` stays True.
             await session.execute(
                 text(
                     f"DROP TABLE IF EXISTS "
@@ -278,6 +396,8 @@ async def delete_dataset(
             # committed before this read (name retired) or lands after
             # (the residual noted in the retirement comment below).
             name_is_freed = relation_oid is None
+            if relation_oid is not None:
+                detached.append(f"{data_schema}.{table_name}")
         # The storage reap below runs either way: originals/ and vectors/
         # hold GeoLens-produced artifacts keyed by dataset id, never the
         # operator's table.
@@ -287,12 +407,25 @@ async def delete_dataset(
         # any of it writes to a relation GeoLens doesn't own, and
         # linearization isn't reversible. Re-registering reapplies all three
         # idempotently.
-        # Always a GeoLens copy, so it goes in both arms.
-        await drop_kept_versions(session, dataset, schema=data_schema)
+        # Kept versions go in both arms; one a registration made is detached.
+        detached += await drop_kept_versions(session, dataset, schema=data_schema)
         # Ahead of the reap, behind the DROP. See the raster branch.
         await lock_catalog_rows_for_write(session, dataset)
 
         storage_prefixes = (f"originals/{dataset_id}/", f"vectors/{dataset_id}/")
+
+    # Asked under the catalog row locks: a map layer added meanwhile needs the
+    # dataset row's key-share lock, so it either is visible here or waits and
+    # then fails its foreign key. A refusal rolls back the DROP above.
+    await _refuse_stranding_shared_maps(session, dataset)
+
+    from app.modules.catalog.collections.service import get_dataset_collection_ids
+    from app.modules.catalog.maps.service import map_ids_drawing_dataset
+
+    collection_ids = await get_dataset_collection_ids(session, dataset_id)
+    # Read here, under the same locks as the refusal above: the cascade takes
+    # the layers with it.
+    map_ids = await map_ids_drawing_dataset(session, dataset_id)
 
     # Commit name retirement with the DROP and record deletion so rollback cannot
     # leave a freed name without a tombstone. This also applies to a registered
@@ -370,9 +503,17 @@ async def delete_dataset(
         # already gone still retires the name.
         table_detached=not owns_table,
         name_retired=name_is_freed,
+        detached_relations=detached,
     )
 
-    return DatasetDeletion(table_name, storage_prefixes, tenant_id)
+    return DatasetDeletion(
+        table_name,
+        storage_prefixes,
+        tenant_id,
+        collection_ids,
+        map_ids,
+        tuple(detached),
+    )
 
 
 async def get_dataset_versions(

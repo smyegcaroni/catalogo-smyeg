@@ -32,7 +32,11 @@ from app.platform.config_ops.exceptions import (
 
 from app.core.config import settings as app_settings
 from app.core.db.models import AppSetting
-from app.modules.auth.oauth.schemas import OAuthProviderCreate, OAuthProviderUpdate
+from app.modules.auth.oauth.schemas import (
+    SAML_PROVIDER_FIELDS,
+    OAuthProviderCreate,
+    OAuthProviderUpdate,
+)
 from app.modules.auth.permissions import validate_permission_matrix
 from app.platform.config_ops.schemas import (
     ConnectivityResult,
@@ -386,7 +390,13 @@ def _validate_login_method_plan(
     existing_providers: list[Any],
     normalized_providers: list[dict[str, Any]],
     mode: ImportMode,
+    hidden_slugs: frozenset[str] = frozenset(),
 ) -> None:
+    """Refuse a plan that leaves no way to sign in.
+
+    ``hidden_slugs`` names stored providers the sign-in page does not offer;
+    they stay in the plan but are no way in.
+    """
     if password_login_enabled:
         return
 
@@ -404,13 +414,27 @@ def _validate_login_method_plan(
                 final_enabled[slug] = bool(provider.get("enabled", final_enabled[slug]))
             else:
                 final_enabled[slug] = bool(provider.get("enabled", True))
-        enabled_provider_count = sum(final_enabled.values())
+        enabled_provider_count = sum(
+            enabled
+            for slug, enabled in final_enabled.items()
+            if slug not in hidden_slugs
+        )
 
     if enabled_provider_count == 0:
         raise ConfigValidationError(
             "Configuration import would disable every login method; enable "
             "password login or at least one SSO provider."
         )
+
+
+def _without_unset_saml_fields(provider: dict[str, Any]) -> dict[str, Any]:
+    """Drop SAML keys that are null: an export and the stored dry-run payload
+    carry them for an OIDC provider, and a present key trips the Community SAML gate."""
+    return {
+        key: value
+        for key, value in provider.items()
+        if key not in SAML_PROVIDER_FIELDS or value is not None
+    }
 
 
 def _normalize_provider_payload(
@@ -445,7 +469,9 @@ def _normalize_provider_payload(
 
         try:
             if mode == "overwrite" or existing is None:
-                provider = OAuthProviderCreate.model_validate(raw)
+                provider = OAuthProviderCreate.model_validate(
+                    _without_unset_saml_fields(raw)
+                )
                 normalized_provider = oauth_service.normalize_provider_create(provider)
             else:
                 update_fields = {
@@ -809,6 +835,7 @@ async def preflight_import(
     )
     from app.core.public_urls import _is_env_only
     from app.modules.auth.oauth import service as oauth_service
+    from app.modules.auth.oauth.sign_in_methods import offered_at_sign_in
 
     if _is_env_only():
         raise ConfigLockedError("Configuration locked to environment variables")
@@ -953,9 +980,17 @@ async def preflight_import(
         )
     else:
         final_password_login_enabled = bool(current_settings["password_login_enabled"])
+    # Every enabled provider in the import passed validation and is offered, so
+    # only stored providers the import leaves alone can be hidden.
+    imported_slugs = {provider["slug"] for provider in normalized_providers}
     _validate_login_method_plan(
         password_login_enabled=final_password_login_enabled,
         existing_providers=existing_providers,
+        hidden_slugs=frozenset(
+            provider.slug
+            for provider in existing_providers
+            if provider.slug not in imported_slugs and not offered_at_sign_in(provider)
+        ),
         normalized_providers=normalized_providers,
         mode=mode,
     )
@@ -1066,7 +1101,7 @@ async def _create_imported_provider(
             f"OAuth provider at index {index} requires client_secret{suffix}."
         )
     try:
-        data = OAuthProviderCreate(**provider)
+        data = OAuthProviderCreate(**_without_unset_saml_fields(provider))
         await oauth_service.create_provider(db, data)
     except (ValidationError, ValueError, TypeError) as exc:
         raise _sanitized_provider_apply_error(index, exc) from exc

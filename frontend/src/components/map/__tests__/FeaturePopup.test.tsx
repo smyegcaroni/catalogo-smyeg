@@ -63,6 +63,23 @@ describe('FeaturePopup — EASY-11 rich-text rendering', () => {
     expect(screen.getByRole('link')).toHaveAttribute('href', 'https://example.com/x.jpg');
   });
 
+  it('sends no referrer when loading an image from a feature attribute', () => {
+    render(
+      <FeaturePopup
+        longitude={0}
+        latitude={0}
+        features={[
+          makeFeature({
+            properties: { photo: 'https://example.com/x.jpg' },
+            visibleFields: ['photo'],
+          }),
+        ]}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(document.querySelector('img')).toHaveAttribute('referrerpolicy', 'no-referrer');
+  });
+
   it('EASY-11 — video URL value renders a <video controls preload=metadata>', () => {
     const features: FeatureInfo[] = [
       makeFeature({
@@ -75,6 +92,25 @@ describe('FeaturePopup — EASY-11 rich-text rendering', () => {
     expect(video).not.toBeNull();
     expect(video!.hasAttribute('controls')).toBe(true);
     expect(video).toHaveAttribute('preload', 'metadata');
+  });
+
+  it('links a video URL under the player so a blocked cross-host video stays reachable', () => {
+    render(
+      <FeaturePopup
+        longitude={0}
+        latitude={0}
+        features={[
+          makeFeature({
+            properties: { clip: 'https://example.com/x.mp4' },
+            visibleFields: ['clip'],
+          }),
+        ]}
+        onClose={vi.fn()}
+      />,
+    );
+    const anchor = screen.getByRole('link', { name: 'https://example.com/x.mp4' });
+    expect(anchor).toHaveAttribute('href', 'https://example.com/x.mp4');
+    expect(anchor).toHaveAttribute('rel', 'noopener noreferrer');
   });
 
   it('renders a YouTube URL value as a link without an iframe', () => {

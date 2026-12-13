@@ -8,15 +8,18 @@ import asyncio
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select, text
+from sqlalchemy import exists, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
+from app.core.db.read_snapshot import read_committed_session
 from app.core.db.sqlstate import is_lock_conflict
 from app.core.dependencies import get_client_ip, get_db
 from app.core.identity import Identity
@@ -27,10 +30,19 @@ from app.modules.auth.dependencies import (
 )
 from app.processing.ingest.schemas import UploadResponse
 from app.processing.ingest.service import queue_ingest_job
-from app.platform.request_credential import is_publish_key, refuse_publish_key
+from app.platform.request_credential import (
+    is_publish_key,
+    refuse_publish_key,
+    withholds_admin_reads,
+)
 from app.platform.extensions import get_permission_extension
+from app.platform.jobs.attempt_tables import (
+    RetryClearance,
+    clear_failed_attempt_tables,
+)
 from app.platform.jobs.ledger import Outcome, cancel, retry
 from app.platform.jobs.models import (
+    DATABASE_SOURCE_METADATA_KEY,
     EMBEDDING_BACKFILL_METADATA_KEY,
     FAN_OUT_INTERRUPTED_METADATA_KEY,
     PUBLISH_OBLIGATIONS_FIELD,
@@ -38,6 +50,9 @@ from app.platform.jobs.models import (
     TERMINAL_STATUSES,
     URL_DOWNLOAD_IN_FLIGHT_METADATA_KEY,
     IngestJob,
+    held_run_submitter,
+    needs_staged_input,
+    publication_owner,
 )
 from app.platform.jobs.schemas import (
     DbfTruncationCollisionWarning,
@@ -50,8 +65,19 @@ from app.platform.jobs.schemas import (
     MercatorClipWarning,
     ReservedRenameWarning,
     StaleCleanupResponse,
+    ManifestAttributeUnmatchedWarning,
+    ManifestPublicFallbackWarning,
+    ManifestCollectionRefusedWarning,
+    ManifestGroupsLeftOffWarning,
+    ManifestWideningKeptWarning,
+    ZmDroppedWarning,
 )
-from app.platform.refresh.job_runs import latest_runs_for_jobs, stored_review_reasons
+from app.platform.refresh.job_runs import (
+    accepting_jobs,
+    latest_runs_for_jobs,
+    stored_review_reasons,
+)
+from app.platform.source_copies import retry_conflict
 from app.platform.jobs.originals_reconcile import reconcile_orphaned_originals
 from app.platform.jobs.quicklook_reconcile import reconcile_orphaned_quicklooks
 from app.platform.jobs.staging_reconcile import reconcile_orphaned_staging_objects
@@ -69,11 +95,16 @@ from app.platform.jobs.sweep import (
     settle_stale_jobs,
     stale_pending_cutoff_seconds,  # noqa: F401 -- re-exported, see __all__
     sweep_stale_vrt_assets,  # noqa: F401 -- re-exported, see __all__
+    unclaimed_upload,
 )
 from app.platform.storage.titiler_url import resolve_current_storage_key
 from app.standards.ogc.errors import CONFLICT_RESPONSE, ERROR_RESPONSES_AUTH
 
 log = structlog.get_logger()
+
+# A cancel's staged-file delete is best-effort; past this, the response goes
+# and a cleanup pass reaps the file if the delete never finishes.
+_STAGED_DELETE_TIMEOUT_SECONDS = 10
 
 # Contract: only these two keys may appear in temporal_parse_errors. The
 # alias lets ``cast`` narrow dict writes without ruff F821 on Literal strings.
@@ -156,17 +187,52 @@ async def _may_read_job(
     *,
     log_denial: bool = True,
 ) -> bool:
-    """Owners always read their job; anyone else follows the permission policy.
+    """A job's creator always reads it, and so does the account whose held
+    file replacement it was accepted from; anyone else follows the permission
+    policy.
 
-    A publish key reads only its owner's jobs, whatever its owner may read.
+    A publish or map_author key reads only those two kinds of job, whatever
+    its owner may read.
     """
-    if job.created_by == user.id:
+    if user.id in (job.created_by, held_run_submitter(job)):
         return True
-    if is_publish_key(db):
+    if withholds_admin_reads(db):
         return False
     return await _can_access_another_users_job(
         request, db, user, job, log_denial=log_denial
     )
+
+
+def _publish_key_may_poll(db: AsyncSession, user: Identity, job: IngestJob) -> bool:
+    """A publish key polls only a job that publishes for its owner, which an
+    admin may have committed for the user who previewed it, or whose held
+    run its owner submitted."""
+    return not is_publish_key(db) or user.id in (
+        publication_owner(job),
+        held_run_submitter(job),
+    )
+
+
+async def _may_poll_job(
+    request: Request, db: AsyncSession, user: Identity, job: IngestJob
+) -> bool:
+    """Whether ``GET /jobs/{id}`` answers ``job`` to this caller."""
+    return _publish_key_may_poll(db, user, job) and await _may_read_job(
+        request, db, user, job, log_denial=False
+    )
+
+
+async def _accepted_by(
+    request: Request, db: AsyncSession, user: Identity, jobs: Sequence[IngestJob]
+) -> dict[uuid.UUID, uuid.UUID]:
+    """The job that accepted each held job among ``jobs``, where this caller
+    may poll it."""
+    accepting = await accepting_jobs(db, jobs)
+    return {
+        held_id: job.id
+        for held_id, job in accepting.items()
+        if await _may_poll_job(request, db, user, job)
+    }
 
 
 async def _settle_stale(db: AsyncSession, jobs: Sequence[IngestJob]) -> None:
@@ -383,7 +449,8 @@ async def get_job_statuses(
 ) -> JobStatusBatchResponse:
     """Get the status of up to 100 ingestion jobs in one request.
 
-    Applies the same access rule as `GET /jobs/{id}`: the job creator, or a
+    Applies the same access rule as `GET /jobs/{id}`: the job creator, the
+    account that submitted the held file replacement a job accepts, or a
     caller the effective permission policy lets read other users' jobs. An
     unknown id and a job the caller may not read both come back as
     `not_found`, so the response does not reveal which jobs exist.
@@ -403,13 +470,16 @@ async def get_job_statuses(
     await _settle_stale(db, list(readable.values()))
 
     runs = await latest_runs_for_jobs(db, list(readable))
+    accepted = await _accepted_by(request, db, user, list(readable.values()))
     # A failed job's retry check probes storage; run the probes concurrently
     # with a bound so one slow store cannot serialize a hundred of them.
     gate = asyncio.Semaphore(_BATCH_STATUS_CONCURRENCY)
 
     async def _entry(job: IngestJob) -> JobStatusBatchEntry:
         async with gate:
-            full = await _job_to_status_response(job, include_detail=True)
+            full = await _job_to_status_response(
+                job, include_detail=True, accepted_by=accepted.get(job.id)
+            )
         entry = JobStatusBatchEntry.model_validate(full)
         run = runs.get(job.id)
         if run is not None:
@@ -429,7 +499,10 @@ async def get_job_statuses(
 
 
 @router.get(
-    "/{job_id}", response_model=JobStatusResponse, summary="Get an ingest job's status"
+    "/{job_id}",
+    response_model=JobStatusResponse,
+    summary="Get an ingest job's status",
+    dependencies=[Depends(read_committed_session)],
 )
 async def get_job_status(
     job_id: uuid.UUID,
@@ -439,7 +512,12 @@ async def get_job_status(
 ) -> JobStatusResponse:
     """Get the status of an ingestion job.
 
-    Only the job creator or an admin can view job status.
+    The job's creator can read it, and so can a caller the effective
+    permission policy lets read other users' jobs. A job that accepts a held
+    file replacement, a held publish manifest update included, can also be
+    read by the account that submitted the replacement; that does not extend
+    to an accepted service or database refresh. Any other caller gets 404, as
+    for an unknown id.
     """
     result = await db.execute(select(IngestJob).where(IngestJob.id == job_id))
     job = result.scalar_one_or_none()
@@ -450,7 +528,7 @@ async def get_job_status(
             detail="Job not found",
         )
 
-    if job.created_by != user.id and is_publish_key(db):
+    if not _publish_key_may_poll(db, user, job):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job not found",
@@ -462,10 +540,13 @@ async def get_job_status(
         )
 
     await _settle_stale(db, [job])
+    accepted = await _accepted_by(request, db, user, [job])
 
     # This handler already refused non-creators without policy
     # access, so every caller here is entitled to the full payload.
-    return await _job_to_status_response(job, include_detail=True)
+    return await _job_to_status_response(
+        job, include_detail=True, accepted_by=accepted.get(job.id)
+    )
 
 
 # The "this kind of job is not an ordinary import" checks, as an ORDERED
@@ -537,6 +618,9 @@ async def _retry_capability(job: IngestJob) -> tuple[bool, str | None]:
         if metadata.get(marker):
             return False, reason
     if job.source_url and not job.file_path:
+        return True, None
+    # The connection is read from settings again, by name, when the job runs.
+    if metadata.get(DATABASE_SOURCE_METADATA_KEY) is not None:
         return True, None
     if not job.file_path:
         return False, "The source is no longer available. Start the import again."
@@ -648,8 +732,21 @@ def _redacted_job_status(job: IngestJob) -> JobStatusResponse:
     )
 
 
+_WARNING_MODELS: dict[str, Any] = {
+    "reserved_rename": ReservedRenameWarning,
+    "dbf_truncation_collision": DbfTruncationCollisionWarning,
+    "mercator_clip": MercatorClipWarning,
+    "zm_dropped": ZmDroppedWarning,
+    "manifest_collection_refused": ManifestCollectionRefusedWarning,
+    "manifest_attribute_unmatched": ManifestAttributeUnmatchedWarning,
+    "manifest_public_fallback": ManifestPublicFallbackWarning,
+    "manifest_groups_left_off": ManifestGroupsLeftOffWarning,
+    "manifest_widening_kept": ManifestWideningKeptWarning,
+}
+
+
 async def _job_to_status_response(
-    job: IngestJob, *, include_detail: bool
+    job: IngestJob, *, include_detail: bool, accepted_by: uuid.UUID | None = None
 ) -> JobStatusResponse:
     """Extract warnings + structured metadata from ``user_metadata``.
 
@@ -659,6 +756,8 @@ async def _job_to_status_response(
     ``include_detail`` is keyword-only with no default: every call site must
     settle who is reading before serializing a job. True yields the full
     payload, False the redacted projection on ``_redacted_job_status``.
+    ``accepted_by`` is the job that accepted a held ``job``, from
+    ``accepting_jobs``; the redacted projection leaves it out.
 
     Warnings validate through the ``IngestJobWarning`` discriminated union;
     a malformed entry (unknown ``kind``, missing fields) is logged and
@@ -674,7 +773,15 @@ async def _job_to_status_response(
 
     warning_message: str | None = None
     warnings: list[
-        ReservedRenameWarning | DbfTruncationCollisionWarning | MercatorClipWarning
+        ReservedRenameWarning
+        | DbfTruncationCollisionWarning
+        | MercatorClipWarning
+        | ZmDroppedWarning
+        | ManifestCollectionRefusedWarning
+        | ManifestAttributeUnmatchedWarning
+        | ManifestPublicFallbackWarning
+        | ManifestGroupsLeftOffWarning
+        | ManifestWideningKeptWarning
     ] = []
     archive_failed = False
     temporal_parse_errors: dict[TemporalParseKey, str] = {}
@@ -687,14 +794,9 @@ async def _job_to_status_response(
                     continue
                 kind = raw.get("kind")
                 try:
-                    if kind == "reserved_rename":
-                        warnings.append(ReservedRenameWarning.model_validate(raw))
-                    elif kind == "dbf_truncation_collision":
-                        warnings.append(
-                            DbfTruncationCollisionWarning.model_validate(raw)
-                        )
-                    elif kind == "mercator_clip":
-                        warnings.append(MercatorClipWarning.model_validate(raw))
+                    model = _WARNING_MODELS.get(kind) if isinstance(kind, str) else None
+                    if model is not None:
+                        warnings.append(model.model_validate(raw))
                     else:
                         logger.warning(
                             "Dropping ingest warning with unknown kind",
@@ -729,6 +831,7 @@ async def _job_to_status_response(
         source_filename=job.source_filename,
         error_message=job.error_message,
         error_code=job.error_code,
+        accepted_by_job_id=accepted_by,
         can_retry=can_retry,
         retry_reason=retry_reason,
         quicklook_pending=isinstance(obligations, dict)
@@ -831,10 +934,11 @@ async def get_job_status_by_dataset(
     # The gate above is a VISIBILITY check; it says nothing about whose job
     # row this is. The creator keeps the full payload (the import flow polls
     # this route); everyone else goes through the provenance predicate
-    # ``list_dataset_refresh_runs`` applies to this text, except a publish key,
-    # which reads only its owner's jobs in full.
+    # ``list_dataset_refresh_runs`` applies to this text, except a publish or
+    # map_author key, which reads only its owner's jobs in full.
     include_detail = job.created_by == user.id or (
-        not is_publish_key(db) and can_view_dataset_provenance(record, user, user_roles)
+        not withholds_admin_reads(db)
+        and can_view_dataset_provenance(record, user, user_roles)
     )
     return await _job_to_status_response(job, include_detail=include_detail)
 
@@ -855,10 +959,13 @@ async def retry_job(
     """Retry a failed ingestion job by re-queuing.
 
     Only callable on jobs with status 'failed'. The staging file must
-    still exist (preserved on failure for retry).
+    still exist (preserved on failure for retry). A retry imports a new
+    dataset, so an account at its dataset-count cap gets a 422 and the job
+    stays failed.
     """
     # Deferred by design to preserve the platform -> modules layer boundary.
     from app.modules.audit.service import AuditEvent, audit_emit
+    from app.modules.quota.service import check_dataset_count_quota
 
     result = await db.execute(select(IngestJob).where(IngestJob.id == job_id))
     job = result.scalar_one_or_none()
@@ -869,7 +976,10 @@ async def retry_job(
             detail="Job not found",
         )
 
-    if job.created_by != user.id and is_publish_key(db):
+    # A job publishes for the account that committed it, which an admin may
+    # have done for the user who previewed it.
+    owner = publication_owner(job)
+    if owner != user.id and is_publish_key(db):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job not found",
@@ -886,7 +996,7 @@ async def retry_job(
         refuse_publish_key(db, "A publish key can't retry a job that sets visibility")
     # Owners always retain access. Cross-user retries additionally require the
     # effective manage_users capability through PermissionExtension.
-    if job.created_by != user.id and not await _can_access_another_users_job(
+    if owner != user.id and not await _can_access_another_users_job(
         request, db, user, job
     ):
         raise HTTPException(
@@ -912,9 +1022,36 @@ async def retry_job(
             detail=retry_reason or "This job cannot be retried.",
         )
 
+    conflict = await retry_conflict(db, user, job)
+    if conflict is not None:
+        raise conflict
+
+    # Every job that gets this far imports a new dataset; a replacement or a
+    # refresh was refused above. An upload that failed before it was ever
+    # committed has met no dataset-count check until this one.
+    await check_dataset_count_quota(db, owner, request)
+
     # Reset the job to pending and commit before re-queueing so the
     # orphan guard in queue_ingest_job can flip it back to failed if
     # the queue is down.
+    # The reaper drops a staging table only while a settled row names its
+    # attempt, so the retry drops its failed attempt's tables itself first.
+    # The row lock taken here is held through the retry write.
+    clearance = await clear_failed_attempt_tables(db, job.id)
+    if clearance is not RetryClearance.CLEAR:
+        await db.rollback()
+        if clearance is RetryClearance.GONE:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Job not found",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The failed attempt's staging table could not be removed. "
+                "Try again in a few minutes."
+            ),
+        )
     previous_attempt_id = job.attempt_id
     if await retry(db, job) is not Outcome.LANDED:
         await db.rollback()
@@ -939,7 +1076,7 @@ async def retry_job(
                     else None
                 ),
                 "next_attempt_id": str(job.attempt_id),
-                "cross_user": job.created_by != user.id,
+                "cross_user": owner != user.id,
             },
             ip_address=get_client_ip(request),
         ),
@@ -947,7 +1084,7 @@ async def retry_job(
     await db.commit()
     await db.refresh(job)
 
-    await queue_ingest_job(job, str(job.created_by), db=db)
+    await queue_ingest_job(job, str(publication_owner(job)), db=db)
 
     return UploadResponse(
         job_id=job.id,
@@ -1060,7 +1197,10 @@ async def cancel_job(
             detail="Job not found",
         )
 
-    if job.created_by != user.id and is_publish_key(db):
+    # A job publishes for the account that committed it, which an admin may
+    # have done for the user who previewed it.
+    owner = publication_owner(job)
+    if owner != user.id and is_publish_key(db):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job not found",
@@ -1087,6 +1227,7 @@ async def cancel_job(
     # rows with it, and this request's audit event, then commit. The ledger's
     # 2 s lock_timeout covers the audit write too.
     previous_attempt_id = job.attempt_id
+    was_pending = job.status == "pending"
     try:
         ended = await cancel(db, job, actor=user.id)
         if ended.outcome is not Outcome.LANDED:
@@ -1175,7 +1316,93 @@ async def cancel_job(
                 exc_info=True,
             )
 
+    if was_pending:
+        await _delete_cancelled_upload(db, job.id)
+
     return JobCancelResponse(id=job.id, status="cancelled", run_id=run_id)
+
+
+def _unlink_own_staged_upload(file_path: str, job_id: uuid.UUID) -> None:
+    """Unlink ``file_path`` if it is the file the upload door wrote for ``job_id``.
+
+    The staging directory also holds operators' manifest seed files, so only
+    a ``{job id}_`` name directly in it goes.
+    """
+    staged = Path(file_path).resolve()
+    staging_root = Path(settings.upload_staging_dir).resolve()
+    if staged.parent == staging_root and staged.name.startswith(f"{job_id}_"):
+        staged.unlink(missing_ok=True)
+
+
+def _log_late_unlink_failure(unlink: asyncio.Future, *, job_id: uuid.UUID) -> None:
+    """Log an unlink that failed after the cancel stopped waiting for it."""
+    if not unlink.cancelled() and (exc := unlink.exception()) is not None:
+        log.warning(
+            "job_cancel_staged_upload_delete_failed",
+            job_id=str(job_id),
+            exc_info=exc,
+        )
+
+
+async def _delete_cancelled_upload(db: AsyncSession, job_id: uuid.UUID) -> None:
+    """Delete the staged file of an upload cancelled before anything took it.
+
+    Call only after the cancel commits, and only for a job that was pending
+    when the cancel read it. A cancelled row never moves again, so nothing
+    can claim the file afterwards. The file goes only when the row is still
+    an unclaimed upload (never committed, dispatched or taken by a manifest),
+    the path is named for this job, and no other row still needs it.
+
+    Never raises: a failure is logged, and the retention purge and the
+    staging reconcilers still delete the file later.
+    """
+    try:
+        file_path = await db.scalar(
+            select(IngestJob.file_path).where(
+                IngestJob.id == job_id,
+                IngestJob.status == "cancelled",
+                unclaimed_upload(),
+            )
+        )
+        if not file_path:
+            return
+        if await db.scalar(
+            select(
+                exists().where(
+                    IngestJob.file_path == file_path,
+                    IngestJob.id != job_id,
+                    needs_staged_input(),
+                )
+            )
+        ):
+            return
+        if file_path.startswith(f"staging/{job_id}/"):
+            from app.platform.storage import get_storage
+
+            # The cancel has committed; a stalled provider must not hold its
+            # response.
+            async with asyncio.timeout(_STAGED_DELETE_TIMEOUT_SECONDS):
+                await get_storage().delete(resolve_current_storage_key(file_path))
+            return
+        # Not drained: the thread holds no descriptor and nothing here cleans
+        # up after it, so a stalled filesystem may keep it past the response.
+        unlink = asyncio.ensure_future(
+            asyncio.to_thread(_unlink_own_staged_upload, file_path, job_id)
+        )
+        try:
+            async with asyncio.timeout(_STAGED_DELETE_TIMEOUT_SECONDS):
+                await asyncio.shield(unlink)
+        finally:
+            if not unlink.done():
+                unlink.add_done_callback(
+                    partial(_log_late_unlink_failure, job_id=job_id)
+                )
+    except Exception:  # broad: best-effort; a later cleanup pass reaps the file
+        log.warning(
+            "job_cancel_staged_upload_delete_failed",
+            job_id=str(job_id),
+            exc_info=True,
+        )
 
 
 __all__ = [

@@ -117,6 +117,7 @@ jobs:
       installer: ${{ steps.filter.outputs.installer }}
       backup: ${{ steps.filter.outputs.backup }}
       monitoring: ${{ steps.filter.outputs.monitoring }}
+      database_import: ${{ steps.filter.outputs.database_import }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -223,6 +224,9 @@ jobs:
               # module it loads still exists.
               - 'frontend/scripts/dev-readiness.mjs'
               - 'frontend/src/components/builder/BuilderMap.tsx'
+              # test_manifest_response_links.py checks the dataset and map links
+              # against the app's routes.
+              - 'frontend/src/App.tsx'
               # Decides which test files each Backend Tests shard runs; a PR
               # touching only it must exercise the sharded run.
               - 'scripts/ci_backend_shards.py'
@@ -244,6 +248,10 @@ jobs:
               # links by UUID survive --force. A seeder-only PR that skipped
               # Backend Tests would drop the pin with the gate showing green.
               - 'scripts/seed-showcase.py'
+              # test_prepare_showcase_tiles3d.py imports this script.
+              - 'scripts/prepare-showcase-tiles3d.py'
+              # test_benchmark_shard_capacity_report.py imports this script.
+              - 'scripts/benchmark-shard-capacity.py'
               - '.gitignore'
               # Frontend files that backend parity/drift tests read by literal
               # path (fe-sdk type drift, basemap/capability/paint-key drift,
@@ -297,6 +305,7 @@ jobs:
               - 'scripts/backup-entrypoint.sh'
               - 'scripts/init-db.sh'
               - 'scripts/lib/configure-runtime-db-role.sh'
+              - 'scripts/lib/common.sh'
               # Read by literal path in
               # test_audit_1798_runbook_shell_sourcing.py, which asserts this
               # wrapper exists, is executable, and calls get_env_value.
@@ -466,6 +475,7 @@ jobs:
               - 'scripts/backup-entrypoint.sh'
               - 'scripts/tests/test-install-tag-resolution.sh'
               - 'scripts/tests/test-install-secret-generation.sh'
+              - 'scripts/tests/test-env-file-mode.sh'
               - 'scripts/tests/test-install-bundled-cache.sh'
               - 'scripts/tests/test-install-main-wrapper.sh'
               - 'scripts/tests/test-upgrade-order.sh'
@@ -474,6 +484,8 @@ jobs:
               - 'scripts/tests/test-restore-trap-safety.sh'
               - 'scripts/tests/test-restore-env-sourcing-safety.sh'
               - 'scripts/tests/test-env-file-compose-oracle.sh'
+              - 'Makefile'
+              - 'scripts/tests/test-make-reset-db.sh'
               - 'scripts/check_env_doc_drift.py'
               - 'tests/test_check_env_doc_drift.py'
               # check_env_doc_drift.py parses the Settings fields out of these
@@ -502,11 +514,17 @@ jobs:
             backup:
               - 'scripts/backup-entrypoint.sh'
               - 'scripts/restore.sh'
+              - 'scripts/init-db.sh'
               - 'scripts/lib/configure-runtime-db-role.sh'
               - 'scripts/tests/test-backup-restore-roundtrip.sh'
+              - 'scripts/tests/test-restore-into-fresh-database.sh'
+              # restore.sh sources it, and the swap test copies both.
+              - 'scripts/lib/common.sh'
               # The bundled-mode leg restores through the REAL
               # restore.sh against this db-only compose stack.
               - 'scripts/tests/ci-restore-db.compose.yml'
+              # The swap test's full-disk case adds it to that stack.
+              - 'scripts/tests/ci-restore-db.small-disk.compose.yml'
               - 'db/**'
               # Both compose files carry the backup service healthcheck.
               - 'docker-compose.yml'
@@ -525,6 +543,26 @@ jobs:
               # The job is defined in this workflow, so a change to its steps
               # must run them.
               - '.github/workflows/ci.yml'
+            # The code between a database connection and a published copy, and
+            # the image that carries GDAL's MSSQLSpatial driver and FreeTDS.
+            database_import:
+              - 'backend/app/core/config_database_sources.py'
+              - 'backend/app/platform/database_sources.py'
+              - 'backend/app/platform/gdal_env.py'
+              - 'backend/app/platform/dataset_origin.py'
+              - 'backend/app/platform/refresh/**'
+              - 'backend/app/modules/catalog/sources/database_router.py'
+              - 'backend/app/modules/catalog/datasets/api/router_refresh*.py'
+              - 'backend/app/processing/ingest/database_import.py'
+              - 'backend/app/processing/ingest/tasks_database.py'
+              - 'backend/app/processing/ingest/tasks_reupload.py'
+              - 'backend/app/processing/ingest/tasks_common.py'
+              - 'backend/app/processing/ingest/tasks_staging.py'
+              - 'backend/app/processing/ingest/publication.py'
+              - 'backend/tests/test_database_import_mssql.py'
+              - 'backend/uv.lock'
+              - 'Dockerfile'
+              - '.github/workflows/ci.yml'
 
   # ---------- backend ----------
   backend-lint:
@@ -541,7 +579,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -586,11 +624,11 @@ jobs:
         with:
           python-version: "3.14"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -655,6 +693,9 @@ jobs:
       - name: Installer secret-generation regression test
         run: sh scripts/tests/test-install-secret-generation.sh
 
+      - name: Installer env file mode regression test
+        run: sh scripts/tests/test-env-file-mode.sh
+
       - name: Installer bundled-cache regression test
         run: sh scripts/tests/test-install-bundled-cache.sh
 
@@ -680,6 +721,9 @@ jobs:
 
       - name: preflight-env.sh .env parsing regression test
         run: sh scripts/tests/test-preflight-env.sh
+
+      - name: make reset-db volume scope regression test
+        run: sh scripts/tests/test-make-reset-db.sh
 
       # get_env_value's .env interpolation/decoding is checked against REAL
       # `docker compose` (not just our own understanding of its grammar).
@@ -832,8 +876,8 @@ jobs:
               && break
             echo "apt attempt $i failed"
             [ "$i" = 3 ] && exit 1
-            # A stalled Azure mirror stays stalled for the retries, so fall back to archive.ubuntu.com.
-            sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
+            # A stalled regional mirror (azure, ec2) stays stalled for the retries, so fall back to archive.ubuntu.com.
+            sudo sed -i '/[a-z0-9]\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
             sudo pkill -TERM -x apt-get || true
             sudo pkill -TERM -x dpkg || true
             sleep 5
@@ -995,6 +1039,20 @@ jobs:
           dropdb -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" --if-exists "$SRC"
           docker compose -f "$COMPOSE_FILE" down -v
 
+      - name: Restore into a fresh database (REAL scripts/restore.sh) — dump or untouched original, never a mix
+        env:
+          RESTORE_TEST_PROJECT: geolens-ci-restore-swap
+        run: |
+          # Brings up its own db-only compose project from
+          # scripts/tests/ci-restore-db.compose.yml and removes it on exit. A
+          # SKIP line means Docker was missing and nothing was asserted.
+          set -o pipefail
+          bash scripts/tests/test-restore-into-fresh-database.sh | tee /tmp/restore-swap.log
+          if grep -q '^SKIP:' /tmp/restore-swap.log; then
+            echo "::error::restore swap test skipped (Docker unavailable on the CI runner) — nothing was asserted"
+            exit 1
+          fi
+
       - name: MANAGED MODE — provider-snapshot DB + object-storage archive recovery → row-count + object-tree assert
         run: |
           set -euo pipefail
@@ -1067,7 +1125,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -1101,7 +1159,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -1111,7 +1169,7 @@ jobs:
         with:
           python-version: "3.14"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -1218,7 +1276,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
 
@@ -1352,7 +1410,7 @@ jobs:
             sleep 2
           done
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -1448,7 +1506,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -1582,7 +1640,7 @@ jobs:
             sleep 2
           done
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -1604,8 +1662,8 @@ jobs:
               && break
             echo "apt attempt $i failed"
             [ "$i" = 3 ] && exit 1
-            # A stalled Azure mirror stays stalled for the retries, so fall back to archive.ubuntu.com.
-            sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
+            # A stalled regional mirror (azure, ec2) stays stalled for the retries, so fall back to archive.ubuntu.com.
+            sudo sed -i '/[a-z0-9]\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
             sudo pkill -TERM -x apt-get || true
             sudo pkill -TERM -x dpkg || true
             sleep 5
@@ -1686,7 +1744,7 @@ jobs:
             tests/test_manifest_apply_roundtrip.py \
             tests/test_layering.py
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         if: matrix.shard == 1
         with:
           node-version: 22
@@ -1817,7 +1875,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -1897,7 +1955,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -1939,7 +1997,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -1954,7 +2012,7 @@ jobs:
         run: uv sync --locked --no-dev
 
       - name: Log in to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1979,11 +2037,11 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -2038,6 +2096,11 @@ jobs:
         # Test files count as consumers, so this is knip's default mode; see knip.jsonc.
         run: npm run knip
 
+      - name: Production build
+        # Only a production build writes the third-party notices, and it fails on
+        # a bundled package with no license text; the image build runs only at release.
+        run: npm run build:app
+
   frontend-test:
     name: Frontend Tests
     needs: changes
@@ -2052,7 +2115,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -2106,7 +2169,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -2171,7 +2234,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -2213,6 +2276,140 @@ jobs:
   # Still deliberately off merge_group: runtime-extension-image-probe (builds
   # images), e2e-test (the full nightly suite) and ai-evals (spends provider
   # tokens). They are not in this list and gate nothing here.
+  # ---------- SQL Server database import ----------
+  # Database import and refresh against a real SQL Server. The tests run inside
+  # the API image: it is the only place GDAL has the FreeTDS ODBC driver, and
+  # its FreeTDS is the one production reads with. Every secret is generated
+  # per run.
+  database-import-mssql:
+    name: SQL Server Import
+    needs: changes
+    if: needs.changes.outputs.database_import == 'true' || (github.event_name == 'push' && needs.changes.outputs.queue_verified != 'true') || github.event_name == 'merge_group'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate credentials
+        run: |
+          set -euo pipefail
+          # SQL Server's password policy wants mixed classes; the reader's must
+          # also be printable ASCII with no `;`, as DATABASE_SOURCES requires.
+          sa="Aa1!$(openssl rand -hex 16)"
+          reader="Rr1-$(openssl rand -hex 16)"
+          pg="$(openssl rand -hex 16)"
+          jwt="$(openssl rand -hex 32)"
+          admin="$(openssl rand -hex 16)"
+          for value in "$sa" "$reader" "$pg" "$jwt" "$admin"; do
+            echo "::add-mask::$value"
+          done
+          {
+            echo "MSSQL_SA_PASSWORD=$sa"
+            echo "GEOLENS_TEST_MSSQL_PASSWORD=$reader"
+            echo "GEOLENS_TEST_MSSQL_ADMIN_PASSWORD=$sa"
+            echo "POSTGRES_PASSWORD=$pg"
+            echo "JWT_SECRET_KEY=$jwt"
+            echo "GEOLENS_ADMIN_PASSWORD=$admin"
+          } >> "$GITHUB_ENV"
+
+      - name: Start SQL Server and PostgreSQL
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          docker network create geolens-mssql
+          docker run -d --name mssql --network geolens-mssql \
+            -e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e MSSQL_SA_PASSWORD \
+            mcr.microsoft.com/mssql/server:2022-latest
+          for attempt in 1 2 3 4 5; do
+          docker build -t geolens-test-db -f - . <<'DOCKERFILE' && break
+          FROM postgis/postgis:18-3.6
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends postgresql-18-pgvector \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+          [ "$attempt" -eq 5 ] && exit 1
+          echo "docker build failed (attempt $attempt/5), retrying in 10s..."
+          sleep 10
+          done
+          docker run -d --name test-postgres --network geolens-mssql \
+            -e POSTGRES_DB=postgres -e POSTGRES_USER=geolens -e POSTGRES_PASSWORD \
+            geolens-test-db
+
+      - name: Build the API image
+        timeout-minutes: 25
+        run: |
+          for attempt in 1 2 3; do
+            docker build --target api -t geolens-api:mssql-ci . && break
+            [ "$attempt" -eq 3 ] && exit 1
+            echo "docker build failed (attempt $attempt/3), retrying in 10s..."
+            sleep 10
+          done
+
+      - name: Create the test database and its read-only login
+        timeout-minutes: 5
+        env:
+          SQLCMD: /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -b
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            docker exec -e SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" mssql $SQLCMD -Q "SELECT 1" >/dev/null 2>&1 && break
+            [ "$i" = 60 ] && { docker logs mssql | tail -20; exit 1; }
+            sleep 3
+          done
+          for i in $(seq 1 30); do
+            docker exec test-postgres pg_isready -U geolens -d postgres >/dev/null 2>&1 && break
+            [ "$i" = 30 ] && exit 1
+            sleep 2
+          done
+          # The reader's password reaches sqlcmd as a scripting variable read
+          # from the environment, never on a command line.
+          docker exec -i -e SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" \
+            -e READER_PASSWORD="$GEOLENS_TEST_MSSQL_PASSWORD" mssql $SQLCMD <<'SQL'
+          CREATE DATABASE GeoLensTest;
+          GO
+          CREATE LOGIN geolens_reader WITH PASSWORD = '$(READER_PASSWORD)';
+          GO
+          USE GeoLensTest;
+          CREATE USER geolens_reader FOR LOGIN geolens_reader;
+          GRANT SELECT ON SCHEMA::dbo TO geolens_reader;
+          GO
+          SQL
+
+      - name: Run the SQL Server import tests
+        timeout-minutes: 15
+        env:
+          POSTGRES_HOST: test-postgres
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: geolens
+          POSTGRES_DB: postgres
+          GEOLENS_ADMIN_USERNAME: admin
+          GEOLENS_TEST_MSSQL_HOST: mssql
+          GEOLENS_TEST_MSSQL_PORT: "1433"
+          GEOLENS_TEST_MSSQL_DATABASE: GeoLensTest
+          GEOLENS_TEST_MSSQL_USER: geolens_reader
+          GEOLENS_TEST_MSSQL_ADMIN_USER: sa
+        run: |
+          set -euo pipefail
+          # A skipped module would pass while asserting nothing, so a skip fails.
+          docker run --rm --network geolens-mssql \
+            -e POSTGRES_HOST -e POSTGRES_PORT -e POSTGRES_USER -e POSTGRES_PASSWORD \
+            -e POSTGRES_DB -e JWT_SECRET_KEY -e GEOLENS_ADMIN_USERNAME \
+            -e GEOLENS_ADMIN_PASSWORD -e GEOLENS_TEST_MSSQL_HOST \
+            -e GEOLENS_TEST_MSSQL_PORT -e GEOLENS_TEST_MSSQL_DATABASE \
+            -e GEOLENS_TEST_MSSQL_USER -e GEOLENS_TEST_MSSQL_PASSWORD \
+            -e GEOLENS_TEST_MSSQL_ADMIN_USER -e GEOLENS_TEST_MSSQL_ADMIN_PASSWORD \
+            -e PYTHONPATH=/repo/backend -e UV_PROJECT_ENVIRONMENT=/tmp/venv \
+            -e UV_CACHE_DIR=/tmp/uv-cache -v "$PWD:/repo:ro" -w /repo/backend \
+            --entrypoint sh geolens-api:mssql-ci -c \
+            'uv sync --locked --dev --no-install-project && /tmp/venv/bin/python -m pytest -p no:cacheprovider -v -rs tests/test_database_import_mssql.py' \
+            | tee /tmp/mssql-tests.log
+          if grep -qE "SKIPPED|[0-9]+ skipped" /tmp/mssql-tests.log; then
+            echo "::error::the SQL Server import tests skipped, so nothing was asserted"
+            exit 1
+          fi
+
   ci-ok:
     name: CI OK
     needs:
@@ -2234,6 +2431,7 @@ jobs:
       # The promtool suite gates nothing unless it is here:
       # branch protection only sees CI OK.
       - monitoring-rules
+      - database-import-mssql
       # Always-run jobs must feed the aggregator too: otherwise
       # a failure in version-coherence or docs-contract could not block a
       # merge (branch protection only sees CI OK). changes and pre-commit are
@@ -2394,7 +2592,7 @@ jobs:
       - name: Start services
         run: docker compose up -d --wait --wait-timeout 120
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -2470,8 +2668,8 @@ jobs:
             timeout -k 10 180 npx playwright install --with-deps chromium && break
             echo "playwright install attempt $i failed"
             [ "$i" = 3 ] && exit 1
-            # A stalled Azure mirror stays stalled for the retries, so fall back to archive.ubuntu.com.
-            sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
+            # A stalled regional mirror (azure, ec2) stays stalled for the retries, so fall back to archive.ubuntu.com.
+            sudo sed -i '/[a-z0-9]\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
             sudo pkill -TERM -x apt-get || true
             sudo pkill -TERM -x dpkg || true
             sleep 5
@@ -2562,7 +2760,7 @@ jobs:
   # a core user flow merge green, and the breakage surfaces days later (the
   # nightly was once silently cancelled; see the
   # concurrency comment at the top of this file). This job runs the small
-  # `e2e:smoke:core` script (root package.json; ~1 min of specs against the
+  # `e2e:smoke:core` script (root package.json; a few minutes of specs against the
   # composed stack) on PRs whose changes can affect it, per the `e2e` path
   # filter. It needs only `changes` so it starts in parallel with the
   # lint/test jobs instead of stacking on top of them; ci-ok still blocks the
@@ -2606,7 +2804,7 @@ jobs:
       - name: Start services
         run: docker compose up -d --wait --wait-timeout 120
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -2682,8 +2880,8 @@ jobs:
             timeout -k 10 180 npx playwright install --with-deps chromium && break
             echo "playwright install attempt $i failed"
             [ "$i" = 3 ] && exit 1
-            # A stalled Azure mirror stays stalled for the retries, so fall back to archive.ubuntu.com.
-            sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
+            # A stalled regional mirror (azure, ec2) stays stalled for the retries, so fall back to archive.ubuntu.com.
+            sudo sed -i '/[a-z0-9]\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
             sudo pkill -TERM -x apt-get || true
             sudo pkill -TERM -x dpkg || true
             sleep 5
@@ -2808,7 +3006,7 @@ jobs:
             sleep 2
           done
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.10.2"
           enable-cache: true
@@ -2830,8 +3028,8 @@ jobs:
               && break
             echo "apt attempt $i failed"
             [ "$i" = 3 ] && exit 1
-            # A stalled Azure mirror stays stalled for the retries, so fall back to archive.ubuntu.com.
-            sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
+            # A stalled regional mirror (azure, ec2) stays stalled for the retries, so fall back to archive.ubuntu.com.
+            sudo sed -i '/[a-z0-9]\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
             sudo pkill -TERM -x apt-get || true
             sudo pkill -TERM -x dpkg || true
             sleep 5
@@ -2927,7 +3125,7 @@ jobs:
       - name: Start services
         run: docker compose up -d --wait --wait-timeout 120
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -3003,8 +3201,8 @@ jobs:
             timeout -k 10 180 npx playwright install --with-deps chromium && break
             echo "playwright install attempt $i failed"
             [ "$i" = 3 ] && exit 1
-            # A stalled Azure mirror stays stalled for the retries, so fall back to archive.ubuntu.com.
-            sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
+            # A stalled regional mirror (azure, ec2) stays stalled for the retries, so fall back to archive.ubuntu.com.
+            sudo sed -i '/[a-z0-9]\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt 2>/dev/null || true
             sudo pkill -TERM -x apt-get || true
             sudo pkill -TERM -x dpkg || true
             sleep 5

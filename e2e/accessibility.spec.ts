@@ -159,15 +159,38 @@ test.describe('Accessibility - WCAG 2AA', () => {
         /* teardown is best-effort; the CI stack is torn down anyway */
       });
     }
-    if (datasetId) await deleteDataset(datasetId, datasetTitle);
-    if (!builderMapId) return;
-    await fetch(`${BASE_URL}/api/maps/${builderMapId}`, {
-      method: 'DELETE',
-      headers: {
-        Authorization: `Bearer ${getAuthToken()}`,
-      },
-    });
+    // The public map goes first: its owner can't delete a dataset it shares.
+    const mapGone = builderMapId ? await deleteBuilderMap(builderMapId) : true;
+    const datasetGone = datasetId ? await deleteDataset(datasetId, datasetTitle) : true;
+    if (!mapGone || !datasetGone) {
+      // Teardown is best-effort; say what was left behind instead of failing the run.
+      console.warn(
+        `[accessibility teardown] left behind: ${[
+          mapGone ? null : `map ${builderMapId}`,
+          datasetGone ? null : `dataset ${datasetId}`,
+        ]
+          .filter(Boolean)
+          .join(', ')}`,
+      );
+    }
   });
+
+  /** Delete the builder map, retrying once; true when it is gone. */
+  async function deleteBuilderMap(mapId: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const response = await fetch(`${BASE_URL}/api/maps/${mapId}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${getAuthToken()}` },
+        });
+        if (response.ok || response.status === 404) return true;
+        if (response.status < 500 && response.status !== 429) return false;
+      } catch {
+        // The connection can drop after the server deleted the map; the retry's 404 says so.
+      }
+    }
+    return false;
+  }
 
   // Every gating axe scan below runs in both color schemes.
   // playwright.config.ts's `use` block sets no colorScheme, so Playwright
@@ -211,6 +234,43 @@ test.describe('Accessibility - WCAG 2AA', () => {
             .analyze();
 
           expect(results.violations, formatViolations(results.violations)).toEqual([]);
+        });
+
+        const missingId = '00000000-0000-0000-0000-000000000000';
+        for (const [name, path] of [
+          ['unknown route', '/no-such-page'],
+          ['missing dataset', `/datasets/${missingId}`],
+          ['missing collection', `/collections/${missingId}`],
+          ['missing map', `/maps/${missingId}`],
+        ] as const) {
+          test(`${name} not-found page has no accessibility violations`, async ({ page }) => {
+            await page.goto(path);
+            await page.waitForLoadState('networkidle');
+            await waitForLoadingIndicatorsToClear(page);
+
+            const results = await new AxeBuilder({ page })
+              .withTags(wcagTags)
+              .analyze();
+
+            expect(results.violations, formatViolations(results.violations)).toEqual([]);
+          });
+        }
+
+        test('not-found recovery buttons fit a 320 px screen in German', async ({ page }) => {
+          await page.setViewportSize({ width: 320, height: 700 });
+          await page.addInitScript(() => localStorage.setItem('i18nextLng', 'de'));
+          for (const path of [`/collections/${missingId}`, `/datasets/${missingId}`]) {
+            await page.goto(path);
+            await page.waitForLoadState('networkidle');
+            const actions = page.getByRole('alert').locator('a, button');
+            await expect(actions.first()).toBeVisible();
+            for (const box of await actions.evaluateAll((els) =>
+              els.map((el) => el.getBoundingClientRect()).map((r) => ({ left: r.left, right: r.right })),
+            )) {
+              expect(box.left).toBeGreaterThanOrEqual(0);
+              expect(box.right).toBeLessThanOrEqual(320);
+            }
+          }
         });
 
         test('public saved-map output has no accessibility violations', async ({ page }) => {

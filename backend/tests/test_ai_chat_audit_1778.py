@@ -23,6 +23,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+
+from tests.ai_tool_doubles import read_on_the_given_session
 from pydantic import ValidationError
 
 import app.processing.ai.chat_service as chat_service
@@ -475,6 +477,7 @@ class TestUsageSurvivesEveryProviderLoopExit:
         """
 
         async def _hang(name, payload):
+            # test-wait: stands in for a hung tool call; the loop's timeout cancels it
             await asyncio.sleep(10)
 
         provider, executor = self._provider(
@@ -962,6 +965,7 @@ class TestDatasetContentSanitization:
         assert "system:" not in prompt.lower()
 
     async def test_search_tool_results_are_scrubbed(self, monkeypatch):
+        read_on_the_given_session(monkeypatch)
         dataset = SimpleNamespace(
             id=_uuid.uuid4(),
             record=SimpleNamespace(
@@ -993,6 +997,7 @@ class TestDatasetContentSanitization:
     async def test_dataset_details_tool_results_are_scrubbed(self, monkeypatch):
         """Same trust boundary, one function down: get_dataset_details reads any
         dataset the caller can see, including other users' public ones."""
+        read_on_the_given_session(monkeypatch)
         dataset = SimpleNamespace(
             id=_uuid.uuid4(),
             record=SimpleNamespace(title=_INJECTION),
@@ -1116,6 +1121,7 @@ class TestUsageAccountingCoversCancellation:
             ):
                 started.set()
                 try:
+                    # test-wait: stands in for a long provider round; the test cancels the task
                     await asyncio.sleep(10)
                 except BaseException as exc:
                     # The provider wrapper stamps the round it already spent.
@@ -1132,6 +1138,7 @@ class TestUsageAccountingCoversCancellation:
         for _ in range(50):
             if recorded.calls:
                 break
+            # test-wait: poll interval until the cancelled call's usage write is recorded
             await asyncio.sleep(0.01)
         assert recorded.calls, "the write was dropped by the cancellation"
         assert recorded.calls[0]["input_tokens"] == 640

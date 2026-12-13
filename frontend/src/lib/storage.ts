@@ -9,7 +9,7 @@
 /** Canonical key builders — the one place these strings are spelled. */
 export const storageKeys = {
   mapsView: 'geolens-maps-view',
-  mapNotes: (mapId: string) => `geolens-map-notes-${mapId}`,
+  searchView: 'geolens-search-view',
   dashboardCollapsed: (mapId: string) => `geolens-dashboard-collapsed-${mapId}`,
   dashboardRailClosed: (mapId: string) => `geolens-dashboard-rail-closed-${mapId}`,
 } as const;

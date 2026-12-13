@@ -4,7 +4,7 @@ import hashlib
 import math
 import secrets
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -38,6 +38,7 @@ from app.modules.catalog.authorization import (
     ANONYMOUS_MAP_VISIBILITIES,
     RESTRICTED_MAP_VISIBILITY,
     SIGNED_IN_MAP_VISIBILITIES,
+    _own_binds,
     map_group_member,
     answers_audience_questions,
     apply_map_visibility_filter,
@@ -72,9 +73,13 @@ from app.modules.catalog.maps.service_shared import (
     _extract_dem_vertical_units,
     readable_dataset_ids,
 )
+from app.modules.catalog.write_recheck import recheck_after_locks
 from app.modules.catalog.maps.dashboard import render_dashboard
 from app.modules.catalog.maps.style_json import project_terrain_config
-from app.modules.embed_tokens.service import resolve_embed_scope_for_map
+from app.modules.embed_tokens.service import (
+    list_embed_tokens,
+    resolve_embed_scope_for_map,
+)
 from app.modules.embed_tokens.sharing import (
     active_embed_count_subquery,
     get_active_allowed_origins,
@@ -138,7 +143,7 @@ async def _lost_readers(
     """
     active = and_(User.is_active.is_(True), User.status == "active")
     if regrant is None:
-        kept = before.users.is_not(False)
+        kept = _own_binds(before.users, "before_").is_not(False)
     else:
         readers = list(
             await session.scalars(
@@ -148,7 +153,11 @@ async def _lost_readers(
         await regrant()
         ids = bindparam("readers", readers, type_=ARRAY(PG_UUID(as_uuid=True)))
         kept = User.id == any_(ids)
-    return and_(active, kept, after.users.is_not(True))
+    return and_(active, kept, _own_binds(after.users, "after_").is_not(True))
+
+
+def _stated(group_ids: Collection[uuid.UUID] | None) -> frozenset[uuid.UUID] | None:
+    return None if group_ids is None else frozenset(group_ids)
 
 
 async def find_maps_broken_by_dataset_visibility(
@@ -162,8 +171,10 @@ async def find_maps_broken_by_dataset_visibility(
     record_id: uuid.UUID,
     owner_id: uuid.UUID | None,
     regrant: Callable[[], Awaitable[object]] | None = None,
-) -> list[str]:
-    """Names of the owner's shared maps that work at ``old_visibility`` and
+    group_ids: Collection[uuid.UUID] | None = None,
+    group_ids_before: Collection[uuid.UUID] | None = None,
+) -> list[dict[str, str]]:
+    """Ids and names of the owner's shared maps that work at ``old_visibility`` and
     ``record_status`` and would not at ``new_visibility`` and
     ``new_record_status`` (default: unchanged). A restricted map counts when a
     member of one of its groups would lose the layer.
@@ -179,10 +190,12 @@ async def find_maps_broken_by_dataset_visibility(
 
     ``regrant``, when given, changes the dataset's grants as well. It runs at
     most once, between reading who could read before and after; a caller
-    runs it if this didn't.
+    runs it if this didn't. ``group_ids`` instead states the group grants the
+    change leaves, and ``group_ids_before`` those it starts from (None reads
+    the stored ones), which are judged without being written.
     """
     stmt = (
-        select(Map.name)
+        select(Map.id, Map.name)
         .select_from(MapLayer)
         .join(Map, MapLayer.map_id == Map.id)
         .where(MapLayer.dataset_id == dataset_id)
@@ -197,7 +210,11 @@ async def find_maps_broken_by_dataset_visibility(
     # A no-op change strands nobody for any authority, and a round-tripped
     # record resubmits the same visibility. Without an answer, only a status
     # change that leaves published is taken to narrow.
-    same_grants = old_visibility == new_visibility and regrant is None
+    same_grants = (
+        old_visibility == new_visibility
+        and regrant is None
+        and _stated(group_ids) == _stated(group_ids_before)
+    )
     strands_nobody = same_grants and (
         record_status == new_record_status
         or (not answers and record_status != "published")
@@ -215,10 +232,16 @@ async def find_maps_broken_by_dataset_visibility(
             owner_id=owner_id,
             visibility=old_visibility,
             record_status=record_status,
+            group_ids=_stated(group_ids_before),
         )
         before = await permission.record_audience(query, User, grant_cls=DatasetGrant)
         after = await permission.record_audience(
-            replace(query, visibility=new_visibility, record_status=new_record_status),
+            replace(
+                query,
+                visibility=new_visibility,
+                record_status=new_record_status,
+                group_ids=_stated(group_ids),
+            ),
             User,
             grant_cls=DatasetGrant,
         )
@@ -241,9 +264,39 @@ async def find_maps_broken_by_dataset_visibility(
             reached = Map.visibility.in_(ANONYMOUS_MAP_VISIBILITIES)
         else:
             return []
-        stmt = stmt.where(audience_admits(before, owner_id)).where(reached)
+        admitted = replace(before, users=_own_binds(before.users, "admits_"))
+        stmt = stmt.where(audience_admits(admitted, owner_id)).where(reached)
     result = await session.execute(stmt)
-    return [row[0] for row in result.all()]
+    return [{"id": str(map_id), "name": name} for map_id, name in result.all()]
+
+
+async def find_embedded_maps_using_dataset(
+    session: AsyncSession, dataset_id: uuid.UUID, *, owner_id: uuid.UUID | None
+) -> list[dict[str, str]]:
+    """Ids and names of the owner's maps that show the dataset and hold an
+    active, unexpired embed token whose scope includes it. Deleting the dataset
+    strands them whatever its visibility: a token also serves private datasets."""
+    if owner_id is None:
+        return []
+    stmt = (
+        select(Map.id, Map.name)
+        .select_from(MapLayer)
+        .join(Map, MapLayer.map_id == Map.id)
+        .where(MapLayer.dataset_id == dataset_id)
+        .where(Map.created_by == owner_id)
+        .distinct()
+    )
+    now = datetime.now(timezone.utc)
+    return [
+        {"id": str(map_id), "name": name}
+        for map_id, name in (await session.execute(stmt)).all()
+        if any(
+            token.is_active
+            and token.expires_at > now
+            and str(dataset_id) in (token.scoped_dataset_ids or [])
+            for token in await list_embed_tokens(session, map_id)
+        )
+    ]
 
 
 async def create_share_token(
@@ -253,9 +306,16 @@ async def create_share_token(
     expires_at: datetime | None = None,
     expires_in_days: ShareExpirationPresetDays | int | None = None,
 ) -> MapShareToken:
-    """Create a share token for a map. Reuses existing token if one exists. Does NOT commit."""
+    """Create a share token for a map. Does NOT commit.
+
+    A live link is reused, under its token and expiry. A revoked or expired
+    one gets a new token, and an expiry that has passed is cleared unless the
+    call sets one. The raw token of a new or replaced link is left on the
+    returned object as ``_raw_token``.
+    """
     resolved_expiration = _resolve_share_expiration(expires_at, expires_in_days)
     await lock_map_layers(session, map_id)
+    await recheck_after_locks(session)
     # Read under the lock: a change to private may have committed since the
     # caller's own check.
     visibility = await session.scalar(select(Map.visibility).where(Map.id == map_id))
@@ -274,9 +334,18 @@ async def create_share_token(
     )
     token_obj = existing.scalar_one_or_none()
     if token_obj is not None:
-        if expires_at is not None or expires_in_days is not None:
+        requested = expires_at is not None or expires_in_days is not None
+        # Judged on the stored expiry: a new one must not revive a lapsed token.
+        lapsed = token_obj.expires_at is not None and token_obj.expires_at < (
+            datetime.now(timezone.utc)
+        )
+        if requested:
             token_obj.expires_at = resolved_expiration
-        if not token_obj.is_active:
+        if not token_obj.is_active or lapsed:
+            # A link that isn't live is replaced, never revived under its old
+            # token or with an expiry that has already passed.
+            if lapsed and not requested:
+                token_obj.expires_at = None
             token_obj.is_active = True
             # 32 bytes (256 bits), as for embed tokens. Existing 16-byte
             # tokens still validate: the lookup is by sha256 hash.
@@ -308,6 +377,7 @@ async def update_share_token(
     """Update expiration on the active share token for a map. Returns None if no active token."""
     resolved_expiration = _resolve_share_expiration(expires_at, expires_in_days)
     await lock_map_layers(session, map_id)
+    await recheck_after_locks(session)
     result = await session.execute(
         select(MapShareToken)
         .join(Map, MapShareToken.map_id == Map.id)
@@ -725,6 +795,8 @@ async def get_shared_map(
             "show_attribute_table": map_obj.show_attribute_table,
             "basemap_config": map_obj.basemap_config,
             "terrain_config": terrain_config,
+            "dashboard_config": render_dashboard(map_obj.dashboard_config, ()),
+            "bookmarks": map_obj.bookmarks or [],
             "has_non_public_layers": False,
             "legend_title": map_obj.legend_title,
         }
@@ -818,6 +890,7 @@ async def get_shared_map(
         "dashboard_config": render_dashboard(
             map_row.dashboard_config, [layer["id"] for layer in layers]
         ),
+        "bookmarks": map_row.bookmarks or [],
         "has_non_public_layers": has_non_public,
         "legend_title": map_row.legend_title,
     }
@@ -1102,10 +1175,10 @@ async def revoke_share_token_by_map(
     """Revoke all share tokens for a map. Returns True if any were revoked.
 
     Takes the map row lock first, so a caller that revokes the map's embed
-    tokens afterwards writes their cache denials only once the writer is
-    re-checked.
+    tokens afterwards does so only once the writer is re-checked.
     """
     await lock_map_layers(session, map_id)
+    await recheck_after_locks(session)
     result = await session.execute(
         select(MapShareToken)
         .join(Map, MapShareToken.map_id == Map.id)
