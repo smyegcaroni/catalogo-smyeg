@@ -694,7 +694,7 @@ services:
 
   valkey:
     logging: *bounded-logs
-    image: valkey/valkey:9.2.0-alpine
+    image: valkey/valkey:9.2.2-alpine
     profiles: ["cache", "cloud-dev"]
     restart: unless-stopped
     # cap_drop ALL breaks the entrypoint's setpriv; a non-root user skips it.
